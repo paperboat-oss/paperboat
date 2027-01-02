@@ -4,10 +4,15 @@ package machineguard
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // fakeNetworksetup answers like networksetup for one service and records every call.
@@ -104,5 +109,128 @@ func TestPurgeRestoresSystemProxyBeforeRemovingState(t *testing.T) {
 	}
 	if !f.called("restore-proxy") {
 		t.Fatalf("purge did not restore the system proxy; calls=%v", f.calls)
+	}
+}
+
+// macSetting is a computer with one network service, and every address its automatic proxy had, "" for off.
+type macSetting struct {
+	mu   sync.Mutex
+	url  string
+	on   bool
+	seen []string
+}
+
+func (m *macSetting) Run(_ context.Context, _ string, args ...string) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch args[0] {
+	case "-listallnetworkservices":
+		return []byte("An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n"), nil
+	case "-getautoproxyurl":
+		if m.on {
+			return []byte("URL: " + m.url + "\nEnabled: Yes\n"), nil
+		}
+		return []byte("URL: (null)\nEnabled: No\n"), nil
+	case "-setautoproxyurl":
+		m.url, m.on = args[2], true
+	case "-setautoproxystate":
+		m.on = args[2] == "on"
+	default:
+		return nil, nil
+	}
+	now := ""
+	if m.on {
+		now = m.url
+	}
+	if len(m.seen) == 0 || m.seen[len(m.seen)-1] != now {
+		m.seen = append(m.seen, now)
+	}
+	return nil, nil
+}
+
+func (m *macSetting) history() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.seen)
+}
+
+// waitFor waits until the setting has had n addresses, and returns them.
+func (m *macSetting) waitFor(t *testing.T, n int) []string {
+	t.Helper()
+	for deadline := time.Now().Add(15 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if seen := m.history(); len(seen) >= n {
+			return seen
+		} else if time.Now().After(deadline) {
+			t.Fatalf("the setting had %q, want %d", seen, n)
+		}
+	}
+}
+
+// startPAC starts a guard on setting, as a restart does when state has been used before.
+func startPAC(t *testing.T, state string, setting *macSetting, serve func() (*http.Server, error)) (*guardServer, func()) {
+	t.Helper()
+	manager, err := leaseProxyManager(state, setting)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := &guardServer{cfg: Config{StateDir: state}, connections: map[controlConn]string{}}
+	stop := sync.OnceFunc(g.followLeasePAC(t.Context(), &autoProxy{serve: serve, manager: manager}))
+	t.Cleanup(stop)
+	return g, stop
+}
+
+func registerPAC(t *testing.T, g *guardServer) {
+	t.Helper()
+	conn := &pacConn{}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.connections[conn] = "501"
+	if err := g.setLeasePAC(conn, userPAC); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func privateStateDir(t *testing.T) string {
+	t.Helper()
+	state := t.TempDir()
+	if err := os.Chmod(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+func servesPAC() (*http.Server, error) { return &http.Server{}, nil }
+
+// Any user of the computer can take the PAC port while the guard is down: the setting must not send the browsers to them, and is
+// back once the port is free.
+func TestATakenPACPortTakesTheSettingBack(t *testing.T) {
+	state, setting := privateStateDir(t), &macSetting{}
+	g, stop := startPAC(t, state, setting, servesPAC)
+	registerPAC(t, g)
+	setting.waitFor(t, 1)
+	stop()
+	if seen := setting.history(); seen[len(seen)-1] == "" {
+		t.Fatalf("a restart takes the setting away: %q", seen)
+	}
+	before := len(setting.history())
+	var mu sync.Mutex
+	taken := errors.New("address already in use")
+	startPAC(t, state, setting, func() (*http.Server, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return &http.Server{}, taken
+	})
+	if seen := setting.history(); seen[len(seen)-1] != "" {
+		t.Fatalf("the setting still points at the program that took the port: %q", seen)
+	}
+	time.Sleep(2 * time.Second) // a few tries
+	if seen := setting.history(); len(seen) != before+1 {
+		t.Fatalf("the setting changed while the port was taken: %q", seen)
+	}
+	mu.Lock()
+	taken = nil
+	mu.Unlock()
+	if seen := setting.waitFor(t, before+2); seen[len(seen)-1] == "" {
+		t.Fatalf("the setting is not back: %q", seen)
 	}
 }

@@ -151,8 +151,11 @@ func (g *guardServer) registeredPAC(uid string) string {
 	return ""
 }
 
+// errPACUnserved: the PAC endpoint's port is not the guard's, for example because another program has it.
+var errPACUnserved = errors.New("the private temporary tunnel PAC endpoint is not served")
+
 // announceLeasePAC calls write, which changes the address in the system setting, after what a user is served changed.
-// Changes close together are one write; a failed write is tried again a few times.
+// Changes close together are one write; a failed write is tried again a few times, and until it works while the PAC is not served.
 func (g *guardServer) announceLeasePAC(ctx context.Context, settle time.Duration, write func(context.Context) error) {
 	for {
 		select {
@@ -164,7 +167,7 @@ func (g *guardServer) announceLeasePAC(ctx context.Context, settle time.Duration
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(settle * time.Duration(try*try)):
+			case <-time.After(settle * time.Duration(min(try, 6)*min(try, 6))): // at most about 11 s
 			}
 			select {
 			case <-g.pacChanged: // this write covers it
@@ -174,8 +177,10 @@ func (g *guardServer) announceLeasePAC(ctx context.Context, settle time.Duration
 			if err == nil || ctx.Err() != nil {
 				break
 			}
-			fmt.Fprintf(os.Stderr, "open browsers were not told about a changed private temporary tunnel PAC (attempt %d): %v\n", try, err)
-			if try == 5 || errors.Is(err, privateproxyconfig.ErrConflict) { // the user's own change of the setting stays
+			if try <= 5 {
+				fmt.Fprintf(os.Stderr, "open browsers were not told about a changed private temporary tunnel PAC (attempt %d): %v\n", try, err)
+			}
+			if !errors.Is(err, errPACUnserved) && (try >= 5 || errors.Is(err, privateproxyconfig.ErrConflict)) { // the user's own change of the setting stays
 				break
 			}
 		}

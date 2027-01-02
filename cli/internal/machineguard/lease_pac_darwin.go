@@ -4,7 +4,9 @@ package machineguard
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"time"
@@ -19,12 +21,52 @@ func leaseProxyManager(stateDir string, runner privateproxyconfig.CommandRunner)
 	return privateproxyconfig.New(filepath.Join(stateDir, leaseProxyJournal), privateproxyconfig.NewMacOSAdapter(runner))
 }
 
+// autoProxy is the PAC endpoint and the system auto-proxy setting that names it.
+type autoProxy struct {
+	serve     func() (*http.Server, error)
+	manager   *privateproxyconfig.Manager
+	server    *http.Server
+	installed bool
+}
+
+// open serves the PAC. While it cannot, the setting from before is back: any user of the computer can have taken the port while the
+// guard was down, and the setting would send every browser to them.
+func (p *autoProxy) open(ctx context.Context) error {
+	if p.server != nil {
+		return nil
+	}
+	server, err := p.serve()
+	if err != nil {
+		return errors.Join(errPACUnserved, err, p.manager.Remove(ctx))
+	}
+	p.server = server
+	return nil
+}
+
+// set points the system at the guard's PAC while a user has one, and puts the setting from before back otherwise.
+func (p *autoProxy) set(ctx context.Context, needed bool) error {
+	if err := p.open(ctx); err != nil {
+		return err
+	}
+	if needed && p.installed {
+		return p.manager.Refresh(ctx, newLeasePACURL())
+	}
+	err := p.manager.Recover(ctx) // also what a guard before this one left
+	if err == nil && needed {
+		err = p.manager.Install(ctx, newLeasePACURL())
+	}
+	if err == nil {
+		p.installed = needed
+	}
+	return err
+}
+
 // startLeasePAC serves the PAC endpoint and points the system auto-proxy at it while a user has a PAC. A failure is not fatal: machine
 // names keep working, private temporary tunnels stay unrouted. The setting survives a guard restart.
 func (g *guardServer) startLeasePAC(ctx context.Context) func() {
-	server, err := g.serveLeasePAC()
+	manager, err := leaseProxyManager(g.cfg.StateDir, privateproxyconfig.ExecRunner{})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "private temporary tunnel PAC endpoint unavailable: %v\n", err)
+		fmt.Fprintf(os.Stderr, "private temporary tunnel system proxy not set: %v\n", err)
 		return func() {}
 	}
 	stopProxy, err := g.startSystemProxy()
@@ -32,37 +74,23 @@ func (g *guardServer) startLeasePAC(ctx context.Context) func() {
 		fmt.Fprintf(os.Stderr, "Safari and other programs on the system's networking do not use private tunnels and the exit node: %v\n", err)
 		stopProxy = func() {}
 	}
-	manager, err := leaseProxyManager(g.cfg.StateDir, privateproxyconfig.ExecRunner{})
-	if err == nil {
-		err = manager.Recover(ctx)
-	}
-	installed := false
-	// set points the system at the guard's PAC while a user has one, and puts the setting from before back otherwise.
-	set := func(ctx context.Context) error {
+	stopPAC := g.followLeasePAC(ctx, &autoProxy{serve: g.serveLeasePAC, manager: manager})
+	return func() { stopPAC(); stopProxy() }
+}
+
+// followLeasePAC keeps pac as the users' PACs need it, until the returned stop.
+func (g *guardServer) followLeasePAC(ctx context.Context, pac *autoProxy) func() {
+	needed := func() bool {
 		g.mu.Lock()
-		needed := len(g.pacUsers()) > 0
-		g.mu.Unlock()
-		if needed && installed {
-			return manager.Refresh(ctx, newLeasePACURL())
-		}
-		change := manager.Remove
-		if needed {
-			change = func(ctx context.Context) error { return manager.Install(ctx, newLeasePACURL()) }
-		}
-		err := change(ctx)
-		if err == nil {
-			installed = needed
-		}
-		return err
+		defer g.mu.Unlock()
+		return len(g.pacUsers()) > 0
 	}
-	if err == nil {
-		err = set(ctx)
-	}
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "private temporary tunnel system proxy not set: %v\n", err)
-		return func() { stopProxy(); _ = server.Close() }
-	}
+	set := func(ctx context.Context) error { return pac.set(ctx, needed()) }
 	g.pacChanged = make(chan struct{}, 1) // no daemon is connected yet
+	if err := set(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "private temporary tunnel system proxy not set: %v\n", err)
+		g.tellBrowsers() // tried again
+	}
 	announceCtx, cancel := context.WithCancel(ctx)
 	announced := make(chan struct{})
 	go func() {
@@ -72,19 +100,17 @@ func (g *guardServer) startLeasePAC(ctx context.Context) func() {
 	}()
 	return func() {
 		cancel()
-		<-announced // the next guard, or an uninstall, reads the journal
-		g.mu.Lock()
-		needed := len(g.pacUsers()) > 0
-		g.mu.Unlock()
-		if installed && !needed { // withdrawn a moment ago. A restart or an update keeps browsers on the exit node
+		<-announced                     // the next guard, or an uninstall, reads the journal
+		if pac.installed && !needed() { // withdrawn a moment ago. A restart or an update keeps browsers on the exit node
 			last, done := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer done()
-			if err := manager.Remove(last); err != nil {
+			if err := pac.manager.Remove(last); err != nil {
 				fmt.Fprintf(os.Stderr, "the system proxy setting from before was not put back: %v\n", err)
 			}
 		}
-		stopProxy()
-		_ = server.Close()
+		if pac.server != nil {
+			_ = pac.server.Close()
+		}
 	}
 }
 
