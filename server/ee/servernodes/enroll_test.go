@@ -2,6 +2,7 @@ package servernodes
 
 import (
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -12,7 +13,9 @@ func TestPublicDialAddressRefusesInternalTargets(t *testing.T) {
 		}
 	}
 	for _, address := range []string{"8.8.8.8:443", "100.128.0.1:443"} {
-		if got, err := publicDialAddress(t.Context(), address); err != nil || got != address {
+		// the resolver may give an IPv4 address in its IPv6 form, which dials the same
+		got, err := publicDialAddress(t.Context(), address)
+		if err != nil || strings.Replace(strings.Replace(got, "[::ffff:", "", 1), "]", "", 1) != address {
 			t.Errorf("%s: %q %v", address, got, err)
 		}
 	}
