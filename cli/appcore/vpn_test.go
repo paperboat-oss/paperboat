@@ -11,10 +11,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -402,4 +404,49 @@ func appStack(t *testing.T, link stack.LinkEndpoint) *stack.Stack {
 	}
 	st.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
 	return st
+}
+
+// Two starts at once (the service started again while an earlier start still loads) leave one VPN, and turning it off
+// closes both TUNs: one left open would keep Android's VPN up with nothing behind it.
+func TestTwoVPNStartsAtOnceLeaveNothingBehind(t *testing.T) {
+	var barrier atomic.Pointer[sync.WaitGroup]
+	c, _ := apiCore(t, func(w http.ResponseWriter, r *http.Request) {
+		if both := barrier.Load(); both != nil && r.URL.Path == "/v1/machines" {
+			both.Done()
+			both.Wait()
+		}
+		refuse(w, http.StatusBadRequest, "invalid_request")
+	})
+	for range 20 {
+		var both, started sync.WaitGroup
+		both.Add(2)
+		barrier.Store(&both)
+		var tuns [2]*os.File
+		for i := range tuns {
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			fd, err := syscall.Dup(int(r.Fd()))
+			_ = r.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Close()
+			tuns[i] = w
+			started.Go(func() {
+				if err := c.StartVPN(fd); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		started.Wait()
+		barrier.Store(nil)
+		c.StopVPN()
+		for _, tun := range tuns {
+			if _, err := tun.Write([]byte("x")); !errors.Is(err, syscall.EPIPE) {
+				t.Fatalf("a TUN is still open after the VPN was turned off: write = %v", err)
+			}
+		}
+	}
 }

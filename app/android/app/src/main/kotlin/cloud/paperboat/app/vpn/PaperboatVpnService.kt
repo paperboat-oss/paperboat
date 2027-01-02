@@ -23,17 +23,22 @@ import java.util.concurrent.Executors
  * never loop through it. Foreground first, stop on revoke. A start that cannot finish says why in a notice (Notices).
  */
 class PaperboatVpnService : VpnService() {
-    private val worker = Executors.newSingleThreadExecutor()
-    @Volatile private var foreground = false // a late event must not post the notification again once it is removed
+    @Volatile private var foreground = false // the VPN is to be on; written on the main thread
+    private var turnedOn = 0 // how often the VPN was started: an ending of an earlier start leaves a later one alone (main thread)
+    private var lastStart = 0 // Android's id of the newest start that arrived (main thread)
     private var holding = false // in the foreground for a sign-in only (main thread)
     private val listener: (String) -> Unit = { line ->
         if (VpnStatus.onEvent(line) && foreground) {
-            if (VpnStatus.phase == "off" || VpnStatus.phase == "error") worker.execute { stoppedByCore() } else refresh()
+            val start = turnedOn
+            if (VpnStatus.phase == "off" || VpnStatus.phase == "error") worker.execute { stoppedByCore(start) } else refresh()
         }
         // Another exit node, or none: the TUN is made again with its routes; Android swaps them without a gap.
-        if (foreground && exitChanged(line)) worker.execute { if (foreground) bringUp() }
+        if (foreground && exitChanged(line)) {
+            val start = turnedOn
+            worker.execute { if (foreground) bringUp(start) }
+        }
         // The server revoked this device: nothing the VPN serves answers any more (the account notice says why).
-        if (foreground && revoked(line)) worker.execute { if (foreground) shutDown(quiet = true) }
+        if (foreground && revoked(line)) shutDown(quiet = true)
     }
 
     override fun onCreate() {
@@ -44,6 +49,7 @@ class PaperboatVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStart = startId
         when (intent?.action) {
             ACTION_HOLD -> hold()
             ACTION_RELEASE -> if (unheld()) endHold()
@@ -51,8 +57,7 @@ class PaperboatVpnService : VpnService() {
         // A hold or release must not undo the running VPN's restart after a kill (always-on).
         if (intent?.action == ACTION_HOLD || intent?.action == ACTION_RELEASE) return if (foreground) START_STICKY else START_NOT_STICKY
         if (intent?.action == ACTION_STOP) {
-            val quiet = intent.getBooleanExtra(EXTRA_QUIET, false)
-            worker.execute { shutDown(quiet) }
+            shutDown(intent.getBooleanExtra(EXTRA_QUIET, false))
             return START_NOT_STICKY
         }
         if (intent?.action == ACTION_STOP_EXIT) {
@@ -68,15 +73,19 @@ class PaperboatVpnService : VpnService() {
         VpnStatus.lockdown = runCatching { isLockdownEnabled }.getOrDefault(false)
         holding = false // the VPN's own foreground takes over a sign-in hold
         goForeground()
-        worker.execute { bringUp() }
+        val start = ++turnedOn
+        worker.execute { bringUp(start) }
         return START_STICKY
     }
 
-    private fun bringUp() {
+    /** Ends the service, unless a start is on its way that has not arrived here: Android would end that one too. */
+    private fun stopUnlessStarted() = stopSelfResult(lastStart)
+
+    private fun bringUp(start: Int) {
         emit("starting", null)
         val core = CoreHolder.openSaved(this)
         if (core == null) {
-            fail("Open Paperboat and sign in to turn on the VPN.", signedOut = true)
+            fail(start, "Open Paperboat and sign in to turn on the VPN.", signedOut = true)
             return
         }
         NetworkWatcher.start(this) // reconnecting is shown from the phone's network, also when the UI never started
@@ -107,7 +116,7 @@ class PaperboatVpnService : VpnService() {
             null
         }
         if (tun == null) {
-            fail("Android did not allow the VPN. Turn it on again from Paperboat.")
+            fail(start, "Android did not allow the VPN. Turn it on again from Paperboat.")
             return
         }
         try {
@@ -115,40 +124,43 @@ class PaperboatVpnService : VpnService() {
         } catch (e: Exception) {
             val error = runCatching { JSONObject(e.message ?: "") }.getOrNull()
             fail(
+                start,
                 error?.optString("message")?.ifEmpty { null } ?: "Paperboat could not start the VPN. Turn it off and on again.",
                 signedOut = error?.optString("code") == "signed_out",
             )
         }
     }
 
-    /** Turns the VPN off; unless [quiet] (signed out: the account notice says why), a VPN that was on says it is off. */
-    private fun shutDown(quiet: Boolean = false) {
+    /**
+     * Turns the VPN off (main thread); unless [quiet] (signed out: the account notice says why), a VPN that was on says it
+     * is off, with [message] in the app. A start that arrives while the core stops takes over: only the core stops then.
+     */
+    private fun shutDown(quiet: Boolean = false, message: String? = null) {
         val wasOn = foreground
+        val start = turnedOn
         foreground = false
         VpnStatus.reset()
-        CoreHolder.current()?.stopVPN()
-        emit("off", null) // the core says it only when a tunnel was up; a start that is cancelled still ends in "off"
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        VpnStatus.lockdown = false // read again at the next start
-        val manager = getSystemService(NotificationManager::class.java)
-        if (wasOn && !quiet) manager.notify(VpnNotification.ID, VpnNotification.buildOff(this)) else if (quiet) manager.cancel(VpnNotification.ID)
-        stopSelf()
-    }
-
-    override fun onRevoke() {
-        // Another VPN took over, or the user turned it off in Settings.
-        VpnStatus.lockdown = false
         worker.execute {
-            shutDown()
-            emit("off", "Another VPN is on, or the VPN was turned off in Android settings.")
+            CoreHolder.current()?.stopVPN() // joins the network stack: off the main thread
+            CoreHolder.onMain {
+                if (start != turnedOn) return@onMain
+                emit("off", message) // the core says it only when a tunnel was up; a start that is cancelled still ends in "off"
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                VpnStatus.lockdown = false // read again at the next start
+                val manager = getSystemService(NotificationManager::class.java)
+                if (wasOn && !quiet) manager.notify(VpnNotification.ID, VpnNotification.buildOff(this)) else if (quiet) manager.cancel(VpnNotification.ID)
+                stopUnlessStarted()
+            }
         }
     }
+
+    /** Another VPN took over, or the user turned it off in Settings. Android may call this on any thread. */
+    override fun onRevoke() = CoreHolder.onMain { shutDown(message = "Another VPN is on, or the VPN was turned off in Android settings.") }
 
     override fun onDestroy() {
         if (instance === this) instance = null
         CoreHolder.removeListener(listener)
         worker.execute { CoreHolder.current()?.stopVPN() } // joins the network stack: off the main thread
-        worker.shutdown()
         super.onDestroy()
     }
 
@@ -156,19 +168,21 @@ class PaperboatVpnService : VpnService() {
      * The core turned the VPN off by itself (a workspace switch it could not finish, sign-out): the service and its
      * notification go too. A start in progress (whose StopVPN also says "off") has finished by now on this worker.
      */
-    private fun stoppedByCore() {
+    private fun stoppedByCore(start: Int) {
         if (!foreground) return
         val state = runCatching { JSONObject(CoreHolder.current()!!.call("vpn.state", "{}")).optString("state") }.getOrNull()
-        if (state != "on") shutDown()
+        if (state != "on") CoreHolder.onMain { if (foreground && start == turnedOn) shutDown() }
     }
 
-    private fun fail(message: String, signedOut: Boolean = false) {
+    /** [start] could not finish. One that was turned off or started again meanwhile says nothing: that has its own end. */
+    private fun fail(start: Int, message: String, signedOut: Boolean = false) = CoreHolder.onMain {
+        if (!foreground || start != turnedOn) return@onMain
         foreground = false
         emit("error", message)
         if (signedOut) Notices.signedOut(this, message) else Notices.vpnFailed(this, message)
         VpnStatus.lockdown = false // read again at the next start
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        stopUnlessStarted()
     }
 
     private fun emit(state: String, message: String?) {
@@ -206,7 +220,7 @@ class PaperboatVpnService : VpnService() {
             }
             holding = true
         } catch (e: RuntimeException) { // refused anyway: sign-in still works while the app is open
-            stopSelf()
+            stopUnlessStarted()
             return
         }
         if (unheld()) endHold() // the sign-in ended before this start arrived
@@ -215,13 +229,13 @@ class PaperboatVpnService : VpnService() {
     /** Sign-in ended (or the shortService time ran out): the hold goes, unless the VPN came on meanwhile. */
     private fun endHold() {
         if (!holding) {
-            if (!foreground) stopSelf()
+            if (!foreground) stopUnlessStarted()
             return
         }
         holding = false
         if (foreground) return
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        stopUnlessStarted()
     }
 
     // shortService ends with onTimeout(int); the two-argument one (Android 15+, timed types) ends a hold the same way.
@@ -243,6 +257,8 @@ class PaperboatVpnService : VpnService() {
     private fun refresh() = getSystemService(NotificationManager::class.java).notify(VpnNotification.ID, VpnNotification.build(this))
 
     companion object {
+        // One for the process: what a service that ended still has to do comes before the next one's start, never into it.
+        internal val worker = Executors.newSingleThreadExecutor()
         private const val ACTION_STOP = "cloud.paperboat.app.vpn.STOP"
         private const val ACTION_STOP_EXIT = "cloud.paperboat.app.vpn.STOP_EXIT"
         private const val EXTRA_QUIET = "quiet"
