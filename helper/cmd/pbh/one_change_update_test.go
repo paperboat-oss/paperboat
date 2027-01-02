@@ -105,3 +105,100 @@ func TestASecondUpdateIsRefusedAtOnce(t *testing.T) {
 		t.Fatalf("%v, %q", err, out.String())
 	}
 }
+
+// What an update was started for may be gone after a restore, and after an uninstall there is nothing to update: one that waited for
+// either stops without a last word, and it never makes the folder again that the uninstall removed.
+func TestAnUpdateThatWaitedForAnotherCommandDoesNotGoOn(t *testing.T) {
+	for holder, removed := range map[string]bool{"pbh restore": false, "pbh uninstall": true} {
+		t.Run(holder, func(t *testing.T) {
+			useMachineLock(t, "", time.Minute)()
+			dir := filepath.Join(t.TempDir(), "state")
+			if err := writeTaskIn(dir); err != nil {
+				t.Fatal(err)
+			}
+			held, err := tryLock(updateLockPath(dir), holder)
+			if err != nil {
+				t.Fatal(err)
+			}
+			time.AfterFunc(600*time.Millisecond, func() {
+				if removed {
+					_ = os.RemoveAll(dir)
+				}
+				held.Close()
+			})
+			var out strings.Builder
+			if err := updateTask(t.Context(), updateTaskOptions{dir: dir, id: "one", kind: installation.TaskUpdate, target: "2020.01.01.1"}, &out); err == nil {
+				t.Error("it went on")
+			}
+			if !strings.Contains(out.String(), "Waiting for "+holder) {
+				t.Errorf("it did not wait: %q", out.String())
+			}
+			if task, err := readTask(dir); task != nil || err != nil {
+				t.Errorf("its last word: %+v %v", task, err)
+			}
+			if _, err := os.Stat(dir); removed != os.IsNotExist(err) {
+				t.Errorf("the state folder: %v", err)
+			}
+		})
+	}
+}
+
+func writeTaskIn(dir string) error {
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return err
+	}
+	return writeTask(dir, installation.TaskReport{ID: "one", State: installation.TaskRunning})
+}
+
+const settingsWithBackups = `PAPERBOAT_PARTS=database
+PAPERBOAT_BACKUP_TO_TYPE=s3
+PAPERBOAT_BACKUP_TO_ENDPOINT=s3.example.test
+PAPERBOAT_BACKUP_TO_REGION=eu
+PAPERBOAT_BACKUP_TO_BUCKET=boat
+PAPERBOAT_BACKUP_TO_ACCESS_KEY=key-1
+PAPERBOAT_BACKUP_TO_SECRET_KEY=secret-1
+`
+
+// useRestoreSettings makes this a machine whose settings file is at the returned path.
+func useRestoreSettings(t *testing.T) string {
+	t.Helper()
+	root, before := isRoot, settingsPath
+	t.Cleanup(func() { isRoot, settingsPath = root, before })
+	isRoot, settingsPath = func() bool { return true }, filepath.Join(t.TempDir(), "paperboat.env")
+	return settingsPath
+}
+
+// An open question must not keep every apply and update waiting, so pbh restore --to asks before it takes the locks. Without a
+// terminal it says at once that it cannot ask, whoever has them.
+func TestARestoreAsksBeforeItLocks(t *testing.T) {
+	if err := os.WriteFile(useRestoreSettings(t), []byte(settingsWithBackups), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	useUpdateLock(t, "pbh update")
+	var out strings.Builder
+	err := restoreCommand(t.Context(), restoreOptions{to: "latest"}, &out)
+	if err == nil || !strings.Contains(err.Error(), "say --yes") || strings.Contains(out.String(), "Waiting") {
+		t.Fatalf("%v, %q", err, out.String())
+	}
+}
+
+// A Paperboat that came while the restore waited for the locks: nobody was asked about its database.
+func TestARestoreLooksAgainAfterItWaited(t *testing.T) {
+	path := useRestoreSettings(t)
+	release := useMachineLock(t, "pbh apply", time.Minute)
+	lock := updateLockPath
+	t.Cleanup(func() { updateLockPath = lock })
+	free := filepath.Join(t.TempDir(), "update-lock")
+	updateLockPath = func(string) string { return free }
+	time.AfterFunc(600*time.Millisecond, func() {
+		if err := os.WriteFile(path, []byte(settingsWithBackups), 0o600); err != nil {
+			t.Error(err)
+		}
+		release()
+	})
+	var out strings.Builder
+	err := restoreCommand(t.Context(), restoreOptions{to: "latest"}, &out)
+	if err == nil || !strings.Contains(err.Error(), "changed this machine meanwhile") || !strings.Contains(out.String(), "Waiting for pbh apply") {
+		t.Fatalf("%v, %q", err, out.String())
+	}
+}

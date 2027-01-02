@@ -76,20 +76,21 @@ func lockMachineAndUpdates(ctx context.Context, dir, command string, out io.Writ
 	return func() { free(); updates.Close() }, nil
 }
 
-// lockForUpdate is beginUpdate that waits for a command other than an update.
+// lockForUpdate is beginUpdate that waits for a restore or an uninstall to end, and then does not go on: what the update was started for
+// may be gone with the database or the installation.
 func lockForUpdate(ctx context.Context, dir string, out io.Writer) (unlock func(), err error) {
 	path := updateLockPath(dir)
-	for {
-		unlock, err = beginUpdate(dir)
-		if !errors.Is(err, errUpdateRuns) || lockedBy(path) == updateCommandName {
-			return unlock, err
-		}
-		lock, err := waitForLock(ctx, path, updateCommandName, out)
-		if err != nil {
-			return nil, err
-		}
-		lock.Close()
+	unlock, err = beginUpdate(dir)
+	holder := lockedBy(path)
+	if !errors.Is(err, errUpdateRuns) || holder == updateCommandName {
+		return unlock, err
 	}
+	lock, err := waitForLock(ctx, path, updateCommandName, out)
+	if err != nil && !errors.Is(err, os.ErrNotExist) { // uninstall removes the lock's folder too
+		return nil, err
+	}
+	lock.Close()
+	return nil, machineBusy{commandError(holder + " changed this machine meanwhile, so nothing was updated. Run pbh update again if you still want it")}
 }
 
 const updateCommandName = "pbh update"
