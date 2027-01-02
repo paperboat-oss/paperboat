@@ -181,6 +181,18 @@ func TestLeasePACAnnouncements(t *testing.T) {
 	results <- privateproxyconfig.ErrConflict
 	g.pacChanged <- struct{}{}
 	expect("another proxy", 1)
+	for range 7 {
+		results <- errors.Join(errPACUnserved, privateproxyconfig.ErrConflict)
+	}
+	results <- nil
+	g.pacChanged <- struct{}{}
+	for range 8 { // not given up after five
+		select {
+		case <-writes:
+		case <-time.After(5 * time.Second):
+			t.Fatal("gave up although the PAC is not served")
+		}
+	}
 	cancel()
 	<-done
 }

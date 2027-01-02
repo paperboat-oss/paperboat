@@ -15,6 +15,16 @@ import (
 	"github.com/paperboat-oss/paperboat/shared/safego"
 )
 
+// awaitDaemons is for a guard that starts with browsers pointed at its PAC already. Writing the setting now would have open browsers read
+// a PAC that refuses them, in every update: they are told once their daemon is back, or is not after pacHandoverWait.
+func (g *guardServer) awaitDaemons() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for uid := range g.pacUsers() {
+		g.tellBrowsersUnlessBack(uid)
+	}
+}
+
 // serveLeasePAC serves the PAC endpoint.
 func (g *guardServer) serveLeasePAC() (*http.Server, error) {
 	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(LeasePACPort)))

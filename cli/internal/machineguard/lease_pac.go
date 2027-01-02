@@ -39,6 +39,10 @@ const (
 // open reads it at once, or with its next request.
 const switchWindow = 30 * time.Second
 
+// pacHandoverWait is how long the guard waits for the daemon that takes over to register its PAC: it has up to 10 s to get the
+// proxy's port and 15 s to read its routes. Until then open browsers are not told, or an update would switch them off and on.
+var pacHandoverWait = 30 * time.Second
+
 var leasePACOrigin = "http://127.0.0.1:" + strconv.Itoa(LeasePACPort)
 
 // newLeasePACURL is the next address of the system auto-proxy setting. Every OS user can read it, so it is random: it
@@ -51,8 +55,9 @@ func newLeasePACURL() string {
 
 // registeredPAC is one daemon connection's PAC.
 type registeredPAC struct {
-	conn controlConn
-	body string
+	conn       controlConn
+	body       string
+	handedOver bool // the next daemon takes the proxy's port over (handOverLeasePAC)
 }
 
 // setLeasePAC records conn's PAC; an empty body withdraws it. Called under g.mu.
@@ -67,7 +72,7 @@ func (g *guardServer) setLeasePAC(conn controlConn, body string) error {
 	case body == "":
 		g.dropLeasePAC(conn)
 	case at < 0:
-		g.leasePAC = append(g.leasePAC, registeredPAC{conn, body})
+		g.leasePAC = append(g.leasePAC, registeredPAC{conn: conn, body: body})
 	default:
 		g.leasePAC[at].body = body
 	}
@@ -82,12 +87,54 @@ func (g *guardServer) setLeasePAC(conn controlConn, body string) error {
 		if g.systemProxy != nil {
 			g.systemProxy(uid, proxyAddressOf(g.registeredPAC(uid)))
 		}
-		select {
-		case g.pacChanged <- struct{}{}:
-		default: // a write is due already
-		}
+		g.tellBrowsers()
 	}
 	return err
+}
+
+// tellBrowsers has announceLeasePAC write the system setting again.
+func (g *guardServer) tellBrowsers() {
+	select {
+	case g.pacChanged <- struct{}{}:
+	default: // a write is due already
+	}
+}
+
+// handOverLeasePAC: conn's daemon ends for the one that takes over. Called under g.mu.
+func (g *guardServer) handOverLeasePAC(conn controlConn) {
+	if at := slices.IndexFunc(g.leasePAC, func(r registeredPAC) bool { return r.conn == conn }); at >= 0 {
+		g.leasePAC[at].handedOver = true
+	}
+}
+
+// loseLeasePAC drops the PAC of a connection that ended. Any user of the computer can take the port of a daemon that is gone, so
+// open browsers are told at once; of one that handed over, only when no other came. Called under g.mu.
+func (g *guardServer) loseLeasePAC(conn controlConn) {
+	at := slices.IndexFunc(g.leasePAC, func(r registeredPAC) bool { return r.conn == conn })
+	if at < 0 {
+		return
+	}
+	uid, handedOver := g.connections[conn], g.leasePAC[at].handedOver
+	before := g.servedPAC(uid)
+	g.dropLeasePAC(conn)
+	switch {
+	case g.closing || g.servedPAC(uid) == before: // a guard that stops leaves the setting to the next one
+	case handedOver:
+		g.tellBrowsersUnlessBack(uid)
+	default:
+		g.tellBrowsers()
+	}
+}
+
+// tellBrowsersUnlessBack tells them after pacHandoverWait if uid has no daemon by then.
+func (g *guardServer) tellBrowsersUnlessBack(uid string) {
+	time.AfterFunc(pacHandoverWait, func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if !g.closing && g.registeredPAC(uid) == "" {
+			g.tellBrowsers()
+		}
+	})
 }
 
 func (g *guardServer) dropLeasePAC(conn controlConn) {
@@ -104,8 +151,11 @@ func (g *guardServer) registeredPAC(uid string) string {
 	return ""
 }
 
+// errPACUnserved: the PAC endpoint's port is not the guard's, for example because another program has it.
+var errPACUnserved = errors.New("the private temporary tunnel PAC endpoint is not served")
+
 // announceLeasePAC calls write, which changes the address in the system setting, after what a user is served changed.
-// Changes close together are one write; a failed write is tried again a few times.
+// Changes close together are one write; a failed write is tried again a few times, and until it works while the PAC is not served.
 func (g *guardServer) announceLeasePAC(ctx context.Context, settle time.Duration, write func(context.Context) error) {
 	for {
 		select {
@@ -117,7 +167,7 @@ func (g *guardServer) announceLeasePAC(ctx context.Context, settle time.Duration
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(settle * time.Duration(try*try)):
+			case <-time.After(settle * time.Duration(min(try, 6)*min(try, 6))): // at most about 11 s
 			}
 			select {
 			case <-g.pacChanged: // this write covers it
@@ -127,8 +177,10 @@ func (g *guardServer) announceLeasePAC(ctx context.Context, settle time.Duration
 			if err == nil || ctx.Err() != nil {
 				break
 			}
-			fmt.Fprintf(os.Stderr, "open browsers were not told about a changed private temporary tunnel PAC (attempt %d): %v\n", try, err)
-			if try == 5 || errors.Is(err, privateproxyconfig.ErrConflict) { // the user's own change of the setting stays
+			if try <= 5 {
+				fmt.Fprintf(os.Stderr, "open browsers were not told about a changed private temporary tunnel PAC (attempt %d): %v\n", try, err)
+			}
+			if !errors.Is(err, errPACUnserved) && (try >= 5 || errors.Is(err, privateproxyconfig.ErrConflict)) { // the user's own change of the setting stays
 				break
 			}
 		}

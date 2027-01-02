@@ -31,6 +31,24 @@ func TestBrowsersAreNeverPointedAtAnEndpointNobodyServes(t *testing.T) {
 	}
 }
 
+// An update restarts the guard: a new address would have open browsers read a PAC that refuses them until the daemon is back.
+func TestAGuardRestartLeavesTheBrowserPolicyAlone(t *testing.T) {
+	var steps []string
+	set := false
+	pac := browserPAC{
+		serve: func() (*http.Server, error) { steps = append(steps, "serve"); return &http.Server{}, nil },
+		point: func(string) error { steps = append(steps, "point"); return nil },
+		isSet: func() bool { return set },
+	}
+	if pac.keep() || len(steps) != 0 {
+		t.Fatalf("kept a policy that is not there: %v", steps)
+	}
+	set = true
+	if !pac.keep() || !slices.Equal(steps, []string{"serve"}) {
+		t.Fatalf("the policy was not left as it is: %v", steps)
+	}
+}
+
 // The policy is for every user of the computer: only the one Paperboat is installed for brings it about.
 func TestOnlyTheLoginUserSetsTheBrowsersExitNode(t *testing.T) {
 	me, err := user.Current()
