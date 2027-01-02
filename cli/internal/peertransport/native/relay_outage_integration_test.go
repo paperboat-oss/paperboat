@@ -10,8 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/paperboat-oss/paperboat/cli/internal/config"
 	"github.com/paperboat-oss/paperboat/cli/internal/peertransport/native"
 	"github.com/paperboat-oss/paperboat/cli/internal/peertransport/tailnet"
+	"github.com/paperboat-oss/paperboat/cli/internal/shorttemp"
 	"github.com/paperboat-oss/paperboat/shared/derpquic"
 
 	"tailscale.com/envknob"
@@ -142,10 +144,29 @@ func testCommandDuringRelayOutage(t *testing.T, machineRelays ...string) {
 // everyone the relays again, each machine its own ones; the grants last a minute.
 func outageFleet(t *testing.T, count int, first ...[]string) (client *tailnet.Authority, terminals []*updatedMachine, home *droppingPacketConn, renew func(relays ...[]string)) {
 	t.Helper()
+	f := newFleet(t, count, false, first...)
+	return f.client, f.terminals, f.sockets["home-relay"], f.renew
+}
+
+// fleet is outageFleet with what a test of machines that change their relay needs.
+type fleet struct {
+	client    *tailnet.Authority
+	terminals []*updatedMachine
+	sockets   map[string]*droppingPacketConn
+	relays    map[string]*derpquic.Server
+	lines     []*machineLine // each machine's, when watched
+	homes     []string       // the home of each machine that the computer is told
+	keep      bool           // machines stay connected to every relay they have
+	renew     func(relays ...[]string)
+}
+
+func newFleet(t *testing.T, count int, watched bool, first ...[]string) *fleet {
+	t.Helper()
 	t.Setenv("IN_TS_TEST", "true")
 	envknob.SetenvForTest(t, "TS_DEBUG_ALWAYS_USE_DERP", "true")
 	pub, signer, _ := ed25519.GenerateKey(nil)
-	roots, sockets, _, nodes := outageRelays(t, pub)
+	roots, sockets, relays, nodes := outageRelays(t, pub)
+	f := &fleet{sockets: sockets, relays: relays, keep: watched}
 	type endpoint struct {
 		binding   tailnet.NetworkBinding
 		tls       *tls.Config
@@ -160,7 +181,17 @@ func outageFleet(t *testing.T, count int, first ...[]string) (client *tailnet.Au
 		if role == "machine" {
 			e.binding.MachineID, e.binding.MachineGeneration = name, 1
 		}
-		e.authority = testAuthority(t, e.binding, testKeys{"native_test": pub})
+		if watched && role == "machine" {
+			line := &machineLine{sockets: sockets}
+			f.lines = append(f.lines, line)
+			options := tailnet.AuthorityOptions{Store: config.ProfileStore{Path: shorttemp.Dir(t), Secrets: testSecrets{}}, Issuer: "https://api.example.test", Self: bindTestQUICKey(e.binding), Keys: testKeys{"native_test": pub}, TestOnlyDERPCarrier: line.wrap}
+			var err error
+			if e.authority, err = tailnet.NewAuthority(options); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			e.authority = testAuthority(t, e.binding, testKeys{"native_test": pub})
+		}
 		e.binding.WireGuardPublicKey, e.binding.KeyGeneration = prepareBinding(t, e.authority)
 		var err error
 		if e.disco, err = e.authority.DiscoveryPublicKey(); err != nil {
@@ -171,10 +202,11 @@ func outageFleet(t *testing.T, count int, first ...[]string) (client *tailnet.Au
 	computer := start("fleet-client", "cli", "fd7a:115c:a1e0::90")
 	var machines []endpoint
 	for i := range count {
+		f.homes = append(f.homes, "home-relay")
 		machines = append(machines, start(fmt.Sprintf("fleet-machine-%d", i), "machine", fmt.Sprintf("fd7a:115c:a1e0::a%d", i)))
 	}
 	generation := uint64(0)
-	renew = func(relays ...[]string) {
+	f.renew = func(relays ...[]string) {
 		t.Helper()
 		generation++
 		now := time.Now().UTC().Truncate(time.Second).Unix()
@@ -183,15 +215,19 @@ func outageFleet(t *testing.T, count int, first ...[]string) (client *tailnet.Au
 		for i, m := range machines {
 			c := testConfiguration(now, generation, m.binding, computer.binding, "accept")
 			applyTestConfiguration(t, m.authority, signer, c)
-			applyRegionalAuthority(t, m.authority, signer, c, m.tls, m.disco, nodes(relays[i]...))
+			own := nodes(relays[i]...)
+			for j := range own {
+				own[j].Keep = f.keep
+			}
+			applyRegionalAuthority(t, m.authority, signer, c, m.tls, m.disco, own)
 			peers := testPeers(m.binding, "dial", now+300)
-			peers[0].HomeRelay, peers[0].Endpoints = "home-relay", []string{"192.0.2.10:41641"} // an address that never answers
+			peers[0].HomeRelay, peers[0].Endpoints = f.homes[i], []string{"192.0.2.10:41641"} // an address that never answers
 			all.Peers = append(all.Peers, peers...)
 		}
 		applyTestConfiguration(t, computer.authority, signer, all)
 		applyRegionalAuthority(t, computer.authority, signer, all, computer.tls, computer.disco, nodes("other-relay", "home-relay"))
 	}
-	renew(first...)
+	f.renew(first...)
 	owner := func(e endpoint) (*native.Owner, *tailcfg.DERPRegion) {
 		t.Helper()
 		regions, err := e.authority.ConfigureRegionalRelays(regionalTLS(e.tls, roots))
@@ -209,9 +245,10 @@ func outageFleet(t *testing.T, count int, first ...[]string) (client *tailnet.Au
 	for _, m := range machines {
 		machineOwner, region := owner(m)
 		startRelayEchoServer(t, machineOwner, m.authority, region)
-		terminals = append(terminals, &updatedMachine{t: t, machine: m.binding, clientAuthority: computer.authority, clientOwner: clientOwner, served: m.authority})
+		f.terminals = append(f.terminals, &updatedMachine{t: t, machine: m.binding, clientAuthority: computer.authority, clientOwner: clientOwner, served: m.authority})
 	}
-	return computer.authority, terminals, sockets["home-relay"], renew
+	f.client = computer.authority
+	return f
 }
 
 // Terminals to five machines return at once after an outage of their only relay. Their commands went to the other relay meanwhile; each
