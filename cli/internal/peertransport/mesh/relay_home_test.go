@@ -397,40 +397,106 @@ func TestHeardOnRenewsTheReplyRoute(t *testing.T) {
 }
 
 // A confirmed relay ends the guesses: the peer that answered there is reached there, the others on their home. A peer heard on its guess, one
-// with a real reply route and one guessed a moment ago keep what they have; what arrives on another relay proves nothing.
+// guessed on the confirmed relay, one with a real reply route and one guessed a moment ago keep what they have; what arrives on another
+// relay proves nothing.
 func TestAConfirmedRelayEndsTheProvisionalRoutes(t *testing.T) {
-	answered, other, heard, real, fresh := key.NewNode().Public(), key.NewNode().Public(), key.NewNode().Public(), key.NewNode().Public(), key.NewNode().Public()
-	s, one, two, three := startRoutesServer(t, time.Hour, answered, other, heard, real, fresh)
+	answered, other, heard, real, fresh, right := key.NewNode().Public(), key.NewNode().Public(), key.NewNode().Public(), key.NewNode().Public(), key.NewNode().Public(), key.NewNode().Public()
+	s, one, two, three := startRoutesServer(t, time.Hour, answered, other, heard, real, fresh, right)
 	contacts := map[key.NodePublic]PeerContact{}
-	for _, peer := range []key.NodePublic{answered, other, heard, real, fresh} {
+	for _, peer := range []key.NodePublic{answered, other, heard, real, fresh, right} {
 		contacts[peer] = PeerContact{Disco: key.NewDisco().Public(), Home: one.RegionID}
 	}
 	if err := s.SetPeerContacts(contacts); err != nil {
 		t.Fatal(err)
 	}
-	guess := func(peer key.NodePublic) {
+	guess := func(peer key.NodePublic, region tailcfg.DERPRegionID) {
 		t.Helper()
-		if err := s.SetProvisionalRelayRegion(peer, two.RegionID); err != nil {
+		if err := s.SetProvisionalRelayRegion(peer, region); err != nil {
 			t.Fatal(err)
 		}
-		awaitRegion(t, s, peer, two.RegionID, time.Second)
+		awaitRegion(t, s, peer, region, time.Second)
 	}
 	for _, peer := range []key.NodePublic{answered, other, heard, real} {
-		guess(peer)
+		guess(peer, two.RegionID)
 	}
+	guess(right, three.RegionID)
+	time.Sleep(20 * time.Millisecond) // Windows' clock moves in steps of up to 15.6 ms
 	before := time.Now()
-	guess(fresh)
+	guess(fresh, two.RegionID)
 	s.lb.heardOn(other, three.RegionID)
 	s.lb.heardOn(heard, two.RegionID)
 	if err := s.SetPeerRelayRegion(real, two.RegionID); err != nil {
 		t.Fatal(err)
 	}
 	s.SettleProvisionalRelays(answered, three.RegionID, before)
-	for peer, want := range map[key.NodePublic]tailcfg.DERPRegionID{answered: three.RegionID, other: one.RegionID, heard: two.RegionID, real: two.RegionID, fresh: two.RegionID} {
+	for peer, want := range map[key.NodePublic]tailcfg.DERPRegionID{answered: three.RegionID, other: one.RegionID, heard: two.RegionID, real: two.RegionID, fresh: two.RegionID, right: three.RegionID} {
 		awaitRegion(t, s, peer, want, time.Second)
 	}
-	s.SettleProvisionalRelays(answered, three.RegionID, time.Now()) // the next sweep
+	later := time.Now().Add(time.Second)
+	s.SettleProvisionalRelays(answered, three.RegionID, later) // the next sweep
 	awaitRegion(t, s, fresh, one.RegionID, time.Second)
+	awaitRegion(t, s, right, three.RegionID, time.Second)
+	s.SettleProvisionalRelays(answered, two.RegionID, later) // another relay is confirmed after it
+	awaitRegion(t, s, right, one.RegionID, time.Second)
+}
+
+// A guess that ran out before its peer answered is a route again with the answer, and that one runs out too.
+func TestAnAnswerRevivesAGuessThatRanOut(t *testing.T) {
+	peer := key.NewNode().Public()
+	s, one, two, three := startRoutesServer(t, 200*time.Millisecond, peer)
+	if err := s.SetPeerContacts(map[key.NodePublic]PeerContact{peer: {Disco: key.NewDisco().Public(), Home: one.RegionID}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetProvisionalRelayRegion(peer, two.RegionID); err != nil {
+		t.Fatal(err)
+	}
+	awaitRegion(t, s, peer, one.RegionID, 5*time.Second)
+	s.SettleProvisionalRelays(peer, three.RegionID, time.Now())
+	awaitRegion(t, s, peer, three.RegionID, time.Second)
+	awaitRegion(t, s, peer, one.RegionID, 5*time.Second)
+}
+
+// A machine that answered before is on another relay than the one it is expected on: its home is gone, or a guess is wrong. The next flow
+// finds it there, and the one after that asks there first.
+func TestAnAnsweredPeerIsFoundOnAnotherRelay(t *testing.T) {
+	envknob.Setenv("TS_DEBUG_ALWAYS_USE_DERP", "true")
+	t.Cleanup(func() { envknob.Setenv("TS_DEBUG_ALWAYS_USE_DERP", "") })
+	for name, c := range map[string]struct {
+		home  tailcfg.DERPRegionID
+		guess bool // it is expected on relay 1 by a guess, else by its home
+	}{"its home is gone": {home: 1}, "a guess is wrong": {home: 2, guess: true}} {
+		t.Run(name, func(t *testing.T) {
+			p := newUpdatedPair(t)
+			host := p.process(1, "host")
+			contact := func(home tailcfg.DERPRegionID) {
+				t.Helper()
+				if err := p.client.SetPeerContacts(map[key.NodePublic]PeerContact{p.hostKey.Public(): {Disco: host.lb.discoPublic(), Home: home}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			contact(1)
+			p.answers("before", p.dial(), "host", 5*time.Second)
+			if err := host.SetRelayRegions(testRegions(2)); err != nil {
+				t.Fatal(err)
+			}
+			if err := host.PrepareRelay(t.Context(), 2); err != nil {
+				t.Fatal(err)
+			}
+			contact(c.home)
+			if c.guess {
+				if err := p.client.SetProvisionalRelayRegion(p.hostKey.Public(), 1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := p.client.lb.peerDERPRegion(p.hostKey.Public()); got != 1 {
+				t.Fatalf("fixture: the machine is expected on relay %d", got)
+			}
+			p.answers("on the other relay", p.dial(), "host", 2*time.Second)
+			if got := p.client.lb.peerDERPRegion(p.hostKey.Public()); got != 2 {
+				t.Fatalf("the machine is still expected on relay %d", got)
+			}
+		})
+	}
 }
 
 // A machine that reports no home drops what its peers held as its home; a route pinned since stays.

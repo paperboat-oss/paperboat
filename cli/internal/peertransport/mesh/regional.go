@@ -212,7 +212,7 @@ func (b *locoBackend) setPeerRelayRegion(peer key.NodePublic, id tailcfg.DERPReg
 	return b.setReplyRoute(peer, id, false)
 }
 
-// SetProvisionalRelayRegion is SetPeerRelayRegion for a relay the peer has not been heard on yet.
+// SetProvisionalRelayRegion is SetPeerRelayRegion for a guess: a relay the peer has not been heard on yet.
 func (s *Server) SetProvisionalRelayRegion(peer key.NodePublic, id tailcfg.DERPRegionID) error {
 	if s.lb == nil {
 		return errors.New("mesh: server is not started")
@@ -221,7 +221,8 @@ func (s *Server) SetProvisionalRelayRegion(peer key.NodePublic, id tailcfg.DERPR
 }
 
 // SettleProvisionalRelays ends the guesses of SetProvisionalRelayRegion once a relay is confirmed: peer has answered on relay id and is
-// reached there, every other peer guessed before the given time is reached on its signed home again. What was heard on its guess stays.
+// reached there, every other peer guessed on another relay before the given time is reached on its signed home again. What was heard on
+// its guess stays.
 func (s *Server) SettleProvisionalRelays(peer key.NodePublic, id tailcfg.DERPRegionID, before time.Time) {
 	b := s.lb
 	if b == nil {
@@ -240,8 +241,8 @@ func (s *Server) SettleProvisionalRelays(peer key.NodePublic, id tailcfg.DERPReg
 			continue
 		}
 		if k == peer {
-			route.region, route.at, route.unproven = id, time.Now(), false
-		} else if route.at.Before(before) {
+			b.setReplyRouteLocked(k, id, false)
+		} else if route.region != id && route.at.Before(before) {
 			b.dropReplyRouteLocked(k)
 		}
 		moved = b.syncClientRegionLocked(k) || moved
@@ -265,14 +266,19 @@ func (b *locoBackend) setReplyRoute(peer key.NodePublic, id tailcfg.DERPRegionID
 	if b.clients[peer] == nil {
 		return errors.New("mesh: peer is not admitted")
 	}
-	b.dropReplyRouteLocked(peer)
-	route := &replyRoute{region: id, at: time.Now(), unproven: unproven}
-	route.timer = time.AfterFunc(b.routeTTLValue(), func() { b.expireReplyRoute(peer, route) })
-	mak.Set(&b.replyRoutes, peer, route)
+	b.setReplyRouteLocked(peer, id, unproven)
 	if b.syncClientRegionLocked(peer) {
 		b.updateServerMapLocked()
 	}
 	return nil
+}
+
+// setReplyRouteLocked replaces peer's reply route by a fresh one. b.mu must be held.
+func (b *locoBackend) setReplyRouteLocked(peer key.NodePublic, id tailcfg.DERPRegionID, unproven bool) {
+	b.dropReplyRouteLocked(peer)
+	route := &replyRoute{region: id, at: time.Now(), unproven: unproven}
+	route.timer = time.AfterFunc(b.routeTTLValue(), func() { b.expireReplyRoute(peer, route) })
+	mak.Set(&b.replyRoutes, peer, route)
 }
 
 // connectRelay readies this engine's carrier for region for a handshake: a live carrier is used as is; otherwise

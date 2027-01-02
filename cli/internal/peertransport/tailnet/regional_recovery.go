@@ -742,7 +742,8 @@ func (r *regionalRecovery) run(ctx context.Context) {
 		}
 		// With no pair, park before probes and map publications. receive still answers inbound relay control.
 		r.releaseIdlePair()
-		if r.pair() == "" && !r.repair.Load() {
+		pair := r.pair() // this sweep's: dials bind other peers meanwhile
+		if pair == "" && !r.repair.Load() {
 			if !r.relayDown() {
 				// Parked, not stopped: relayDown reads local state only, so a healthy listener still makes no request, no
 				// probe and no map publication, but a home carrier that ends while nothing wakes the loop (a latched
@@ -824,12 +825,12 @@ func (r *regionalRecovery) run(ctx context.Context) {
 		}
 		var peer key.NodePublic
 		for k, p := range peers {
-			if p.Identity.EndpointID == r.pair() {
+			if p.Identity.EndpointID == pair {
 				peer = k
 				break
 			}
 		}
-		if r.pair() != "" && peer.IsZero() {
+		if pair != "" && peer.IsZero() {
 			r.mu.Lock()
 			r.status = RegionalStatus{Redundancy: RedundancyNone, Reason: "pair_authority_expired"}
 			r.mu.Unlock()
@@ -1024,7 +1025,7 @@ func (r *regionalRecovery) run(ctx context.Context) {
 				r.authority.admission.restored(leaseGeneration)
 			}
 		}
-		if r.pair() == "" {
+		if pair == "" {
 			timer.Reset(regionalProbeDelay())
 			continue
 		}
@@ -1056,7 +1057,7 @@ func (r *regionalRecovery) run(ctx context.Context) {
 				}
 			}
 			freshPeer, peerValid := freshPeers[peer]
-			if snapshotErr != nil || !valid || freshPeer.Identity.EndpointID != r.pair() || !peerValid {
+			if snapshotErr != nil || !valid || !peerValid {
 				timer.Reset(regionalProbeDelay())
 				continue
 			}

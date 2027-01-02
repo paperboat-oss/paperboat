@@ -488,6 +488,9 @@ func (s *Server) meowed(src key.NodePublic, regionID tailcfg.DERPRegionID, answe
 			return
 		}
 		s.answeredBy(src, regionID, answer)
+		if s.lb.peerDERPRegion(src) != regionID { // it did not answer where it was expected (askElsewhere)
+			_ = s.lb.setPeerRelayRegion(src, regionID)
+		}
 		return
 	}
 	if w == nil || w.claimed || answer.nonce != w.nonce {
@@ -726,6 +729,22 @@ func (s *Server) question(peer key.NodePublic, nonce [meowNonceLen]byte, all boo
 	return meowPing{node: s.lb.pub, disco: s.lb.sys.MagicSock.Get().DiscoPublicKey(), nonce: nonce, start: s.startID, keep: s.kept(peer), all: all}.encode()
 }
 
+// askElsewhere sends a question for peer on every relay but region, where it does not answer: it may be on another one by now. Its
+// answer sets the route. It does not wait for the sends, each is bounded by relayConnectTimeout.
+func (s *Server) askElsewhere(ctx context.Context, peer key.NodePublic, region tailcfg.DERPRegionID, packet []byte) {
+	for _, other := range s.lb.relayRegionIDs() {
+		if other == region || !s.startBackground() {
+			continue
+		}
+		go func() {
+			defer s.background.Done()
+			if s.relayConnects.ensure(ctx, other, s.lb.connectRelay) == nil {
+				_ = s.lb.sys.MagicSock.Get().SendDERPPacketToRegion(peer, other, packet)
+			}
+		}()
+	}
+}
+
 // awaitProbe sends a restart probe to an answered peer until it is answered or probeRetries run out. An unanswered
 // probe does not fail the dial: the peer answered this engine before and its session may well be alive.
 func (s *Server) awaitProbe(ctx context.Context, peer key.NodePublic, nonce [meowNonceLen]byte, ack <-chan struct{}) error {
@@ -738,6 +757,9 @@ func (s *Server) awaitProbe(ctx context.Context, peer key.NodePublic, nonce [meo
 			err = mc.SendDERPPacketToRegion(peer, region, packet)
 		}
 		diagnosticlog.TryInfo("native underlay session", "stage", "meow_probe_send", "attempt", attempt, "failed", err != nil)
+		if err != nil || attempt == len(probeRetries)-1 {
+			s.askElsewhere(ctx, peer, region, packet)
+		}
 		select {
 		case <-ack:
 			diagnosticlog.TryInfo("native underlay session", "stage", "meow_acked", "probe", true)
