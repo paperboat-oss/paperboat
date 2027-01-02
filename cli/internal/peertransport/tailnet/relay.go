@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -108,7 +109,7 @@ func (a *Authority) applyRelayGrants(ctx context.Context, tokens []string, resto
 		}
 		a.relay.mu.Lock()
 		removed, added := relayGrantDiff(a.relay.grants, grants)
-		moved := relaysMoved(a.relay.grants, grants)
+		moved := relaysMoved(a.relay.grants, grants) || regional != nil && relayAddressMoved(a.relay.nodes, regional.Nodes, grants)
 		if added {
 			a.relay.retained = nil // a grant that adds a pair is never held back
 		} else if removed && len(a.withdrawing) > 0 && a.relay.retained == nil {
@@ -562,6 +563,15 @@ func relaysMoved(previous, next map[string]peernetwork.RelayGrant) bool {
 		}
 	}
 	return false
+}
+
+// relayAddressMoved reports whether a granted relay in use is listed at another address now: its connection may still count as alive.
+func relayAddressMoved(used map[tailcfg.DERPRegionID]RegionalNode, listed []RegionalNode, grants map[string]peernetwork.RelayGrant) bool {
+	return slices.ContainsFunc(listed, func(n RegionalNode) bool {
+		old, ok := used[regionalID(n.NodeID)]
+		_, granted := grants[n.NodeID]
+		return ok && granted && !reflect.DeepEqual(regionForNode(old), regionForNode(n))
+	})
 }
 
 // relayGrantDiff reports whether next drops some membership of previous and whether it adds one; a renewal of the same

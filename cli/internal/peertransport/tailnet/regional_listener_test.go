@@ -163,10 +163,37 @@ func TestRestoredListenerReachesRelaysThatArriveAfterStart(t *testing.T) {
 			t.Fatalf("relay added while idle: published %d regions, %d prepares, repair=%v", regions, e.prepares.Load()-quiet, r.repair.Load())
 		}
 
+		// A relay that only changes its address, while its old connection still counts as alive, is published at the new one; the same
+		// address again stays quiet.
+		candidates.Generation, node.EndpointIPv4 = 3, "8.8.4.4"
+		candidates.Nodes = []RegionalNode{node, added}
+		if err := a.ApplyRegionalCandidates(t.Context(), regionalToken(t, signer, candidates)); err != nil {
+			t.Fatal(err)
+		}
+		for round, moved := range []bool{true, false} {
+			quiet = e.prepares.Load()
+			if err := a.ApplyRelayGrants(t.Context(), []string{grant(node), grant(added)}); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(10 * time.Second)
+			synctest.Wait()
+			e.mu.Lock()
+			at := ""
+			for _, region := range e.published {
+				if region.RegionID == regionalID(node.NodeID) {
+					at = region.Nodes[0].IPv4
+				}
+			}
+			e.mu.Unlock()
+			if asked := e.prepares.Load() != quiet; at != "8.8.4.4" || asked != moved || r.repair.Load() {
+				t.Fatalf("round %d after a relay's address changed: published at %q, connected to=%v, repair=%v", round, at, asked, r.repair.Load())
+			}
+		}
+
 		// A team's logins look for the machine at the added relay: it is asked again often enough that the connection, which ends after a
 		// minute without a packet, stays, and only that one.
 		added.Keep = true
-		candidates.Generation, candidates.Nodes = 3, []RegionalNode{node, added}
+		candidates.Generation, candidates.Nodes = 4, []RegionalNode{node, added}
 		if err := a.ApplyRegionalCandidates(t.Context(), regionalToken(t, signer, candidates)); err != nil {
 			t.Fatal(err)
 		}

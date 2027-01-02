@@ -298,6 +298,8 @@ type replyRoute struct {
 	region tailcfg.DERPRegionID
 	at     time.Time
 	timer  *time.Timer
+	// unproven: a guess (SetProvisionalRelayRegion), until something of the peer arrives on it
+	unproven bool
 }
 
 func (b *locoBackend) routeTTLValue() time.Duration {
@@ -356,6 +358,7 @@ func (b *locoBackend) heardOn(peer key.NodePublic, region tailcfg.DERPRegionID) 
 	if route == nil || route.region != region || !b.dm.Regions[region].CanServeDERP() {
 		return
 	}
+	route.unproven = false
 	ttl, age := b.routeTTLValue(), time.Since(route.at)
 	if age < ttl/4 {
 		return

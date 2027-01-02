@@ -209,6 +209,29 @@ func (s *Server) SetPeerRelayRegion(peer key.NodePublic, id tailcfg.DERPRegionID
 // recovery selection. It never changes the peer's home (its signed region, peer_contacts.go); sends take the route while it
 // is fresh (replyRouteTTL) and the home after.
 func (b *locoBackend) setPeerRelayRegion(peer key.NodePublic, id tailcfg.DERPRegionID) error {
+	return b.setReplyRoute(peer, id, false)
+}
+
+// SetProvisionalRelayRegion is SetPeerRelayRegion for a relay the peer has not been heard on yet.
+func (s *Server) SetProvisionalRelayRegion(peer key.NodePublic, id tailcfg.DERPRegionID) error {
+	if s.lb == nil {
+		return errors.New("mesh: server is not started")
+	}
+	return s.lb.setReplyRoute(peer, id, true)
+}
+
+// PeerRelayUnproven is whether peer's reply route is a provisional one on which nothing of the peer arrived since.
+func (s *Server) PeerRelayUnproven(peer key.NodePublic) bool {
+	if s.lb == nil {
+		return false
+	}
+	s.lb.mu.Lock()
+	defer s.lb.mu.Unlock()
+	route := s.lb.replyRoutes[peer]
+	return route != nil && route.unproven
+}
+
+func (b *locoBackend) setReplyRoute(peer key.NodePublic, id tailcfg.DERPRegionID, unproven bool) error {
 	b.policyMu.Lock()
 	defer b.policyMu.Unlock()
 	b.mu.Lock()
@@ -223,7 +246,7 @@ func (b *locoBackend) setPeerRelayRegion(peer key.NodePublic, id tailcfg.DERPReg
 		return errors.New("mesh: peer is not admitted")
 	}
 	b.dropReplyRouteLocked(peer)
-	route := &replyRoute{region: id, at: time.Now()}
+	route := &replyRoute{region: id, at: time.Now(), unproven: unproven}
 	route.timer = time.AfterFunc(b.routeTTLValue(), func() { b.expireReplyRoute(peer, route) })
 	mak.Set(&b.replyRoutes, peer, route)
 	if b.syncClientRegionLocked(peer) {
