@@ -60,8 +60,7 @@ func (a *Authority) localEndpointReport() []string {
 // nothing: its set would take the place of the new worker's, which does not send an unchanged one again.
 func (a *Authority) endpointReportDue() *[]string {
 	current := a.localEndpointReport()
-	engine := a.listeningEngine()
-	replaced := engine != nil && engine.Replaced()
+	replaced := a.replaced()
 	a.reportMu.Lock()
 	defer a.reportMu.Unlock()
 	if replaced {
@@ -78,6 +77,12 @@ func (a *Authority) endpointReportDue() *[]string {
 	// this client accepts endpoints on delivered peer entries, and a machine with no
 	// candidate must still receive its peers'.
 	return &current
+}
+
+// replaced reports whether an update has started a later worker of this machine, which still runs.
+func (a *Authority) replaced() bool {
+	engine := a.listeningEngine()
+	return engine != nil && engine.Replaced()
 }
 
 // holdFirstReportLocked reports whether the first report still waits for candidates: until endpointFirstReportHold has
