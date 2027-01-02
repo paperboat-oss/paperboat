@@ -8,12 +8,16 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
+	"github.com/paperboat-oss/paperboat/cli/internal/errorreport"
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/machineevents"
 	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/server"
 	"github.com/paperboat-oss/paperboat/cli/internal/nativeprivate"
 	"github.com/paperboat-oss/paperboat/cli/internal/peertransport/streamauth"
@@ -291,6 +295,71 @@ func TestExitInUseOutlivesAServerThatIsAway(t *testing.T) {
 	}
 	if _, err := check(to(exit, "cli", "443", "f.example.com"), away); err == nil {
 		t.Fatalf("still let in after the limit: %v", err)
+	}
+}
+
+// The refresh after a break of the event stream may come when the server is away again: an exit node in use goes on then too.
+// An access that changed during the break, and a refused machine, still drop the kept answer.
+func TestExitInUseOutlivesASecondOutage(t *testing.T) {
+	away, refused := errors.New("server away"), errorreport.HTTPStatusFailure(&http.Response{StatusCode: http.StatusUnauthorized})
+	for name, test := range map[string]struct {
+		generation int64 // of the access after the first outage; 1 before it
+		second     error // how the event stream ends the second time
+		dropped    bool
+	}{"nothing changed": {1, away, false}, "access changed": {2, away, true}, "machine refused": {1, refused, true}} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var down atomic.Pointer[error]
+				var generation atomic.Int64
+				generation.Store(1)
+				hub, err := machineevents.NewWithWaiter(func(ctx context.Context, known map[machineevents.Topic]int64) (map[machineevents.Topic]int64, error) {
+					for ; ctx.Err() == nil; time.Sleep(time.Second) {
+						if failure := down.Load(); failure != nil {
+							return nil, *failure
+						}
+						if now := generation.Load(); known[machineevents.TopicMachineAccess] < now {
+							return map[machineevents.Topic]int64{machineevents.TopicMachineAccess: now}, nil
+						}
+					}
+					return nil, ctx.Err()
+				}, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				grants := &machineServiceGrants{changed: grantChanges(hub)}
+				if err := hub.Start(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				defer hub.Shutdown(context.Background())
+				connect := func(answer error) error {
+					binding := nativeprivate.Binding{ResourceKind: nativeprivate.KindExit, UserID: "user", AccessSessionID: "access", RouteID: "tcp:443", TargetAddress: "example.com:443", ExpiresAt: time.Now().Add(time.Minute)}
+					_, err := grants.check(t.Context(), binding, func(context.Context) (nativePrivateAuthority, error) {
+						return nativePrivateAuthority{ExpiresAt: serverclock.Now().Add(time.Minute)}, answer
+					})
+					return err
+				}
+				synctest.Wait()
+				if err := connect(nil); err != nil {
+					t.Fatal(err)
+				}
+				down.Store(&away)
+				time.Sleep(25 * time.Second) // longer than a restart: everybody refreshes within half a minute after it
+				generation.Store(test.generation)
+				down.Store(nil)
+				<-hub.Recovered()
+				synctest.Wait()
+				if test.generation == 1 {
+					if err := connect(nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+				down.Store(&test.second)
+				time.Sleep(40 * time.Second)
+				if err := connect(away); (err != nil) != test.dropped {
+					t.Fatalf("a new connection while the server is away again: %v", err)
+				}
+			})
+		})
 	}
 }
 
