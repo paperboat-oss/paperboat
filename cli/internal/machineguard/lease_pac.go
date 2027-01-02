@@ -180,7 +180,7 @@ func (g *guardServer) announceLeasePAC(ctx context.Context, settle time.Duration
 			if try <= 5 {
 				fmt.Fprintf(os.Stderr, "open browsers were not told about a changed private temporary tunnel PAC (attempt %d): %v\n", try, err)
 			}
-			if !errors.Is(err, errPACUnserved) && (try >= 5 || errors.Is(err, privateproxyconfig.ErrConflict)) { // the user's own change of the setting stays
+			if try >= 5 || errors.Is(err, privateproxyconfig.ErrConflict) { // the user's own change of the setting stays
 				break
 			}
 		}

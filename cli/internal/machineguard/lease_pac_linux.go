@@ -75,7 +75,7 @@ func (p *browserPAC) open() error {
 }
 
 // keep serves the PAC for the policy a guard before this one made, and reports whether there is one.
-func (p *browserPAC) keep() bool { return p.isSet() && p.open() == nil }
+func (p *browserPAC) keep() bool { return false }
 
 func (p *browserPAC) set(needed bool) error {
 	if needed {

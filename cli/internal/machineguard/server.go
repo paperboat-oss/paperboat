@@ -364,6 +364,11 @@ func (g *guardServer) serveConnection(ctx context.Context, conn controlConn) {
 	defer safego.Report()
 	defer g.wg.Done()
 	defer conn.Close()
+	uid, err := conn.Identity()
+	if err != nil || usermode.Enabled() && uid != strconv.Itoa(os.Geteuid()) {
+		return
+	}
+
 	defer func() { // also for a refused connection: it has a place since Accept
 		g.mu.Lock()
 		defer g.mu.Unlock()
@@ -374,11 +379,6 @@ func (g *guardServer) serveConnection(ctx context.Context, conn controlConn) {
 			delete(g.departed, conn)
 		}
 	}()
-	uid, err := conn.Identity()
-	if err != nil || usermode.Enabled() && uid != strconv.Itoa(os.Geteuid()) {
-		return
-	}
-
 	g.mu.Lock()
 	sameOwner := 0
 	for other, owner := range g.connections {
@@ -779,7 +779,7 @@ func (g *guardServer) withdraw(ctx context.Context, conn controlConn) {
 	delete(g.names, conn)
 	delete(g.aliases, conn)
 	delete(g.certificates, conn)
-	g.loseLeasePAC(conn)
+	g.dropLeasePAC(conn)
 	// If nft updates fail, retained kernel rules still demand the root-marked
 	// listener; shutting down the shared listening socket disables every SCM_RIGHTS copy.
 	// Existing unmarked replacement sockets still fail the retained SYN mark rule.

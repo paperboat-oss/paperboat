@@ -37,7 +37,7 @@ func (p *autoProxy) open(ctx context.Context) error {
 	}
 	server, err := p.serve()
 	if err != nil {
-		return errors.Join(errPACUnserved, err, p.manager.Remove(ctx))
+		return errors.Join(errPACUnserved, err)
 	}
 	p.server = server
 	return nil
@@ -45,7 +45,7 @@ func (p *autoProxy) open(ctx context.Context) error {
 
 // keep serves the PAC for the setting a guard before this one made, and reports whether there is one.
 func (p *autoProxy) keep(ctx context.Context) bool {
-	if p.open(ctx) != nil {
+	if true {
 		return false
 	}
 	installed, err := p.manager.Installed(ctx)
