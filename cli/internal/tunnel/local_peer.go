@@ -563,7 +563,7 @@ type localPeerConn struct {
 	mu                sync.Mutex
 	pending           []byte
 	pendingSequence   uint64
-	taken, ackedTaken uint64 // output bytes handed to Read, and the total the daemon was last told
+	taken, ackedTaken uint64 // output bytes Read handed out or dropped, and the total the daemon was last told
 	committedSequence uint64
 	sequenceSink      func(int)
 	delivered         func() int // see SkipDelivered
@@ -908,11 +908,13 @@ func (c *localPeerConn) Read(value []byte) (int, error) {
 			c.seenSequence = output.sequence
 		}
 		if output.sequence != 0 && output.sequence <= c.skipThrough {
+			c.ackTaken(len(output.data))
 			continue // replayed output another link already delivered
 		}
 		if start := output.sequence - uint64(len(output.data)); continues && len(output.data) > 0 && start < c.skipThrough {
 			// The replay arrives as one frame that starts before what the other link delivered: keep the rest. A frame
 			// that does not continue this link's cursor (a screen checkpoint) is not a byte range and is never cut.
+			c.ackTaken(int(c.skipThrough - start))
 			output.data = output.data[c.skipThrough-start:]
 		}
 		if len(output.data) > 0 {
@@ -933,8 +935,8 @@ func (c *localPeerConn) Read(value []byte) (int, error) {
 	return count, nil
 }
 
-// ackTaken tells the daemon (localPeerTerminalAck) how much output Read has handed out, every localPeerAckStepBytes. A failed
-// write is the lost link, which the read loop reports.
+// ackTaken tells the daemon (localPeerTerminalAck) how much output Read has handed out or dropped, every
+// localPeerAckStepBytes. A failed write is the lost link, which the read loop reports.
 func (c *localPeerConn) ackTaken(count int) {
 	c.taken += uint64(count)
 	if c.exec || c.taken-c.ackedTaken < localPeerAckStepBytes {

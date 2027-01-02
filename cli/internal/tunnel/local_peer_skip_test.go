@@ -1,11 +1,14 @@
 package tunnel
 
 import (
+	"bytes"
+	"context"
 	"encoding/binary"
 	"io"
 	"net"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A probe link attaches from the cursor of its dial while the stalled link it replaces still delivers output. An
@@ -70,5 +73,64 @@ func TestLocalPeerConnTrimsAReplayFrameThatStraddlesWhatAnotherLinkDelivered(t *
 				t.Fatalf("output after adoption = %q (%v), want %q", got, err, tc.want)
 			}
 		})
+	}
+}
+
+// replayRemote replays output from the start, as a link dialed while another one was silent.
+type replayRemote struct {
+	*localPeerRemote
+	cursor *LocalPeerCursorBridge
+	output []byte
+	at     int
+}
+
+func (r *replayRemote) Read(value []byte) (int, error) {
+	if r.at == len(r.output) {
+		return r.localPeerRemote.Read(value) // nothing more until the link closes
+	}
+	count := copy(value, r.output[r.at:])
+	r.at += count
+	r.cursor.RecordSequence(r.at)
+	return count, nil
+}
+
+// The daemon sends only so far ahead of what the terminal took. Replayed output the terminal drops counts as taken, or
+// the link stands still once more than that was dropped.
+func TestLocalPeerConnGoesOnAfterDroppingMoreThanTheDaemonSendsAhead(t *testing.T) {
+	remoteClient, remoteServer := net.Pipe()
+	defer remoteClient.Close()
+	client, daemon := net.Pipe()
+	output := make([]byte, 10*localPeerWindowBytes)
+	for i := range output {
+		output[i] = byte(i >> 8)
+	}
+	cursor := &LocalPeerCursorBridge{}
+	served := make(chan error, 1)
+	go func() {
+		served <- ServeLocalPeerTerminalConn(context.Background(), daemon, &replayRemote{localPeerRemote: &localPeerRemote{Conn: remoteServer}, cursor: cursor, output: output}, cursor)
+	}()
+	connection, err := NewLocalPeerConn(client, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delivered := 3*localPeerWindowBytes + 30<<10 // ends inside a frame
+	connection.(interface{ SkipDelivered(func() int) }).SkipDelivered(func() int { return delivered })
+	got, read := make([]byte, len(output)-delivered), make(chan error, 1)
+	go func() {
+		_, err := io.ReadFull(connection, got)
+		read <- err
+	}()
+	select {
+	case err = <-read:
+	case <-time.After(5 * time.Second):
+		err = context.DeadlineExceeded
+	}
+	_ = connection.Close()
+	<-served
+	if err != nil {
+		t.Fatalf("the link stopped after the dropped output: %v", err)
+	}
+	if !bytes.Equal(got, output[delivered:]) {
+		t.Fatal("the output after the dropped part is not what follows it")
 	}
 }
