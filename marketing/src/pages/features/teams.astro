@@ -1,0 +1,122 @@
+---
+import Feature from "../../layouts/Feature.astro"
+import Shot from "../../components/front/Shot.astro"
+import Part from "../../components/front/Part.astro"
+import Cells from "../../components/front/Cells.astro"
+import Facts from "../../components/front/Facts.astro"
+import Piece from "../../components/front/Piece.astro"
+import Split from "../../components/front/Split.astro"
+import { auditRetention, docsUrl, flowLogRetention, plans, samlAddon, schemaUrl } from "../../site"
+
+const basics = [
+  ["Membership opens nothing", "A new member sees the team. Each machine is given to them on purpose."],
+  ["One permission at a time", "A terminal on staging, files on the build server, port 5432 on the database."],
+  ["For a month, or for good", "Take a permission back, and open connections end too."],
+  ["Gone when they leave", "Remove someone, and their access and their API tokens stop."],
+] as const
+const access = [
+  ["Six permissions", "Terminal, commands, SSH, files, tunnels and private ports, for each person and machine."],
+  ["Machines stay yours", "Share your own machine with the team, or hand it over so that it stays when you leave."],
+  ["New machines wait", "A machine that a member adds needs an admin's yes, unless you turn that off."],
+] as const
+const rules = [
+  ["Who gains, who loses", "Before you save, you see everyone whose access a change moves."],
+  ["Tests in the file", "Write down who must never get in. A change that lets them in isn't saved."],
+  ["Every version kept", "Go back to any of the last 100."],
+] as const
+const log = [
+  ["Refusals too", "Who was turned away, from which machine, and which rule did it."],
+  ["Never the contents", "No terminal output, keystrokes, file names or secrets."],
+  ["To your own system", "As CSV or JSON, or streamed over HTTPS or to an S3 bucket."],
+] as const
+const roles = [
+  ["Owner", "Everything. There is one, and the role can be handed over."],
+  ["Admin", "Members, settings, security, the rules and the log."],
+  ["Billing", "Payment."],
+  ["Auditor", "Reads what an admin reads. Changes nothing."],
+  ["Member", "Sees the team, and uses what a rule gives them."],
+]
+const facts = [
+  ["Price", `${plans[2].price} a seat each month, or ${plans[2].yearly} a year.`],
+  ["Company sign-in", `OpenID Connect is included. SAML is ${samlAddon.price}.`],
+  ["Directory sync", "SCIM 2.0 from Okta, Entra ID and others, or Google."],
+  ["Activity log", `${auditRetention[2]}. On Free ${auditRetention[0]}, on Pro ${auditRetention[1]}.`],
+  ["Network log", `${flowLogRetention[2]}. On Pro ${flowLogRetention[1]}, on Free not kept.`],
+]
+const faq = [
+  {
+    q: "Do I need the Team plan for rules and API tokens?",
+    a: "No. On Free and Pro they work for your own machines, for example to give a CI job commands on one machine and nothing else.",
+  },
+  {
+    q: "What can someone with a terminal do?",
+    a: "Everything the account that installed Paperboat there can do. A permission decides whether they get in, and isn't a sandbox.",
+  },
+  {
+    q: "Can members see each other's terminals?",
+    a: "No. Only when the person who opened it shares it.",
+  },
+  {
+    q: "What happens when our identity provider is down?",
+    a: "The owner and up to five people you name get in without it. The log records each time they do.",
+  },
+  {
+    q: "Can an AI agent write the rules?",
+    a: `Yes, from the <a href="${schemaUrl("policy")}" target="_blank" rel="noopener">schema</a>. You still see who gains and loses access before you save.`,
+  },
+]
+---
+
+<Feature
+  slug="teams"
+  title="Zero-trust access for teams | Paperboat"
+  description="Zero-trust access for your team: rules per person, machine and action, a policy you can read and an audit log."
+  headline="Share machines with your team, not passwords"
+  lead="Give each person a terminal here and a database port there. What no rule allows is refused, also inside the network."
+  docs="/teams"
+  scene="fuji"
+  facts={facts}
+  faq={faq}
+  related={["recordings", "ssh", "private-access"]}
+  compare="teleport"
+>
+  <Shot
+    slot="visual"
+    name="team-dark"
+    alt="The team Acme in the console: eight members with their roles, among them an owner, two admins and a billing admin"
+  />
+  <Cells slot="first" items={basics} />
+
+  <Part id="access-title" title="Decide for each machine">
+    <Split items={access} scene="dunes">
+      <Piece name="access" label="Who may use the machine staging-1, and what each of them may do there" />
+    </Split>
+  </Part>
+
+  <Part
+    id="rules-title"
+    title="Or write rules for all of them"
+    lead="One file says who may do what, in groups of people and tags of machines. It fits on a screen, and anyone can check it."
+    link={["Read about the file", `${docsUrl}/policy-file`]}
+    dark
+  >
+    <div class="scene whole wide g-tide">
+      <Shot name="policy" alt="The policy file of a team in the console: groups, tags, three rules and two tests" />
+    </div>
+    <Cells items={rules} />
+  </Part>
+
+  <Part id="log-title" title="Know who did what">
+    <div class="scene whole wide g-sage">
+      <Shot
+        name="logs-dark"
+        alt="The activity of a team in the console: who opened access to which machine, and one person who was refused"
+      />
+    </div>
+    <Cells items={log} />
+  </Part>
+
+  <Part id="sign-in-title" title="Roles for running the team" lead="A role never gives access to a machine.">
+    <Facts rows={roles} label="The five roles in a team" />
+  </Part>
+</Feature>

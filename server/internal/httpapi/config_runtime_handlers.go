@@ -1,0 +1,49 @@
+package httpapi
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+
+	"github.com/paperboat-oss/paperboat/server/internal/controlplane"
+	"github.com/paperboat-oss/paperboat/shared/base64url"
+)
+
+func configRuntimeGet(service *controlplane.ConfigRuntimeService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		body, err := io.ReadAll(io.LimitReader(r.Body, 4097))
+		if err != nil || len(body) > 4096 || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			writeError(w, r, http.StatusBadRequest, "runtime_invalid", "Configuration runtime request is invalid.")
+			return
+		}
+		var input struct{}
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		if decoder.Decode(&input) != nil || !errors.Is(decoder.Decode(&struct{}{}), io.EOF) {
+			writeError(w, r, http.StatusBadRequest, "runtime_invalid", "Configuration runtime request is invalid.")
+			return
+		}
+		proof, proofErr := base64url.Decode(r.Header.Get("X-Paperboat-Machine-Proof"))
+		identity := strings.TrimSpace(r.Header.Get("X-Paperboat-Machine-Identity"))
+		credential, ok := bearerToken(r)
+		if proofErr != nil || identity == "" || !ok {
+			writeError(w, r, http.StatusUnauthorized, "runtime_invalid", "Configuration runtime authorization is invalid.")
+			return
+		}
+		descriptor, err := service.Get(r.Context(), identity, credential, proof, body, r.Method, r.URL.Path)
+		if err != nil {
+			if errors.Is(err, controlplane.ErrConfigRuntimeInvalid) {
+				logHTTPRejection(r, http.StatusUnauthorized, "runtime_invalid", err)
+				writeError(w, r, http.StatusUnauthorized, "runtime_invalid", "Configuration runtime authorization is invalid.")
+			} else {
+				writeError(w, r, http.StatusServiceUnavailable, "configuration_unavailable", "Configuration runtime details are temporarily unavailable.", err)
+			}
+			return
+		}
+		noStore(w)
+		writeJSON(w, http.StatusOK, SuccessResponse{Data: descriptor})
+	}
+}

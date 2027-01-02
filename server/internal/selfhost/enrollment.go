@@ -1,0 +1,735 @@
+package selfhost
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"database/sql"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/paperboat-oss/paperboat/server/internal/secrets"
+	"github.com/paperboat-oss/paperboat/shared/backoff"
+	"github.com/paperboat-oss/paperboat/shared/base64url"
+	"github.com/paperboat-oss/paperboat/shared/edgeports"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type EnrollRequest struct {
+	Address string       `json:"address"`
+	Code    string       `json:"code"`
+	Scope   Scope        `json:"scope"`
+	join    *joining     // the install command it joins with
+	machine *machineNode // the machine of the installation whose node this is
+}
+type Component struct {
+	Capability     string `json:"capability"`
+	TCPPort        int    `json:"tcp_port"`
+	QUICPort       int    `json:"quic_port"`
+	Region         string `json:"region"`
+	FailureDomain  string `json:"failure_domain"`
+	UsagePublicKey string `json:"usage_public_key,omitempty"`
+}
+type Inspection struct {
+	Version                      int         `json:"version"`
+	Nonce                        string      `json:"nonce"`
+	InstallationKey              string      `json:"installation_key"`
+	Name                         string      `json:"name"`
+	EndpointHost                 string      `json:"endpoint_host"`
+	EndpointIPv6                 string      `json:"endpoint_ipv6,omitempty"`
+	InfrastructureTLSCertificate string      `json:"infrastructure_tls_certificate"`
+	ExpiresAt                    int64       `json:"expires_at"`
+	Components                   []Component `json:"components"`
+	Signature                    string      `json:"signature,omitempty"`
+}
+type Registered struct {
+	InstallationID    string `json:"installation_id"`
+	NodeID            string `json:"node_id"`
+	RuntimeCredential string `json:"runtime_credential"`
+	NodeGeneration    uint64 `json:"node_generation"`
+	UsageKeyID        string `json:"usage_key_id,omitempty"`
+	EdgePool          string `json:"edge_pool"`
+}
+type RegisteredComponent struct {
+	Capability string `json:"capability"`
+	Registered
+}
+type claimRequest struct {
+	ClaimID     string                `json:"claim_id"`
+	ScopeType   string                `json:"scope_type"`
+	ScopeID     string                `json:"scope_id"`
+	ControlURL  string                `json:"control_url"`
+	Components  []RegisteredComponent `json:"components"`
+	JWKS        json.RawMessage       `json:"jwks"`
+	Revocations json.RawMessage       `json:"revocations,omitempty"`
+}
+type receiptComponent struct {
+	Capability     string `json:"capability"`
+	InstallationID string `json:"installation_id"`
+	NodeID         string `json:"node_id"`
+	NodeGeneration uint64 `json:"node_generation"`
+}
+type receipt struct {
+	ClaimID         string             `json:"claim_id"`
+	ScopeType       string             `json:"scope_type"`
+	ScopeID         string             `json:"scope_id"`
+	InstallationKey string             `json:"installation_key"`
+	Components      []receiptComponent `json:"components"`
+	Signature       string             `json:"signature,omitempty"`
+}
+
+func verifySigned(key, signature string, value any) error {
+	pub, err := publicKey(key)
+	if err != nil {
+		return err
+	}
+	sig, err := base64url.Decode(signature)
+	b, _ := json.Marshal(value)
+	if err != nil || !ed25519.Verify(pub, b, sig) {
+		return ErrUnauthorized
+	}
+	return nil
+}
+func parseCode(code string) ([]byte, string, error) {
+	parts := strings.Split(code, ".")
+	if len(parts) != 3 || parts[0] != "pbh1" {
+		return nil, "", ErrInvalid
+	}
+	pin, e := base64url.Decode(parts[1])
+	secret, e2 := base64url.Decode(parts[2])
+	if e != nil || e2 != nil || len(pin) != 32 || len(secret) != 32 {
+		return nil, "", ErrInvalid
+	}
+	return pin, parts[2], nil
+}
+func claimTarget(ctx context.Context, address string, allowed func(netip.Addr) bool) (host, addressPort string, err error) {
+	if address == "" || len(address) > 300 || strings.ContainsAny(address, "/@?#\\ ") {
+		return "", "", ErrInvalid
+	}
+	host = address
+	port := strconv.Itoa(edgeports.Claim)
+	if h, p, e := net.SplitHostPort(address); e == nil {
+		host, port = h, p
+	} else if strings.Contains(address, ":") {
+		if _, e = netip.ParseAddr(strings.Trim(address, "[]")); e != nil {
+			return "", "", ErrInvalid
+		}
+		host = strings.Trim(address, "[]")
+	}
+	n, e := strconv.Atoi(port)
+	if e != nil || n < 1 || n > 65535 {
+		return "", "", ErrInvalid
+	}
+	ips, e := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if e != nil || len(ips) == 0 || len(ips) > 8 {
+		return "", "", ErrUnreachable
+	}
+	for _, ip := range ips {
+		if !allowed(ip) {
+			return "", "", ErrInvalid
+		}
+	}
+	return host, net.JoinHostPort(ips[0].String(), port), nil
+}
+
+// PinnedTransport dials address and accepts only a TLS 1.3 server certificate whose SPKI SHA-256 is pin.
+func PinnedTransport(pin []byte, address string) *http.Transport {
+	return &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, address)
+	}, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true, VerifyConnection: func(cs tls.ConnectionState) error {
+		if len(cs.PeerCertificates) == 0 {
+			return ErrUnauthorized
+		}
+		cert := cs.PeerCertificates[0]
+		sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+		if subtle.ConstantTimeCompare(sum[:], pin) != 1 || time.Now().Before(cert.NotBefore) || !time.Now().Before(cert.NotAfter) {
+			return ErrUnauthorized
+		}
+		for _, usage := range cert.ExtKeyUsage {
+			if usage == x509.ExtKeyUsageServerAuth || usage == x509.ExtKeyUsageAny {
+				return nil
+			}
+		}
+		return ErrUnauthorized
+	}}}
+}
+
+type requestNodeFailure struct {
+	status int
+	cause  error
+}
+
+func (*requestNodeFailure) Error() string { return "self-host endpoint request failed" }
+
+func (e *requestNodeFailure) Unwrap() []error {
+	if e.cause == nil {
+		return nil
+	}
+	return []error{e.cause}
+}
+
+func (e *requestNodeFailure) DiagnosticStatus() int { return e.status }
+
+var errTrailingNodeResponse = errors.New("self-host endpoint returned trailing response data")
+
+func requestNodeStatusFailure(status int) error {
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return ErrUnauthorized
+	case http.StatusGone:
+		return ErrExpired
+	case http.StatusConflict:
+		return ErrUsed
+	default:
+		return &requestNodeFailure{status: status}
+	}
+}
+
+func requestNode(ctx context.Context, c *http.Client, target, secret string, in, out any) (returnErr error) {
+	b, e := json.Marshal(in)
+	if e != nil {
+		return &requestNodeFailure{cause: e}
+	}
+	req, e := http.NewRequestWithContext(ctx, "POST", target, bytes.NewReader(b))
+	if e != nil {
+		return &requestNodeFailure{cause: e}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+secret)
+	resp, e := c.Do(req)
+	if e != nil {
+		return &requestNodeFailure{cause: e}
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			returnErr = &requestNodeFailure{status: resp.StatusCode, cause: errors.Join(returnErr, closeErr)}
+		}
+	}()
+	if resp.StatusCode != 200 {
+		return requestNodeStatusFailure(resp.StatusCode)
+	}
+	dec := json.NewDecoder(io.LimitReader(resp.Body, (1<<20)+1))
+	if err := dec.Decode(out); err != nil {
+		return &requestNodeFailure{status: resp.StatusCode, cause: err}
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			err = errTrailingNodeResponse
+		}
+		return &requestNodeFailure{status: resp.StatusCode, cause: err}
+	}
+	return nil
+}
+
+// inspectNode retries a read-only inspection twice when the helper is briefly busy (503 "installation busy;
+// retry" while its state lock is held) or the connection fails before any response. Claim is never retried.
+func inspectNode(ctx context.Context, c *http.Client, target, secret, nonce string, out *Inspection) error {
+	for attempt := 1; ; attempt++ {
+		e := requestNode(ctx, c, target, secret, map[string]string{"nonce": nonce}, out)
+		var failure *requestNodeFailure
+		if attempt == 3 || !errors.As(e, &failure) || !retryableInspection(failure, e) {
+			return e
+		}
+		select {
+		case <-ctx.Done():
+			return e
+		case <-time.After(backoff.Retry(attempt, 200*time.Millisecond, time.Second)):
+		}
+	}
+}
+
+// retryableInspection is a helper busy with its state lock (503) or a connection that failed before any response.
+// A certificate or pin failure is never transient: the endpoint is not the node the code names.
+func retryableInspection(failure *requestNodeFailure, err error) bool {
+	if failure.status != 0 {
+		return failure.status == http.StatusServiceUnavailable
+	}
+	var verification *tls.CertificateVerificationError
+	var unknown x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	var invalid x509.CertificateInvalidError
+	return !errors.Is(err, ErrUnauthorized) && !errors.As(err, &verification) && !errors.As(err, &unknown) &&
+		!errors.As(err, &hostname) && !errors.As(err, &invalid)
+}
+
+// inspected is a node that proved it holds the code's identity, before anything is recorded.
+type inspected struct {
+	scope        Scope
+	inspection   Inspection
+	client       *http.Client
+	target       string
+	claimAddress string
+	secret       string
+	pin          []byte
+	closeIdle    func()
+}
+
+// inspect authorizes the scope and asks the node at in.Address, over the code's pinned identity, what it is.
+func (s *Service) inspect(ctx context.Context, actor string, in EnrollRequest, operator bool) (_ *inspected, returnErr error) {
+	if !s.available() || s.ControlURL == "" || s.TrustDocuments == nil {
+		return nil, ErrUnauthorized
+	}
+	authorize := s.authorizeScope
+	if in.join != nil { // the machine asks: openJoin has checked the line, and its maker is not here to sign in
+		authorize = s.scopeRight
+	}
+	scope, e := authorize(ctx, actor, in.Scope, true, operator)
+	if e != nil {
+		return nil, e
+	}
+	pin, secret, e := parseCode(in.Code)
+	if e != nil {
+		return nil, e
+	}
+	host, address, e := claimTarget(ctx, in.Address, s.ingressFor(scope.Kind))
+	claimAddress := address
+	if s.DialAddress != nil {
+		address, e = s.DialAddress(ctx, in.Address)
+		host = "localhost"
+	}
+	if e != nil {
+		return nil, e
+	}
+	transport := PinnedTransport(pin, address)
+	defer func() {
+		if returnErr != nil {
+			transport.CloseIdleConnections()
+		}
+	}()
+	client := &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	target := (&url.URL{Scheme: "https", Host: net.JoinHostPort(host, strconv.Itoa(edgeports.Claim))}).String()
+	nonce := randomToken(32)
+	var inspection Inspection
+	if e = inspectNode(ctx, client, target+"/v1/selfhost/inspect", secret, nonce, &inspection); e != nil {
+		return nil, e
+	}
+	sig := inspection.Signature
+	inspection.Signature = ""
+	if e = verifySigned(inspection.InstallationKey, sig, inspection); e != nil {
+		return nil, e
+	}
+	inspection.Signature = sig
+	if inspection.Version != 1 || inspection.Nonce != nonce || !validLabel(inspection.Name, 80) || !validHost(inspection.EndpointHost, s.ingressFor(scope.Kind)) || len(inspection.Components) < 1 || len(inspection.Components) > 2 {
+		return nil, ErrInvalid
+	}
+	if scope.Kind != "global" && s.Names != nil && s.Names.owns(inspection.EndpointHost) {
+		return nil, invalidRegion("%s is a name for this Paperboat server's own nodes. Run the install command with --endpoint-host and this node's own address or name.", inspection.EndpointHost)
+	}
+	block, _ := pem.Decode([]byte(inspection.InfrastructureTLSCertificate))
+	if block == nil {
+		return nil, ErrInvalid
+	}
+	cert, e := x509.ParseCertificate(block.Bytes)
+	if e != nil {
+		return nil, ErrInvalid
+	}
+	sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+	if subtle.ConstantTimeCompare(sum[:], pin) != 1 || cert.VerifyHostname(inspection.EndpointHost) != nil {
+		return nil, ErrUnauthorized
+	}
+	seen := map[string]bool{}
+	for _, c := range inspection.Components {
+		if seen[c.Capability] || !validComponent(c) {
+			return nil, ErrInvalid
+		}
+		seen[c.Capability] = true
+		if c.Capability == "tunnel" {
+			if _, e = publicKey(c.UsagePublicKey); e != nil || c.UsagePublicKey == inspection.InstallationKey {
+				return nil, ErrInvalid
+			}
+		}
+	}
+	if j := in.join; j != nil {
+		// pbh installed what the token told it (JoinTarget): both roles, in the token's region, and a node for everyone under the name it was
+		// given, or without names under the address it answers at.
+		misnamed := j.global() && inspection.EndpointHost != s.joinHost(j)
+		if j.global() && s.Names == nil {
+			dialed, _, _ := net.SplitHostPort(claimAddress)
+			misnamed = !sameHost(inspection.EndpointHost, dialed)
+		}
+		if misnamed || len(inspection.Components) != 2 || inspection.Components[0].Region != j.region || inspection.Components[1].Region != j.region {
+			return nil, invalidRegion("This machine was installed for something else. Run `pbh uninstall` on it, then the install command again.")
+		}
+	}
+	if in.machine != nil && !in.machine.matches(inspection) {
+		return nil, errMachineSetup
+	}
+	return &inspected{scope: scope, inspection: inspection, client: client, target: target, claimAddress: claimAddress, secret: secret, pin: pin, closeIdle: transport.CloseIdleConnections}, nil
+}
+
+func (s *Service) Enroll(ctx context.Context, actor string, in EnrollRequest, operator bool) ([]Installation, error) {
+	// Inspect, port checks, publish, the nameservers serving the record (AuthoritativeServed) and the claim.
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	n, e := s.inspect(ctx, actor, in, operator)
+	if e != nil {
+		return nil, e
+	}
+	defer n.closeIdle()
+	scope, inspection, client, target := n.scope, n.inspection, n.client, n.target
+	addresses, _, e := s.nodeAddresses(ctx, scope, inspection, n.claimAddress, n.secret, n.pin)
+	if e != nil {
+		return nil, e
+	}
+	components, claimID, e := s.reserve(ctx, actor, scope, inspection, n.pin, in.join, in.machine, n.claimAddress, addresses)
+	if e != nil {
+		return nil, e
+	}
+	// The record is at the provider before the claim, so the node is never registered and given to machines without it.
+	// A failure here is retried with the same name.
+	if addresses != nil {
+		if e = s.Names.Publisher.Publish(ctx, nodeNamePublication(inspection.EndpointHost, addresses, s.now())); e != nil {
+			return nil, e
+		}
+		if s.Names.Served != nil {
+			if e = s.Names.Served(ctx, inspection.EndpointHost, addresses); e != nil {
+				return nil, e
+			}
+		}
+	}
+	jwks, revocations, e := s.TrustDocuments(ctx)
+	if e != nil {
+		return nil, e
+	}
+	claim := claimRequest{ClaimID: claimID, ScopeType: scope.Kind, ScopeID: scope.ID, ControlURL: s.ControlURL, Components: components, JWKS: jwks, Revocations: revocations}
+	var accepted receipt
+	if e = requestNode(ctx, client, target+"/v1/selfhost/claim", n.secret, claim, &accepted); e != nil {
+		return nil, e
+	}
+	sig := accepted.Signature
+	accepted.Signature = ""
+	if accepted.ClaimID != claimID || accepted.ScopeType != scope.Kind || accepted.ScopeID != scope.ID || accepted.InstallationKey != inspection.InstallationKey || len(accepted.Components) != len(components) {
+		return nil, ErrUnauthorized
+	}
+	if e = verifySigned(accepted.InstallationKey, sig, accepted); e != nil {
+		return nil, e
+	}
+	for idx, c := range components {
+		r := accepted.Components[idx]
+		if r.Capability != c.Capability || r.InstallationID != c.InstallationID || r.NodeID != c.NodeID || r.NodeGeneration != c.NodeGeneration {
+			return nil, ErrUnauthorized
+		}
+	}
+	if e = s.completeClaim(ctx, actor, scope, claimID, inspection, in.machine); e != nil {
+		return nil, e
+	}
+	// A server enrolled into one of the workspace's pair regions serves it from now on.
+	if _, e = s.database.SQL().ExecContext(ctx, syncTunnelPoolSQL, scope.Kind, scope.ID, nodesPerScope); e != nil {
+		return nil, portTaken(e)
+	}
+	return s.list(ctx, actor, scope, operator)
+}
+func (s *Service) reserve(ctx context.Context, actor string, scope Scope, i Inspection, pin []byte, join *joining, machine *machineNode, claimAddress string, addresses []string) (registered []RegisteredComponent, resultClaimID string, returnErr error) {
+	tx, e := s.database.SQL().BeginTx(ctx, nil)
+	if e != nil {
+		return nil, "", e
+	}
+	defer func() { returnErr = withTransactionRollbackFailure("reserve_enrollment", returnErr, tx.Rollback()) }()
+	key, _ := publicKey(i.InstallationKey)
+	if _, e = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, i.InstallationKey); e != nil {
+		return nil, "", e
+	}
+	if join != nil {
+		if e = lockMaker(findSQL(ctx, tx), join); e != nil {
+			return nil, "", e
+		}
+	}
+	if e = lockTeamWrite(findSQL(ctx, tx), actor, scope); e != nil {
+		return nil, "", e
+	}
+	if e = lockScope(ctx, tx, scope); e != nil {
+		return nil, "", e
+	}
+	if machine != nil {
+		if e = s.bindMachine(ctx, tx, machine, key); e != nil {
+			return nil, "", e
+		}
+	}
+	if scope.Kind == "global" {
+		if e = s.hostFree(ctx, tx, i.EndpointHost, key); e != nil {
+			return nil, "", e
+		}
+	}
+	if e = s.checkReserveRegions(ctx, tx, scope, i, join); e != nil {
+		return nil, "", e
+	}
+	var existing int
+	if e = tx.QueryRowContext(ctx, `SELECT count(*) FROM paperboat.selfhost_installations WHERE installation_public_key=$1`, []byte(key)).Scan(&existing); e != nil {
+		return nil, "", e
+	}
+	if existing != 0 && existing != len(i.Components) {
+		return nil, "", ErrUsed
+	}
+	// Only per-scope bounds: a server-wide total would let one scope's installations refuse every other scope's.
+	has := place{tunnel: true, relay: true}
+	if existing == 0 {
+		if has, e = placeFor(findSQL(ctx, tx), scope, ""); e != nil {
+			return nil, "", e
+		}
+		if has.full != nil && join == nil && machine == nil { // no server, so no switch
+			return nil, "", has.full
+		}
+	}
+	name, server := i.Name, sql.NullString{}
+	if machine != nil {
+		name = machine.name
+		if server.String, e = s.addMachineServer(ctx, tx, machine, key, scope, has); e != nil {
+			return nil, "", e
+		}
+		server.Valid = true
+	}
+	if join != nil {
+		name = join.name
+		if server.String, e = join.reserveServer(ctx, tx, key, claimAddress, has, s.now()); e != nil {
+			return nil, "", e
+		}
+		server.Valid = true
+	}
+	claimID := "claim_" + randomIdentity()
+	out := []RegisteredComponent{}
+	for _, c := range i.Components {
+		var r Registered
+		var kind, id, state, oldClaim string
+		var retired, complete bool
+		var ciphertext []byte
+		e = tx.QueryRowContext(ctx, `SELECT i.id,i.node_id,i.runtime_ciphertext,i.state,i.scope_kind,i.scope_id,i.claim_id,i.claim_complete,n.state='retired'
+FROM paperboat.selfhost_installations i JOIN paperboat.control_tunnel_nodes n ON n.id=i.node_id WHERE i.installation_public_key=$1 AND i.capability=$2 FOR NO KEY UPDATE OF i,n`, []byte(key), c.Capability).
+			Scan(&r.InstallationID, &r.NodeID, &ciphertext, &state, &kind, &id, &oldClaim, &complete, &retired)
+		if e == nil {
+			if state != "active" || retired { // a retired node never starts again
+				return nil, "", ErrRevoked
+			}
+			if kind != scope.Kind || id != scope.ID {
+				return nil, "", ErrUsed
+			}
+			claimID = oldClaim
+			r.RuntimeCredential, e = secrets.Decrypt(s.key, ciphertext)
+			if e != nil {
+				return nil, "", e
+			}
+			if e = tx.QueryRowContext(ctx, `SELECT 1 FROM paperboat.control_tunnel_nodes WHERE id=$1 AND tls_spki_sha256=$2 AND endpoint_host=$3 AND endpoint_tcp_port=$4 AND endpoint_quic_port=$5`, r.NodeID, pin, i.EndpointHost, c.TCPPort, c.QUICPort).Scan(&r.NodeGeneration); e != nil {
+				return nil, "", ErrUsed
+			}
+			// A moved server: its name points at the new address, and the ingress there has not been verified yet.
+			if moved, e := tx.ExecContext(ctx, `UPDATE paperboat.selfhost_installations SET endpoint_addresses=$2 WHERE id=$1 AND endpoint_addresses IS DISTINCT FROM $2 AND cardinality($2::text[])>0`, r.InstallationID, addresses); e != nil {
+				return nil, "", e
+			} else if n, e := moved.RowsAffected(); e != nil {
+				return nil, "", e
+			} else if n > 0 {
+				if _, e = tx.ExecContext(ctx, `UPDATE paperboat.control_tunnel_nodes SET public_ingress_ipv4=NULL,public_ingress_ipv6=NULL,public_ingress_verified_at=NULL,public_ingress_failed_at=NULL WHERE id=$1`, r.NodeID); e != nil {
+					return nil, "", e
+				}
+			}
+			// A machine that now reports another region than it was installed with is added again (removed first), never
+			// silently kept in the old one. The stored one is not named: it can be another account's (selfhost_hand_over_v1).
+			var stored string
+			if e = tx.QueryRowContext(ctx, `SELECT coalesce(region,'') FROM paperboat.control_tunnel_nodes WHERE id=$1`, r.NodeID).Scan(&stored); e != nil {
+				return nil, "", e
+			}
+			if stored != c.Region {
+				return nil, "", invalidRegion("This machine is already added and now reports region %s: remove it from its region first, then add it again.", c.Region)
+			}
+			if c.Capability == "tunnel" {
+				// The key of a claim that is not finished gets the time of one more try.
+				if e = tx.QueryRowContext(ctx, `UPDATE paperboat.control_usage_verification_keys SET expires_at=CASE WHEN $3 THEN expires_at ELSE $4 END WHERE edge_node_id=$1 AND public_key=$2 AND revoked_at IS NULL RETURNING key_id`,
+					r.NodeID, mustPublicKey(c.UsagePublicKey), complete, s.now().UTC().Add(claimWindow)).Scan(&r.UsageKeyID); e == sql.ErrNoRows {
+					return nil, "", ErrRevoked // the node was removed: it joins again as a new one, after pbh uninstall
+				} else if e != nil {
+					return nil, "", e
+				}
+			}
+			r.EdgePool = r.InstallationID
+			out = append(out, RegisteredComponent{c.Capability, r})
+			continue
+		}
+		if e != sql.ErrNoRows {
+			return nil, "", e
+		}
+		if existing != 0 {
+			// The key is already registered with other components (or in another scope): never add one beside them.
+			return nil, "", ErrUsed
+		}
+		if !time.Unix(i.ExpiresAt, 0).After(s.now()) {
+			return nil, "", ErrExpired
+		}
+		r = Registered{InstallationID: "installation_" + randomIdentity(), NodeID: "node_" + randomIdentity(), RuntimeCredential: randomToken(32), NodeGeneration: 1}
+		ciphertext, e = secrets.Encrypt(s.key, r.RuntimeCredential)
+		if e != nil {
+			return nil, "", e
+		}
+		roles, transports := `["relay"]`, `["derp_quic","derp_wss"]`
+		if c.Capability == "tunnel" {
+			roles, transports = `["edge"]`, `["http3","http2"]`
+		}
+		now := s.now().UTC()
+		// A role that is switched off is out of service from the start, as after its drain.
+		_, e = tx.ExecContext(ctx, `INSERT INTO paperboat.control_tunnel_nodes(id,edge_pool,protocol_version,process_epoch,endpoint_host,endpoint_tcp_port,endpoint_quic_port,state,ready,region,failure_domain,roles,transports,capacity_used,capacity_observed_at,registry_expires_at,allowed_account_ids,tls_spki_sha256,drain_deadline) VALUES($1,$2,'1.0',$3,$4,$5,$6,CASE WHEN $13 THEN 'registered' ELSE 'draining' END,false,$7,$8,ARRAY(SELECT jsonb_array_elements_text($9::jsonb)),ARRAY(SELECT jsonb_array_elements_text($10::jsonb)),0,$11,$11,NULL,$12,CASE WHEN NOT $13 THEN now() END)`, r.NodeID, r.InstallationID, "", i.EndpointHost, c.TCPPort, c.QUICPort, c.Region, c.FailureDomain, roles, transports, now, pin, has.runs(c.Capability))
+		if e != nil {
+			return nil, "", e
+		}
+		_, e = tx.ExecContext(ctx, `INSERT INTO paperboat.selfhost_installations(id,node_id,installation_public_key,runtime_hash,runtime_ciphertext,name,capability,scope_kind,scope_id,claim_id,endpoint_addresses,server_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, r.InstallationID, r.NodeID, []byte(key), digest(r.RuntimeCredential), ciphertext, name, c.Capability, scope.Kind, scope.ID, claimID, addresses, server)
+		if e != nil {
+			return nil, "", e
+		}
+		if c.Capability == "tunnel" {
+			usage, _ := publicKey(c.UsagePublicKey)
+			r.UsageKeyID = "shu_" + r.NodeID
+			if e = storeUsageKey(ctx, tx, r.UsageKeyID, r.NodeID, usage, now, now.Add(claimWindow)); e != nil {
+				return nil, "", e
+			}
+		}
+		r.EdgePool = r.InstallationID
+		out = append(out, RegisteredComponent{c.Capability, r})
+	}
+	if e = tx.Commit(); e != nil {
+		return nil, "", e
+	}
+	return out, claimID, nil
+}
+
+// hostFree refuses a second node for everyone at host: a DNS name this server makes, or without those the address it is reached at. It runs
+// under the scope lock.
+func (s *Service) hostFree(ctx context.Context, tx *sql.Tx, host string, key []byte) error {
+	if s.Names == nil {
+		return addressFree(ctx, tx, host, key)
+	}
+	var taken bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM paperboat.selfhost_installations x JOIN paperboat.control_tunnel_nodes n ON n.id=x.node_id
+ WHERE x.scope_kind='global' AND x.state='active' AND n.endpoint_host=$1 AND x.installation_public_key<>$2)`, host, key).Scan(&taken)
+	if err == nil && taken {
+		err = errMachineName
+	}
+	return err
+}
+
+// completeClaim marks the claimed installations complete.
+func (s *Service) completeClaim(ctx context.Context, actor string, scope Scope, claimID string, i Inspection, machine *machineNode) (returnErr error) {
+	tx, e := s.database.SQL().BeginTx(ctx, nil)
+	if e != nil {
+		return e
+	}
+	defer func() { returnErr = withTransactionRollbackFailure("complete_claim", returnErr, tx.Rollback()) }()
+	// As reserve: a second try of the same machine waits, and does not meet this one halfway.
+	if _, e = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, i.InstallationKey); e != nil {
+		return e
+	}
+	if scope.Kind == "global" {
+		if e = lockScope(ctx, tx, scope); e != nil {
+			return e
+		}
+		key, _ := publicKey(i.InstallationKey)
+		if e = s.hostFree(ctx, tx, i.EndpointHost, key); e == nil && machine != nil {
+			e = s.stillBound(ctx, tx, machine, key)
+		}
+		if e != nil {
+			return e
+		}
+	}
+	var first string
+	if e = tx.QueryRowContext(ctx, `SELECT coalesce(min(id),'') FROM paperboat.selfhost_installations WHERE claim_id=$1 AND scope_kind=$2 AND scope_id=$3 AND state='active' AND NOT claim_complete`, claimID, scope.Kind, scope.ID).Scan(&first); e != nil {
+		return e
+	}
+	if _, e = tx.ExecContext(ctx, `UPDATE paperboat.control_usage_verification_keys SET expires_at=$4 WHERE revoked_at IS NULL
+ AND edge_node_id IN (SELECT node_id FROM paperboat.selfhost_installations WHERE claim_id=$1 AND scope_kind=$2 AND scope_id=$3 AND state='active' AND NOT claim_complete)`,
+		claimID, scope.Kind, scope.ID, s.now().UTC().Add(usageKeyLifetime)); e != nil {
+		return e
+	}
+	done, e := tx.ExecContext(ctx, `UPDATE paperboat.selfhost_installations SET claim_complete=true WHERE claim_id=$1 AND scope_kind=$2 AND scope_id=$3 AND state='active'`, claimID, scope.Kind, scope.ID)
+	if e != nil {
+		return e
+	}
+	if n, e := done.RowsAffected(); e != nil || n == 0 {
+		return errors.Join(e, ErrRevoked) // removed while it was being added
+	}
+	if _, e = tx.ExecContext(ctx, `UPDATE paperboat.selfhost_join_tokens SET used_at=$2,failure='',ports='{}' WHERE used_at IS NULL AND server_id=(SELECT server_id FROM paperboat.selfhost_installations WHERE claim_id=$1 LIMIT 1)`, claimID, s.now().UTC()); e != nil {
+		return e
+	}
+	// One event for the server, whatever parts it has; a claim that is completed again writes none.
+	if first != "" {
+		if e = auditServer(ctx, tx, "server.enrolled", first, actor, scope); e != nil {
+			return e
+		}
+	}
+	return tx.Commit()
+}
+
+// claimWindow bounds an enrolment (Enroll's 45 s) with margin: an unclaimed installation older than it is abandoned, and its usage key
+// has ended.
+const (
+	claimWindow    = 2 * time.Minute
+	claimWindowSQL = `interval '2 minutes'`
+)
+
+func mustPublicKey(value string) []byte { key, _ := publicKey(value); return []byte(key) }
+
+// validComponent bounds one advertised component.
+func validComponent(c Component) bool {
+	switch {
+	case c.Capability != "relay" && c.Capability != "tunnel":
+		return false
+	case c.TCPPort < 1 || c.TCPPort > 65535 || c.QUICPort < 1 || c.QUICPort > 65535:
+		return false
+	case c.Capability == "tunnel" && c.TCPPort == c.QUICPort:
+		return false
+	}
+	return validRegion(c.Region) && validLabel(c.FailureDomain, 128)
+}
+
+// checkReserveRegions runs under the scope lock. A server that joins refuses when its region is gone or turned off. A machine's node
+// starts its region. A component that would start a new implicit region refuses when its slug is another region's display name, so two
+// regions never share a name.
+func (s *Service) checkReserveRegions(ctx context.Context, tx *sql.Tx, scope Scope, i Inspection, join *joining) error {
+	if join != nil {
+		err := s.joinRegion(ctx, tx, scope, join.region)
+		if errors.Is(err, ErrRegionNotFound) {
+			err = errJoinRegion.forScope(scope.Kind)
+		}
+		return err
+	}
+	if scope.Kind == "global" {
+		// The region of a node for everyone is an operator region (created enabled on first use), which puts it in that region's
+		// serving set, wildcard DNS and drains.
+		for _, c := range i.Components {
+			var enabled bool
+			if err := tx.QueryRowContext(ctx, `INSERT INTO paperboat.operator_regions(id,display_name) VALUES($1,$1) ON CONFLICT (id) DO UPDATE SET id=EXCLUDED.id RETURNING enabled`, c.Region).Scan(&enabled); err != nil {
+				var refused *pgconn.PgError
+				if errors.As(err, &refused) && refused.ConstraintName == "operator_regions_label" {
+					return invalidRegion("Region %s cannot be created: a tunnel or another region already has this name. Choose another ID.", c.Region)
+				}
+				return err
+			}
+			if !enabled {
+				return invalidRegion("Region %s is turned off. Turn it on in the admin panel under Regions.", c.Region)
+			}
+		}
+		return nil
+	}
+	for _, c := range i.Components {
+		known, _, err := regionKnown(ctx, tx, scope, c.Region)
+		if err != nil || known {
+			return err
+		}
+		taken, err := readRegionTaken(ctx, tx, scope)
+		if err != nil {
+			return err
+		}
+		if owner, found := taken.nameOwner(c.Region, c.Region); found {
+			return invalidRegion("Region %s is already the name of another region: rename that region, or run pbh install --region with another name on this machine.", owner)
+		}
+	}
+	return nil
+}

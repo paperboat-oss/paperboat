@@ -1,0 +1,90 @@
+---
+import "../../styles/front.css"
+import Page from "../../layouts/Page.astro"
+import NightEnd from "../../components/NightEnd.astro"
+import Top from "../../components/front/Top.astro"
+import { postDate, posts } from "../../blog"
+import { breadcrumbSchema } from "../../schema"
+const all = await posts()
+---
+
+<Page
+  title="Blog: news from the Paperboat team"
+  description="News, releases and how Paperboat works, from the people who build it. New posts land here first."
+  schema={[breadcrumbSchema(Astro.site, [["Blog", "/blog/"]])]}
+>
+  <div class="front">
+    <Top title="Blog">
+      <p>News, releases and how Paperboat works, from the people who build it.</p>
+      <a slot="actions" class="line-button" href="/blog/rss.xml">RSS</a>
+    </Top>
+    <section aria-label="Posts">
+      <ol class="sheet">
+        {all.map((post) => <li>
+          <a href={`/blog/${post.id}/`}>
+            <time datetime={post.data.date.toISOString().slice(0, 10)}>{postDate(post.data.date)}</time>
+            <span class="text">
+              <span class="title">{post.data.title}</span>
+              <span>{post.data.description}</span>
+            </span>
+          </a>
+        </li>)}
+      </ol>
+    </section>
+  </div>
+  <NightEnd />
+</Page>
+
+<style>
+  li + li {
+    border-top: 1px solid var(--line);
+  }
+
+  li a {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  }
+
+  time,
+  .text {
+    padding: 32px var(--pad);
+  }
+
+  .text {
+    display: grid;
+    gap: 8px;
+    border-left: 1px solid var(--line);
+    line-height: 1.5;
+  }
+
+  .title {
+    font-family: var(--font-brand);
+    font-weight: 600;
+    font-size: var(--text-h3);
+    line-height: 1.25;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+    text-wrap: balance;
+  }
+
+  li a:hover .title {
+    text-decoration: underline;
+    text-decoration-thickness: 1px;
+    text-underline-offset: 4px;
+  }
+
+  @media (max-width: 760px) {
+    li a {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    time {
+      padding-bottom: 0;
+    }
+
+    .text {
+      padding-top: 8px;
+      border-left: 0;
+    }
+  }
+</style>

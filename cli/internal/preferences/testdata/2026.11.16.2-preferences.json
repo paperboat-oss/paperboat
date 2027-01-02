@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "tui": {
+    "theme": "terminal",
+    "density": "comfortable",
+    "keys": {
+      "back": "esc",
+      "down": "down",
+      "tunnel_background": "b",
+      "tunnel_open": "o",
+      "tunnel_stop": "s",
+      "tunnel_permanent": "t",
+      "select": "enter",
+      "up": "up"
+    },
+    "columns": {
+      "machines": [
+        "status",
+        "platform"
+      ],
+      "sessions": [
+        "machine",
+        "state"
+      ],
+      "tunnels": [
+        "state",
+        "access",
+        "endpoint"
+      ]
+    },
+    "tunnel_panels": [
+      "target",
+      "access",
+      "expiry",
+      "domains"
+    ]
+  }
+}

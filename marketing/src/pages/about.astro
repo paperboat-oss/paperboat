@@ -1,0 +1,90 @@
+---
+/** What Paperboat is and why. No company facts that aren't settled, and no personal names. */
+import "../styles/front.css"
+import Page from "../layouts/Page.astro"
+import NightEnd from "../components/NightEnd.astro"
+import Cells from "../components/front/Cells.astro"
+import Part from "../components/front/Part.astro"
+import Words from "../components/front/Words.astro"
+import { breadcrumbSchema } from "../schema"
+import { sourceUrl } from "../site"
+
+const principles = [
+  {
+    title: "Works with or without your VPN",
+    body: "Move off your VPN when you're ready. Until then, Paperboat installs next to it and leaves your routes alone.",
+  },
+  {
+    title: "Your data stays yours",
+    body: "Terminals, files and secrets are encrypted between your machines. Tunnels and config sync are not end-to-end encrypted.",
+  },
+  {
+    title: "Open source",
+    body: "The client is MIT licensed. The server and console are AGPL-3.0, except the server/ee folder, which has a commercial licence. You can read the code that runs on your machines.",
+  },
+  {
+    title: "Your tools keep working",
+    body: "ssh, git, your editor and your browser work the way they always have. Paperboat gives them a way through.",
+  },
+  {
+    title: "Clear about limits",
+    body: "We say what userspace networking can't do, and we'll point you to the right tool when you need it.",
+  },
+  {
+    title: "Yours to host",
+    body: "Run all of Paperboat yourself, or only your own region with our cloud. Traffic through your own servers never counts on a plan.",
+  },
+]
+---
+
+<Page
+  title="About us | Paperboat"
+  description="Paperboat gives you terminals, SSH, ports, files and secrets on every machine you own, with no VPN adapter."
+  schema={[breadcrumbSchema(Astro.site, [["About", "/about/"]])]}
+>
+  <div class="front">
+    <section class="top">
+      <div class="sheet">
+        <div class="page-head">
+          <div>
+            <h1>About Paperboat</h1>
+            <p class="lead">
+              We make the machines you work on, from a laptop to a rack of servers, feel like the one in front of you.
+            </p>
+          </div>
+          <div class="page-actions">
+            <a class="line-button" href="/features/">What it does</a>
+            <a class="line-button" href="/mission/">Our mission</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <Words id="why-title" title="Why we built it">
+      <p>
+        We had to reach our own machines from a network whose VPN we couldn't replace, and a second network adapter next
+        to it wasn't an option. So we built a way in that needs no adapter.
+      </p>
+      <p>
+        Then we noticed that reaching a machine was the smaller half of the work. You still keep a shell alive through
+        dropped connections, copy SSH keys around, open ports and move secrets by hand. In the end you only use the
+        machines that were worth the trouble.
+      </p>
+      <p>Every machine you own should be one command away. That is what we work on.</p>
+    </Words>
+
+    <Part id="hold-title" title="What we hold on to" dark>
+      <Cells items={principles.map((item) => [item.title, item.body] as const)} />
+    </Part>
+
+    <Words id="where-title" title="Where it runs">
+      <p>On Linux and Windows, on Intel and Arm, and on Macs with Apple silicon, with an early app for Android.</p>
+      <p>
+        The server runs in our cloud, with relays and tunnel servers across the globe, or
+        <a href="/features/self-hosting/">on your own machines</a>. The source is on
+        <a href={sourceUrl} target="_blank" rel="noopener">GitHub</a>.
+      </p>
+    </Words>
+  </div>
+  <NightEnd />
+</Page>

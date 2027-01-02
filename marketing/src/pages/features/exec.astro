@@ -1,0 +1,99 @@
+---
+import Feature from "../../layouts/Feature.astro"
+import Shot from "../../components/front/Shot.astro"
+import Part from "../../components/front/Part.astro"
+import Cells from "../../components/front/Cells.astro"
+import Facts from "../../components/front/Facts.astro"
+import Listing from "../../components/front/Listing.astro"
+
+const script = `#!/bin/sh
+set -e
+
+# Build and test on the big machine.
+pb wait build-01
+pb exec build-01 --cwd /srv/shop -- make test
+pb exec build-01 --cwd /srv/shop -- make release
+
+# Ship it.
+pb scp build-01:/srv/shop/shop.tar.gz .
+pb scp shop.tar.gz web-01:/srv/shop/
+pb exec web-01 -- systemctl restart shop`
+const results = [
+  ["The exit code comes back", "If the tests fail on the build machine, your script stops there."],
+  ["Words arrive as you typed them", "No shell in between splits them again, so there is no second round of quoting."],
+  ["Pipes work", "What you pipe in reaches the command, and its output comes out at your end."],
+  [
+    "A dropped network is no guess",
+    "Paperboat reconnects and gets the result. If it can't tell what happened, it says so.",
+  ],
+] as const
+const options = [
+  ["--cwd /srv/shop", "The folder to run in."],
+  ["--timeout 10m", "Stop after this time, at most 24 hours."],
+  ["--env NAME=value", "One more variable for this command."],
+  ["--json", "One event per line, for a program that reads the result."],
+  ["--pty", "Give the command a terminal."],
+  ["--record", "Keep a recording of the output."],
+]
+const facts = [
+  ["Who it runs as", "The account that installed Paperboat on that machine."],
+  ["Your secrets", "The command has your <a href='/features/env/'>ENV</a> values, and its command line doesn't."],
+  ["If Paperboat fails", "Exit code 124 timeout, 125 refused, 130 stopped, 255 lost."],
+  ["Systems", "Linux, macOS and Windows, in both directions."],
+  ["Plans", "All of them, without a limit."],
+]
+const faq = [
+  {
+    q: "How is this different from ssh host command?",
+    a: "There is no key to copy and no port to open. The command arrives exactly as you typed it, with its quotes and spaces. You can set a timeout, get JSON, and tell a failed command from a lost connection.",
+  },
+  {
+    q: "How do I use a pipe on the other machine?",
+    a: "Run a shell there: <code>pb exec studio -- sh -c 'journalctl -u api | tail -n 50'</code>.",
+  },
+  {
+    q: "Can I run something that takes hours?",
+    a: 'Yes. For work you want to look at now and then, open a <a href="/features/terminal/">terminal</a> instead: it keeps running when you leave.',
+  },
+  {
+    q: "Who can run commands on a machine?",
+    a: 'You, on your own. In a team it is a permission of its own, separate from terminals and SSH. See <a href="/features/teams/">teams and access</a>.',
+  },
+]
+---
+
+<Feature
+  slug="exec"
+  title="Run commands on remote machines | Paperboat"
+  description="Run a command on any of your machines and get its output and exit code back, in scripts, CI jobs and coding agents."
+  headline="Run a command on any machine"
+  lead="Name the machine and the command. You get its output and its exit code, as if it had run on your own computer."
+  docs="/ssh-and-commands"
+  scene="harbor"
+  beside
+  facts={facts}
+  faq={faq}
+  related={["terminal", "ssh", "env"]}
+  compare="teleport"
+>
+  <Listing slot="visual" name="deploy.sh" code={script} />
+  <Cells slot="first" items={results} />
+
+  <Part
+    id="token-title"
+    title="Hand it to a script or an agent, narrowed down"
+    lead="An API token can be held to single machines and single actions, such as running commands on one build machine. It expires by itself, and you can revoke it any time."
+    dark
+  >
+    <div class="scene whole wide g-ridge">
+      <Shot
+        name="tokens"
+        alt="Creating an API token in the console: the token ci-runner works for 90 days, may run commands and nothing else"
+      />
+    </div>
+  </Part>
+
+  <Part id="options-title" title="Options you will use">
+    <Facts rows={options} label="Options of pb exec" mono />
+  </Part>
+</Feature>

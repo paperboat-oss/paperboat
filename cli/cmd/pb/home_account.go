@@ -1,0 +1,166 @@
+package main
+
+import (
+	"errors"
+	"os"
+	"strings"
+
+	"github.com/paperboat-oss/paperboat/cli/internal/config"
+	"github.com/paperboat-oss/paperboat/shared/prompt"
+	"github.com/paperboat-oss/paperboat/shared/selector"
+	"github.com/spf13/cobra"
+)
+
+// actionHomeAccount shows who is signed in on which server, with what can be changed.
+func actionHomeAccount(command *cobra.Command) error {
+	for {
+		d, err := buildDeps(actionContext(command, nil))
+		if err != nil {
+			return err
+		}
+		subtitle := "Not signed in"
+		items := []selector.Item{{ID: "login", Title: "Sign in", Description: "Approve this computer in your browser"}}
+		if _, credentialErr := d.auth.Credential(); credentialErr == nil {
+			account := signedInAccount(command)
+			subtitle = "Signed in as " + firstNonEmpty(account.Email, account.DisplayName, account.ID)
+			items = []selector.Item{
+				{ID: "status", Title: "Account details", Description: "Sign-in, server and workspace"},
+				{ID: "change-account", Title: "Switch account", Description: "Sign in with another account in your browser"},
+				{ID: "logout", Title: "Sign out", Description: "End this computer's sign-in"},
+			}
+		}
+		choice, only, err := pickIn(command, selector.Options{Title: "Account", Subtitle: subtitle, Items: items})
+		if err != nil {
+			return err
+		}
+		switch choice.ID {
+		case "status":
+			err = runHomeResult(command, []string{"auth", "status"})
+		case "login":
+			if err = executeInteractiveCommand(command, []string{"login"}); err != nil && only {
+				return err
+			}
+		case "change-account":
+			if err = executeInteractiveCommand(command, []string{"login", "--change-account"}); err == nil {
+				return selector.ErrInterrupted // home reopens for the new account
+			}
+		case "logout":
+			err = executeInteractiveCommand(command, []string{"logout"})
+		}
+		if err != nil && !interactiveCanceled(err) {
+			return err
+		}
+	}
+}
+
+// actionHomeConfig edits the Advanced settings of the draft.
+func actionHomeConfig(command *cobra.Command, draft *preferenceDraft) error {
+	for {
+		choice, err := chooseHomeActionIn(command, "Advanced", "How pb on this computer reaches and signs in to Paperboat. Saved changes count for commands run from then on.", []selector.Item{
+			{ID: "server", Title: "Paperboat server", Description: orNone(draft.edit.server), Search: "edit url endpoint"},
+			{ID: "auth", Title: "File credential fallback", Description: onOff(draft.edit.fileFallback) + " · keeps the sign-in in a file when there is no system keyring", Search: "toggle auth credentials"},
+			{ID: "path", Title: "Configuration file", Description: draft.configPath + " · Enter copies it"},
+		})
+		if err != nil {
+			return err
+		}
+		switch choice.ID {
+		case "server":
+			value, inputErr := homeDependenciesOf(command.Context()).promptText(prompt.TextOptions{Title: "Paperboat server", Description: "Control-plane URL used by this CLI", Placeholder: "https://api.example.test", Initial: draft.edit.server, Stdin: os.Stdin, Context: command.Context(), Output: command.ErrOrStderr(), Validate: func(value string) error {
+				if strings.TrimSpace(value) == "" {
+					return nil
+				}
+				_, normalizeErr := config.NormalizeServerURL(value)
+				return normalizeErr
+			}})
+			if errors.Is(inputErr, prompt.ErrCanceled) {
+				continue
+			}
+			if inputErr != nil {
+				return inputErr
+			}
+			if strings.TrimSpace(value) != "" {
+				if value, err = config.NormalizeServerURL(value); err != nil {
+					return err
+				}
+			}
+			draft.edit.server = strings.TrimSpace(value)
+		case "auth":
+			draft.edit.fileFallback = !draft.edit.fileFallback
+		case "path":
+			copyText(command, draft.configPath)
+		}
+	}
+}
+
+func statusBarItems(bar config.StatusBarConfig) []selector.Item {
+	mode := map[string]string{"auto": "shown when the terminal can draw it", "off": "no status bar"}
+	fullscreen := map[string]string{"hide": "the bar goes away while an app such as vim or htop fills the screen", "show": "the bar stays while an app such as vim or htop fills the screen"}
+	theme := map[string]string{"terminal": "your terminal's own colors", "dark": "light text on black", "light": "black text on white"}
+	title := "the window title stays as it is"
+	if bar.TerminalTitle {
+		title = "the window title names the computer and terminal"
+	}
+	return []selector.Item{
+		{ID: "mode", Title: "Mode", Description: bar.Mode + " · " + mode[bar.Mode]},
+		{ID: "fullscreen", Title: "Full-screen applications", Description: bar.Fullscreen + " · " + fullscreen[bar.Fullscreen]},
+		{ID: "theme", Title: "Theme", Description: bar.Theme + " · " + theme[bar.Theme]},
+		{ID: "title", Title: "Terminal title", Description: onOff(bar.TerminalTitle) + " · " + title},
+		{ID: "reset", Title: "Restore defaults", Description: "Reset all status-bar preferences"},
+	}
+}
+
+const statusBarWhere = "The line at the bottom of a terminal opened with pb. Saved changes count for terminals opened from then on."
+
+// actionHomeStatusBar edits the status bar of the Settings draft.
+func actionHomeStatusBar(command *cobra.Command, bar *config.StatusBarConfig) error {
+	for {
+		choice, err := chooseIn(command, selector.Options{Title: "Status bar", Subtitle: statusBarWhere, Items: statusBarItems(*bar)})
+		if err != nil {
+			return err
+		}
+		var value string
+		switch choice.ID {
+		case "mode":
+			if value, err = preferencePick(command, "Status bar mode", []string{"auto", "off"}, bar.Mode); err == nil {
+				bar.Mode = value
+			}
+		case "fullscreen":
+			if value, err = preferencePick(command, "Full-screen applications", []string{"hide", "show"}, bar.Fullscreen); err == nil {
+				bar.Fullscreen = value
+			}
+		case "theme":
+			if value, err = preferencePick(command, "Status bar theme", []string{"terminal", "dark", "light"}, bar.Theme); err == nil {
+				bar.Theme = value
+			}
+		case "title":
+			bar.TerminalTitle = !bar.TerminalTitle
+		case "reset":
+			*bar = config.DefaultStatusBarConfig()
+		}
+		if err != nil && !interactiveCanceled(err) {
+			return err
+		}
+	}
+}
+
+func onOff(value bool) string {
+	if value {
+		return "on"
+	}
+	return "off"
+}
+
+func chooseHomeAction(command *cobra.Command, title string, items []selector.Item) (selector.Item, error) {
+	return homeDependenciesOf(command.Context()).choose(command, title, items)
+}
+
+func defaultChooseHomeAction(command *cobra.Command, title string, items []selector.Item) (selector.Item, error) {
+	return chooseHomeActionIn(command, title, "", items)
+}
+
+// chooseHomeActionIn is chooseHomeAction with a line of facts under the title.
+func chooseHomeActionIn(command *cobra.Command, title, subtitle string, items []selector.Item) (selector.Item, error) {
+	result, err := homeDependenciesOf(command.Context()).menu(selector.Options{Title: title, Subtitle: subtitle, Items: items, Stdin: os.Stdin, Context: command.Context(), Output: command.ErrOrStderr()})
+	return result.Item, err
+}

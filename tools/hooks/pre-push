@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Pre-push: fast checks of what a push changes, on the pushed commit. Installed by `make hooks`; builds and tests run in CI.
+
+  - gofmt on the pushed Go files;
+  - Prettier and ESLint on the pushed files of the web workspaces (needs `bun install`);
+  - tools/checks/verify-source-policy.sh for every Go module the push touches (needs ripgrep).
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ZERO = "0" * 40
+# The workspaces with a `format:check`, and the files of theirs Prettier and ESLint read.
+WEB_WORKSPACES = ("console", "admin", "packages/ui", "marketing", "status")
+WEB_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".json", ".jsonc", ".css", ".astro", ".html")
+POLICY_MODULES = ("cli", "server", "edge", "relay", "helper", "shared")
+TIMEOUT = 600
+TOOLS = Path(__file__).resolve().parents[1]
+
+# Git runs hooks with these naming the pushing checkout; a command in another directory must not inherit them.
+REPOSITORY_VARIABLES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_OBJECT_DIRECTORY")
+
+
+def tree_env(env=None):
+    return {k: v for k, v in (env or os.environ).items() if k not in REPOSITORY_VARIABLES}
+
+
+def git(*args, cwd=None, check=True):
+    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True,
+                            timeout=TIMEOUT, env=tree_env() if cwd else None)
+    if check and result.returncode:
+        detail = result.stderr.decode(errors="replace").strip()
+        raise RuntimeError(f"git {' '.join(args)}: {detail}")
+    return result.stdout.decode(errors="surrogateescape")
+
+
+def changed_paths(local, remote):
+    if remote != ZERO and subprocess.run(["git", "cat-file", "-e", remote + "^{commit}"], capture_output=True).returncode == 0:
+        base = remote
+    else:
+        # A new branch or an unknown remote tip: compare with what origin/main already has.
+        base = git("merge-base", local, "origin/main", check=False).strip()
+    if not base:
+        return None
+    return [p for p in git("diff", "--name-only", f"{base}..{local}").splitlines() if p]
+
+
+def pushed_files(local, names):
+    """(name, content) of each of these files in the pushed commit; a deleted one is left out."""
+    request = "".join(f"{local}:{name}\n" for name in names).encode()
+    batch = subprocess.run(["git", "cat-file", "--batch"], input=request, capture_output=True, timeout=TIMEOUT).stdout
+    files, position = [], 0
+    for name in names:  # one reply per request, in order; a missing object (a deleted file) has a two-word header
+        end = batch.index(b"\n", position)
+        header = batch[position:end].split()
+        position = end + 1
+        if len(header) != 3:
+            continue
+        size = int(header[2])
+        files.append((name, batch[position:position + size]))
+        position += size + 1
+    return files
+
+
+def unformatted(local, paths):
+    """Failure lines for the Go files of the push that gofmt would rewrite. Reads the pushed commit, not the tree."""
+    names = paths if paths is not None else git("ls-tree", "-r", "--name-only", local).splitlines()
+    names = [name for name in names if name.endswith(".go")]
+    if not names:
+        return []
+    files = pushed_files(local, names)
+    if not files:
+        return []
+    with tempfile.TemporaryDirectory() as scratch:
+        for name, content in files:
+            target = Path(scratch, name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+        result = subprocess.run(["gofmt", "-l", *[name for name, _ in files]], cwd=scratch, capture_output=True, text=True)
+    failures = []
+    if result.returncode:
+        failures.append(f"gofmt could not parse the Go files it was given:\n{result.stderr.strip()}")
+    failures += [f"{name} is not gofmt-formatted; run gofmt -w on it and commit" for name in result.stdout.split()]
+    return failures
+
+
+def web_checks(local, paths):
+    """Failure lines for the pushed web files: Prettier and ESLint, per workspace, on the pushed content."""
+    names = paths if paths is not None else git("ls-tree", "-r", "--name-only", local).splitlines()
+    names = [name for name in names if name.endswith(WEB_SUFFIXES)]
+    failures, root = [], None
+    for workspace in WEB_WORKSPACES:
+        mine = [name for name in names if name.startswith(workspace + "/")]
+        files = [{"path": name[len(workspace) + 1:], "source": content.decode(errors="replace")}
+                 for name, content in pushed_files(local, mine)] if mine else []
+        if not files:
+            continue
+        root = root or Path(git("rev-parse", "--show-toplevel").strip())
+        result = subprocess.run(["node", str(TOOLS / "hooks" / "web-check.mjs")], cwd=root / workspace,
+                                input=json.dumps(files), capture_output=True, text=True, timeout=TIMEOUT, env=tree_env())
+        if result.returncode:
+            failures.append(f"{workspace}: could not check the web files; run `bun install` at the repository root\n"
+                            + result.stderr.strip()[-2000:])
+            continue
+        found = json.loads(result.stdout.splitlines()[-1])
+        if found["unformatted"]:
+            failures.append(f"{workspace}: not formatted: {', '.join(found['unformatted'])}; "
+                            f"run `cd {workspace} && bun run format` and commit")
+        if found["lint"]:
+            failures.append(f"{workspace}: eslint failed; run `cd {workspace} && bunx eslint --fix` and commit\n"
+                            + "\n".join(found["lint"]))
+    return failures
+
+
+def source_policy(local, paths):
+    """Failure lines of the source policy for each Go module the push touches, on an archive of the pushed commit."""
+    mods = [m for m in POLICY_MODULES if paths is None or any(p.startswith(m + "/") for p in paths)]
+    if not mods:
+        return []
+    with tempfile.TemporaryDirectory(prefix="pre-push-policy-") as scratch:
+        archive = subprocess.run(["git", "archive", local], capture_output=True, timeout=TIMEOUT)
+        if archive.returncode:
+            raise RuntimeError(f"git archive {local[:10]}: {archive.stderr.decode(errors='replace').strip()}")
+        untar = subprocess.run(["tar", "-x", "-C", scratch], input=archive.stdout, capture_output=True, timeout=TIMEOUT)
+        if untar.returncode:
+            raise RuntimeError(f"unpacking the pushed commit: {untar.stderr.decode(errors='replace').strip()}")
+        failures = []
+        for module in mods:
+            if not Path(scratch, module, "go.mod").is_file():
+                continue  # the push removed the module: nothing to check
+            script = Path(scratch, "tools/checks/verify-source-policy.sh")
+            if not script.is_file():
+                raise RuntimeError("tools/checks/verify-source-policy.sh is missing from the pushed commit")
+            result = subprocess.run([str(script), module], cwd=Path(scratch, module), capture_output=True,
+                                    text=True, timeout=TIMEOUT, env=tree_env())
+            if result.returncode == 69:
+                raise RuntimeError("ripgrep (rg) is required for the source-policy check")
+            if result.returncode:
+                failures.append(f"{module}: source-policy failed\n{(result.stdout + result.stderr).strip()}")
+    return failures
+
+
+def main():
+    failures = []
+    for line in sys.stdin.read().splitlines():
+        parts = line.split()
+        if len(parts) != 4 or parts[1] == ZERO:
+            continue  # parts[1] is zero when the push deletes a ref
+        _, local, _, remote = parts
+        try:
+            paths = changed_paths(local, remote)
+            failures += unformatted(local, paths) + web_checks(local, paths) + source_policy(local, paths)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+            failures.append(f"could not check the pushed commit: {error}")
+    for failure in failures:
+        print(f"pre-push: {failure}", file=sys.stderr)
+    if failures:
+        print("pre-push: push refused. Resolve the errors above and push again.", file=sys.stderr)
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

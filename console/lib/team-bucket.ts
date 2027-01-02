@@ -1,0 +1,39 @@
+"use client"
+
+import { queryOptions } from "@tanstack/react-query"
+import { api, apiAction, ApiError } from "@/lib/api"
+import type { components } from "@/lib/api-schema"
+
+// A team's or a person's own S3-compatible bucket (contract: shared/teambucket). The server stores the access key encrypted and
+// never returns it. Only ciphertext ever lands in it.
+
+export type TeamBucket = components["schemas"]["TeamBucket"]
+export type TeamBucketInput = components["schemas"]["TeamBucketInput"]
+
+/** Without `team`, the signed-in person's own bucket (on a server that has that: personal_bucket). */
+const path = (team?: string) => (team ? `teams/${encodeURIComponent(team)}/bucket` : "me/bucket")
+
+/** No bucket answers 200 with `null`. */
+export const bucketQuery = (team?: string) =>
+  queryOptions({
+    queryKey: team ? ["team", team, "bucket"] : ["me", "bucket"],
+    queryFn: ({ signal }) => api<TeamBucket | null>(path(team), { signal }),
+    staleTime: 15_000,
+  })
+
+export const saveBucket = (team: string | undefined, input: TeamBucketInput) =>
+  api<TeamBucket>(path(team), {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(input),
+  })
+
+export const removeBucket = (team?: string) => apiAction(path(team), { method: "DELETE" })
+
+/** Server refusals worded for what the person can do next; a refused check carries the bucket's own words. */
+export const bucketMessage = (error: unknown) =>
+  error instanceof ApiError && error.code === "team_plan_required"
+    ? "The team bucket is part of the Team plan. Upgrade in Billing to turn it on."
+    : error instanceof Error
+      ? error.message
+      : "The team bucket is unavailable. Try again."

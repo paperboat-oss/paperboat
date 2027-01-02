@@ -1,0 +1,11 @@
+gradle-wrapper.jar
+/gradlew
+/gradlew.bat
+/local.properties
+GeneratedPluginRegistrant.java
+.cxx/
+
+# The release APK is signed with the release key after the build (tools/sign-apk.sh); no key belongs in git.
+key.properties
+**/*.keystore
+**/*.jks

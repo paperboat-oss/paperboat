@@ -1,0 +1,597 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/paperboat-oss/paperboat/cli/internal/envhook"
+
+	"github.com/spf13/cobra"
+
+	"github.com/paperboat-oss/paperboat/cli/internal/adminclient"
+	"github.com/paperboat-oss/paperboat/cli/internal/config"
+	"github.com/paperboat-oss/paperboat/cli/internal/daemoncmd"
+	helperconfig "github.com/paperboat-oss/paperboat/cli/internal/hostruntime/config"
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/hostinstall"
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/statedir"
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntimecmd"
+	"github.com/paperboat-oss/paperboat/cli/internal/inbox"
+	"github.com/paperboat-oss/paperboat/cli/internal/managedssh"
+	"github.com/paperboat-oss/paperboat/cli/internal/ownedpaths"
+	"github.com/paperboat-oss/paperboat/cli/internal/userpaths"
+)
+
+func uninstallCommand() *cobra.Command {
+	command := &cobra.Command{
+		Use:   "uninstall",
+		Short: "Completely remove Paperboat from this machine",
+		Args:  commandArgs(cobra.NoArgs),
+		RunE: func(command *cobra.Command, _ []string) error {
+			jsonOutput, _ := command.Flags().GetBool("json")
+			hostname, err := os.Hostname()
+			if err != nil || strings.TrimSpace(hostname) == "" {
+				return commandPreparationFailure{step: prepareMachineName, cause: err}
+			}
+			if err := platformUninstallPreflight(); err != nil {
+				return err
+			}
+			if err := confirmRemoval(command, "Remove Paperboat from this computer?", "pb uninstall"); err != nil {
+				return err
+			}
+			adminclient.AssumeYes() // the elevated re-run must not ask again
+			adminclient.AddRerunArgs(accountEnvironmentArgs()...)
+			// paperboatd stops both children and stops restarting them (an administrator operation, so the login user's pb re-runs
+			// itself with sudo/UAC here); then this root CLI removes the installation. A service already down is fine for root.
+			if err := stopServiceForUninstall(command.Context()); err != nil {
+				return err
+			}
+			jsonWriter := command.OutOrStdout()
+			if jsonOutput {
+				command.SetOut(io.Discard)
+				command.SetErr(io.Discard)
+			}
+			endRecord := hostruntimecmd.StartWaitStep(command.ErrOrStderr(), "Removing this computer from your account...")
+			serverRecordNotice := removeOwnServerRecord(actionContext(command, nil))
+			endRecord(serverRecordNotice == "")
+			if serverRecordNotice != "" && !jsonOutput {
+				fmt.Fprintln(command.ErrOrStderr(), serverRecordNotice)
+			}
+			// Root on Linux and macOS removes fixed paths only (the install record's root-owned layout, via
+			// hostinstall.Uninstall); what pb made in the login user's home is removed by that user's own process
+			// (hostinstall.CleanUserHome, run as the login user). Root never deletes by path in a home directory.
+			rootFixedPathsOnly := runtime.GOOS != "windows" && os.Geteuid() == 0
+			rootInboxes, inboxErr := uninstallInboxPaths(command)
+			if rootFixedPathsOnly {
+				rootInboxes, inboxErr = loginUserInboxes(command.Context()), nil
+			}
+			preservedInboxes := append([]string(nil), rootInboxes...)
+			var foreign []string
+			if !rootFixedPathsOnly { // the login user's process reports its own (cleanAccount)
+				foreign = foreignPathsOf(command, preservedInboxes)
+			}
+			var account accountCleanup
+			home, homeErr := os.UserHomeDir()
+			// A container whose main process is pb: refuse before anything is removed.
+			if err := refuseForegroundDaemonAsPID1(); err != nil {
+				return err
+			}
+			openSSHRoot, openSSHKept := platformKeptOpenSSH() // the runtime step removes the record
+			// Before any step: the system runtime step removes the folder the installed pb.exe runs from (Windows).
+			helper := stagePlatformUninstallHelper(command.Context())
+			defer helper.discardUnlessLaunched()
+			productHandoffReady := !platformProductHandoffRequired()
+			productStatusPath := ""
+			daemonStopConfirmed := false
+			runtimePurged := false
+			// The steps' own lines go through the running step; the step lines themselves use the real stderr.
+			progress, stdout := command.ErrOrStderr(), command.OutOrStdout()
+			route := &stepOutput{}
+			command.SetOut(route.writer(stdout))
+			command.SetErr(route.writer(progress))
+			cleanupErr := performUninstallCleanupShowing(command.Context(), progress, route, []uninstallCleanupStep{
+				{name: "remove the ENV shell hook", run: func() error {
+					if rootFixedPathsOnly {
+						return nil
+					}
+					if homeErr != nil {
+						return homeErr
+					}
+					_, err := envhook.RemoveFromRCFiles(home)
+					return err
+				}},
+				{name: "remove the machine-wide ENV hook", run: func() error {
+					userHome := home
+					if homeErr != nil || rootFixedPathsOnly {
+						userHome = ""
+					}
+					return removeRecipeEnv(userHome)
+				}},
+				{name: "resolve Paperboat Inbox preservation", run: func() error { return inboxErr }},
+				{name: "stop local daemon", privileged: true, run: func() error {
+					// stopServiceForUninstall stopped paperboatd's children (or found the service down). Without systemd
+					// paperboatd itself is a `pb daemon --foreground` (pb daemon start, the user supervisor) that OpUninstall
+					// leaves running, possibly from a pb hostinstall does not stop: stop it with its group, or it holds the
+					// sockets the removal proves free and rewrites its state.
+					stopCtx, cancelStop := context.WithTimeout(context.WithoutCancel(command.Context()), uninstallStopTimeout)
+					defer cancelStop()
+					if err := stopForegroundDaemons(stopCtx); err != nil {
+						return err
+					}
+					daemonStopConfirmed = true
+					return daemoncmd.RemoveStartLog()
+				}},
+				{name: "remove managed OpenSSH configuration", run: func() error {
+					if rootFixedPathsOnly {
+						return nil
+					}
+					if homeErr != nil {
+						return homeErr
+					}
+					_, err := managedssh.UninstallOpenSSHConfig(home, uint32(os.Geteuid()))
+					return errors.Join(err, takePbOutOfGit(command.Context()))
+				}},
+				{name: "remove managed SSH public identity", run: func() error {
+					if rootFixedPathsOnly {
+						return nil
+					}
+					if homeErr != nil {
+						return homeErr
+					}
+					return errors.Join(managedssh.UninstallManagedIdentityPublicKey(home, uint32(os.Geteuid())), managedssh.UninstallManagedCertificates(home, uint32(os.Geteuid())))
+				}},
+				{name: "remove Paperboat from AI agents and saved sign-ins", run: func() error {
+					if !daemonStopConfirmed {
+						return errors.New("Paperboat service termination was not confirmed; your account was left as it is for a safe retry")
+					}
+					account = cleanAccount(command)
+					if !jsonOutput { // there they are in the result
+						for _, note := range account.Notes {
+							fmt.Fprintln(command.OutOrStdout(), note)
+						}
+					}
+					return nil
+				}},
+				{name: uninstallSystemRuntimeStep, privileged: true, run: func() error {
+					err := rootUninstall(command)
+					_, homeOnly := err.(*hostinstall.HomeCleanupError) // the runtime is gone: the steps below finish the rest
+					if err == nil || homeOnly {
+						// Without systemd: the detached user supervisor's definition, and what a unit-less one left. After
+						// the purge, which reads the install record this would remove.
+						supervisorErr := hostruntimecmd.RemoveUserSupervisor(command.Context())
+						runtimePurged = supervisorErr == nil
+						err = errors.Join(err, supervisorErr)
+					}
+					return err
+				}},
+				{name: "remove installed Paperboat product", privileged: true, run: func() error {
+					if !runtimePurged {
+						return errors.New("system runtime removal was not confirmed; product removal was skipped")
+					}
+					if platformRequiresConfirmedDaemonStop() && !daemonStopConfirmed {
+						return errors.New("local daemon ownership or termination was not confirmed; product removal was skipped")
+					}
+					if inboxErr != nil {
+						return errors.New("Paperboat Inbox location could not be proven; product removal was skipped")
+					}
+					if rootFixedPathsOnly { // the SSH locks are in the login user's home: CleanUserHome removed them as that user
+						return nil
+					}
+					productCtx, cancelProduct := context.WithTimeout(context.WithoutCancel(command.Context()), 5*time.Minute)
+					defer cancelProduct()
+					statusPath, err := removePlatformProductInstallation(productCtx, command, helper, preservedInboxes, command.OutOrStdout())
+					if err == nil {
+						productStatusPath = statusPath
+						productHandoffReady = true
+					}
+					return err
+				}},
+				{name: "remove user Paperboat state", run: func() error {
+					if inboxErr != nil {
+						return errors.New("Paperboat Inbox location could not be proven; state removal was skipped")
+					}
+					if !productHandoffReady {
+						return errors.New("Windows cleanup helper did not start; state removal was skipped so uninstall can be retried safely")
+					}
+					if platformProductHandoffRequired() {
+						// Windows must wait for this executable and its diagnostic
+						// handles to close. The protected helper owns user cleanup.
+						return nil
+					}
+					return removeUserStateAfterSystemPurge(daemonStopConfirmed, runtimePurged, func() error {
+						if rootFixedPathsOnly {
+							return nil // statedir.Base() went with the system runtime
+						}
+						return purgeUserPaperboatState(command, preservedInboxes)
+					})
+				}},
+			})
+			if cleanupErr != nil {
+				if !jsonOutput {
+					fmt.Fprintln(command.OutOrStdout(), "Paperboat attempted every local removal step. The Paperboat Inbox was preserved.")
+				}
+				return uninstallCleanupError{err: cleanupErr}
+			}
+			// A container's pb (/usr/local/bin, or ~/.local/bin in user mode): removed when this user may, else uninstall fails naming it and the
+			// root retry, never "completely removed" over it.
+			if left := hostruntimecmd.ForegroundBinaryLeft(); left != "" {
+				if err := os.Remove(left); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					return uninstallCleanupError{err: uninstallStepFailure{name: uninstallSystemRuntimeStep, err: err}}
+				}
+			}
+			settle := inbox.Settle
+			if rootFixedPathsOnly {
+				settle = inbox.Kept // the login user's own process settled it (CleanUserHome); root only names what stayed
+			}
+			keptInboxes := settle(preservedInboxes)
+			foreign = append(foreign, account.Left...)
+			slices.Sort(foreign)
+			foreign = stillPresent(slices.Compact(foreign))
+			if jsonOutput {
+				result := uninstallJSONResult(hostname)
+				if len(keptInboxes) > 0 {
+					result["inbox_kept"] = keptInboxes
+				}
+				if serverRecordNotice != "" {
+					result["server_record_removed"] = false
+					result["server_record_notice"] = serverRecordNotice
+				}
+				if len(foreign) > 0 {
+					result["left_in_place"] = foreign
+				}
+				if len(account.Notes) > 0 {
+					result["notes"] = account.Notes
+				}
+				if openSSHKept {
+					result["openssh_kept"] = true
+					result["openssh_path"] = openSSHRoot
+				}
+				if platformProductHandoffRequired() {
+					result["uninstalled"] = false
+					result["state"] = "pending"
+					result["completion_status_path"] = productStatusPath
+				}
+				return writeCLIJSON(jsonWriter, result)
+			}
+			fmt.Fprintln(command.OutOrStdout(), platformUninstallSuccessMessage())
+			if openSSHKept {
+				fmt.Fprintln(command.OutOrStdout(), keptOpenSSHMessage(openSSHRoot))
+			}
+			for _, inbox := range keptInboxes {
+				fmt.Fprintf(command.OutOrStdout(), "Kept your Paperboat Inbox at %s: it holds files you received. Delete it yourself when you no longer need them.\n", inbox)
+			}
+			printForeignPaths(command.OutOrStdout(), foreign)
+			return nil
+		},
+		SilenceUsage: true, SilenceErrors: true,
+	}
+	command.Flags().String("state-root", "", "additional Paperboat runtime state directory to remove")
+	command.Flags().BoolP("yes", "y", false, "remove without asking")
+	command.Flags().Bool("json", false, "print JSON")
+	command.Flags().StringArray(accountEnvironmentFlag, nil, "a variable of the login user, from its own pb uninstall")
+	_ = command.Flags().MarkHidden(accountEnvironmentFlag)
+	command.AddCommand(&cobra.Command{
+		Use: accountStepName, Hidden: true, Args: commandArgs(cobra.NoArgs), SilenceUsage: true, SilenceErrors: true,
+		RunE: func(command *cobra.Command, _ []string) error {
+			return json.NewEncoder(command.OutOrStdout()).Encode(cleanOwnAccount(command))
+		},
+	}, &cobra.Command{
+		// Root's pb uninstall runs this as the login user (serverRecordLoginUser): it prints the kept-record notice, or
+		// nothing once the record is gone, and never fails the uninstall.
+		Use: serverRecordCommandName, Hidden: true, Args: commandArgs(cobra.NoArgs), SilenceUsage: true, SilenceErrors: true,
+		RunE: func(command *cobra.Command, _ []string) error {
+			fmt.Fprint(command.OutOrStdout(), removeOwnServerRecord(actionContext(command, nil)))
+			return nil
+		},
+	})
+	return command
+}
+
+type uninstallCleanupStep struct {
+	name string
+	run  func() error
+	// privileged steps may ask for the administrator password; it is asked before the step's spinner starts.
+	privileged bool
+}
+
+// uninstallStepLabel is the live step line for a cleanup step: "remove X" shows as "Removing X...".
+func uninstallStepLabel(name string) string {
+	verb, rest, _ := strings.Cut(name, " ")
+	switch verb {
+	case "remove":
+		verb = "Removing"
+	case "stop":
+		verb = "Stopping"
+	case "resolve":
+		verb = "Resolving"
+	default:
+		if verb != "" {
+			verb = strings.ToUpper(verb[:1]) + verb[1:]
+		}
+	}
+	return strings.TrimSpace(verb+" "+rest) + "..."
+}
+
+// stepOutput routes a step's own output through the live step: on a terminal each write clears the spinner line
+// first, the line prints, and the spinner redraws below it (no text glued onto the spinner line).
+type stepOutput struct {
+	mu   sync.Mutex
+	step *hostruntimecmd.Step
+}
+
+func (r *stepOutput) set(step *hostruntimecmd.Step) {
+	r.mu.Lock()
+	r.step = step
+	r.mu.Unlock()
+}
+
+func (r *stepOutput) writer(w io.Writer) io.Writer { return stepOutputWriter{r: r, w: w} }
+
+type stepOutputWriter struct {
+	r *stepOutput
+	w io.Writer
+}
+
+func (o stepOutputWriter) Write(p []byte) (int, error) {
+	o.r.mu.Lock()
+	step := o.r.step
+	o.r.mu.Unlock()
+	if step == nil {
+		return o.w.Write(p)
+	}
+	return step.Writer(o.w).Write(p)
+}
+
+// performUninstallCleanupShowing runs every step as a live step on progress (spinner, then [ok] or [failed]);
+// nil progress shows nothing.
+// route, when set, carries the steps' own output through the running step; progress must not go through it.
+func performUninstallCleanupShowing(ctx context.Context, progress io.Writer, route *stepOutput, steps []uninstallCleanupStep) error {
+	var result error
+	for _, step := range steps {
+		if step.run == nil {
+			result = errors.Join(result, uninstallStepFailure{name: step.name, err: errors.New("cleanup is unavailable")})
+			continue
+		}
+		var live *hostruntimecmd.Step
+		if progress != nil {
+			live = hostruntimecmd.StartStep(ctx, progress, uninstallStepLabel(step.name), step.privileged)
+		}
+		if route != nil && live != nil {
+			route.set(live)
+		}
+		err := step.run()
+		if route != nil {
+			route.set(nil)
+		}
+		if live != nil {
+			live.End(err == nil)
+		}
+		if err != nil {
+			result = errors.Join(result, uninstallStepFailure{name: step.name, err: err})
+		}
+	}
+	return result
+}
+
+const uninstallSystemRuntimeStep = "remove system Paperboat runtime"
+
+// removeUserStateAfterSystemPurge keeps credentials and state while a service
+// may still run or the root purge did not confirm removal. A retry can then
+// still find the identity it needs. Reset applies the same gate.
+func removeUserStateAfterSystemPurge(daemonStopped, runtimePurged bool, purgeState func() error) error {
+	if !daemonStopped || !runtimePurged {
+		return errors.New("Paperboat service termination or system runtime removal was not confirmed; user state was retained for a safe retry")
+	}
+	return purgeState()
+}
+
+// purgeCredentialStore and credentialStoreLocked wrap the credential store calls of
+// purgeUserPaperboatState; tests replace them.
+var (
+	purgeCredentialStore  = config.PurgeCredentialStore
+	credentialStoreLocked = config.CredentialStoreLocked
+)
+
+func purgeUserPaperboatState(command *cobra.Command, preserved []string) error {
+	skillErr := removeAgentSkill(command) // before the configuration, which names the Claude Code folders
+	paths, pathErr := userPaperboatRemovalPaths(command)
+	note, signInErr := removeSavedSignIns(signInsOutOfReach(command))
+	result := errors.Join(skillErr, signInErr, pathErr)
+	if note != "" {
+		fmt.Fprintln(command.ErrOrStderr(), note)
+	}
+	for _, path := range paths {
+		if err := ownedpaths.Remove(path, preserved); err != nil {
+			if leftover, ok := lockedBridgeLeftover(err); ok {
+				fmt.Fprintf(command.ErrOrStderr(), "Paperboat left the empty directory %s in place: another process holds it open. Delete it once that process ends.\n", leftover)
+				continue
+			}
+			result = errors.Join(result, err)
+		}
+	}
+	result = errors.Join(result, removeSessionOwnerRuntime(os.Geteuid(), os.Getenv, os.TempDir()))
+	return result
+}
+
+func userPaperboatRemovalPaths(command *cobra.Command) ([]string, error) {
+	var result error
+	var paths []string
+	configPath, _ := command.Flags().GetString("config")
+	if configPath != "" {
+		// Root (an elevated administrator) never deletes a directory named in a config file the login user writes.
+		if cfg, err := config.Load(configPath); err == nil && filepath.IsAbs(cfg.Auth.ProfileDir) && !statedir.Privileged() {
+			paths = append(paths, cfg.Auth.ProfileDir)
+		}
+		paths = append(paths, configPath)
+	} else if path, err := config.DefaultPath(); err == nil {
+		if cfg, loadErr := config.Load(path); loadErr == nil && filepath.IsAbs(cfg.Auth.ProfileDir) && !statedir.Privileged() {
+			paths = append(paths, cfg.Auth.ProfileDir)
+		}
+		paths = append(paths, filepath.Dir(path))
+	}
+	paths = append(paths, userpaths.Folders()...)
+	if root, err := helperconfig.DefaultStateRoot(os.Getenv); err == nil {
+		paths = append(paths, root)
+	}
+	// Only when it exists: resolving what to delete must not create anything.
+	if _, err := os.Lstat(statedir.UserDir()); err == nil {
+		paths = append(paths, statedir.UserDir())
+	}
+	if root, err := command.Flags().GetString("state-root"); err == nil && root != "" {
+		if info, statErr := os.Stat(root); statErr == nil && !info.IsDir() {
+			return nil, errors.Join(result, errors.New("refusing unsafe Paperboat removal path: --state-root is not a directory"))
+		}
+		paths = append(paths, filepath.Clean(root))
+	}
+	validPaths := paths[:0]
+	for _, path := range paths {
+		if !filepath.IsAbs(path) || ownedpaths.FilesystemRoot(path) {
+			result = errors.Join(result, errors.New("refusing unsafe Paperboat removal path"))
+			continue
+		}
+		validPaths = append(validPaths, filepath.Clean(path))
+	}
+	return validPaths, result
+}
+
+// loginUserInboxes is the Inbox of the login user the install record names (root's uninstall must name it, never
+// resolve it from root's own home). That user's own pb says where it is; the default stands in when it cannot. Without
+// a record there is none.
+func loginUserInboxes(ctx context.Context) []string {
+	record, err := readInstall()
+	if err != nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if executable, err := os.Executable(); err == nil {
+		output, err := loginUserOutput(ctx, executable, "inbox", "path")
+		if path := strings.TrimSpace(string(output)); err == nil && filepath.IsAbs(path) && filepath.Clean(path) == path && !ownedpaths.FilesystemRoot(path) {
+			return []string{path}
+		}
+	}
+	return inboxesOf(record)
+}
+
+// loginUserOutput is hostinstall.LoginUserOutput; a variable for tests.
+var loginUserOutput = hostinstall.LoginUserOutput
+
+func inboxesOf(record statedir.Install) []string {
+	if !filepath.IsAbs(record.Home) || ownedpaths.FilesystemRoot(record.Home) {
+		return nil
+	}
+	return []string{inbox.DefaultBelow(filepath.Clean(record.Home))}
+}
+
+func uninstallInboxPaths(command *cobra.Command) ([]string, error) {
+	roots := make(map[string]struct{})
+	if root, err := helperconfig.DefaultStateRoot(os.Getenv); err == nil {
+		roots[filepath.Clean(root)] = struct{}{}
+	}
+	if root, err := command.Flags().GetString("state-root"); err == nil && strings.TrimSpace(root) != "" {
+		absolute, absoluteErr := filepath.Abs(root)
+		if absoluteErr != nil {
+			return nil, absoluteErr
+		}
+		roots[filepath.Clean(absolute)] = struct{}{}
+	}
+	paths := make(map[string]struct{})
+	if path, err := inbox.DefaultPath(); err == nil {
+		paths[filepath.Clean(path)] = struct{}{}
+	}
+	for root := range roots {
+		registrationPath := filepath.Join(root, "machine-registration.json")
+		info, err := os.Lstat(registrationPath)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Size() > 8192 {
+			return nil, commandPreparationFailure{step: prepareInboxPreservation, cause: err}
+		}
+		encoded, err := os.ReadFile(registrationPath)
+		if err != nil {
+			return nil, err
+		}
+		var registration struct {
+			InboxPath string `json:"inbox_path"`
+		}
+		if err := json.Unmarshal(encoded, &registration); err != nil || !filepath.IsAbs(registration.InboxPath) || filepath.Clean(registration.InboxPath) != registration.InboxPath || ownedpaths.FilesystemRoot(registration.InboxPath) {
+			return nil, commandPreparationFailure{step: prepareInboxPreservation, cause: err}
+		}
+		paths[registration.InboxPath] = struct{}{}
+	}
+	result := make([]string, 0, len(paths))
+	for path := range paths {
+		result = append(result, path)
+	}
+	sort.Strings(result)
+	return result, nil
+}
+
+// foreignPathsOf is ownedpaths.Foreign of this command's removal roots.
+func foreignPathsOf(command *cobra.Command, preserved []string) []string {
+	roots, _ := userPaperboatRemovalPaths(command)
+	return ownedpaths.Foreign(platformUserRemovalRoots(roots), preserved)
+}
+
+// stillPresent keeps the paths that exist now: foreign paths are found before the removal steps, and root's removal of
+// the system state takes some of them (a macOS uninstall listed user/runtime folders that were already gone).
+func stillPresent(paths []string) []string {
+	return slices.DeleteFunc(slices.Clone(paths), func(path string) bool {
+		_, err := os.Lstat(path)
+		return errors.Is(err, os.ErrNotExist)
+	})
+}
+
+func printForeignPaths(output io.Writer, paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	fmt.Fprintln(output, "Left in place, because Paperboat did not create them:")
+	for _, path := range paths {
+		fmt.Fprintln(output, "  "+path)
+	}
+}
+
+// uninstallJSONResult is the success result of `pb uninstall --json`.
+func uninstallJSONResult(hostname string) map[string]any {
+	// inbox_preserved: no file in the Inbox was deleted (an empty Inbox is removed; inbox_kept lists a kept one).
+	return map[string]any{"uninstalled": true, "hostname": hostname, "inbox_preserved": true}
+}
+
+// confirmRemoval asks question [y/N] in a terminal. --yes skips it; without a terminal,
+// or with --json, it refuses with one line naming --yes.
+func confirmRemoval(command *cobra.Command, question, name string) error {
+	if yes, _ := command.Flags().GetBool("yes"); yes {
+		return nil
+	}
+	if jsonOutput, _ := command.Flags().GetBool("json"); jsonOutput || !confirmInputIsTerminal(command) {
+		return usageError{err: errors.New("confirmation needed"), publicMessage: name + " needs --yes when it is not run in a terminal.", refusal: true}
+	}
+	fmt.Fprint(command.ErrOrStderr(), question+" [y/N] ")
+	answer, err := bufio.NewReader(io.LimitReader(command.InOrStdin(), 128)).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	if answer = strings.ToLower(strings.TrimSpace(answer)); answer != "y" && answer != "yes" {
+		return usageError{err: errors.New("not confirmed"), publicMessage: "Nothing was removed.", refusal: true}
+	}
+	return nil
+}
+
+// keptOpenSSHMessage is the one line pb uninstall prints when Paperboat had installed Microsoft OpenSSH: it stays.
+func keptOpenSSHMessage(root string) string {
+	return "Kept OpenSSH (" + root + "): other programs may use it. Remove it from Settings > Apps if you don't need it."
+}

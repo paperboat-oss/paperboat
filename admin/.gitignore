@@ -1,0 +1,16 @@
+# dependencies and test output
+/node_modules
+/coverage
+
+# builds
+/.next*/
+/out/
+/build
+*.tsbuildinfo
+next-env.d.ts
+
+# local files
+.DS_Store
+*.pem
+.env*
+!.env.example

@@ -1,0 +1,81 @@
+name: Build the Android APK
+description: Installs the pinned toolchain and builds the native libraries, the Go core and the universal APK, signed with the debug key. Used by pr.yml (pull requests) and release.yml (which signs the result with the release key in a job of its own).
+
+inputs:
+  server-url: {description: 'the control plane address built into the app', required: true}
+  local-access-domain: {description: 'the local access domain servers of people''s own have by default; empty (never in a release) = none', required: false, default: ''}
+  dsn: {description: 'GlitchTip DSN of project mobile; empty turns error reporting off', required: false, default: ''}
+  release: {description: 'release tag YYYY.MM.DD.X; empty = a branch build named dev-<sha>, version code 1', required: false, default: ''}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      with: {go-version-file: .go-version, cache: true, cache-dependency-path: cli/go.sum}
+    - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      with: {distribution: temurin, java-version: '17'}
+    - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+      with: {packages: 'ndk;28.2.13676358 cmake;3.22.1 platform-tools'}
+    - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      with: {version: '0.17.0'}
+    - name: Flutter 3.50.3
+      shell: bash
+      run: | # the official archive; version and checksum from flutter_infra_release/releases/releases_linux.json
+        archive=$RUNNER_TEMP/flutter.tar.xz
+        curl -fsSL --retry 3 --retry-all-errors -o "$archive" \
+          https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.50.3-stable.tar.xz
+        echo "2e33e549e2dc61593bad95296ca55da2bae072c2d84e9c010d80a982037364ce  $archive" | sha256sum -c -
+        tar -xJf "$archive" -C "$RUNNER_TEMP" && rm "$archive"
+        echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+        echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
+    - name: Point ANDROID_NDK_HOME at the pinned NDK
+      shell: bash
+      run: echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/28.2.13676358" >> "$GITHUB_ENV"
+    - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ~/.gradle/caches
+        key: gradle-${{ hashFiles('app/android/**/*.gradle.kts', 'app/android/gradle/wrapper/gradle-wrapper.properties') }}
+    - id: ghostty-cache
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: |
+          app/android/app/src/main/jniLibs
+          app/native/libghostty-vt/host
+        key: libghostty-vt-${{ hashFiles('app/tools/build-libghostty-android.sh', 'app/native/libghostty-vt/patches/*', 'app/native/libghostty-vt/VERSION') }}
+    - name: Terminal library
+      if: steps.ghostty-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: app/tools/build-libghostty-android.sh
+    - name: Go core
+      shell: bash
+      env:
+        PAPERBOAT_RELEASE: ${{ inputs.release }}
+        PAPERBOAT_DEFAULT_LOCAL_ACCESS_DOMAIN: ${{ inputs.local-access-domain }}
+      run: app/tools/build-core.sh
+    - name: Packages, and Gradle at the Maven Central mirror
+      shell: bash
+      working-directory: app
+      run: |
+        flutter pub get
+        mkdir -p ~/.gradle/init.d && cp tools/maven-mirror.init.gradle ~/.gradle/init.d/
+    - name: Universal APK
+      shell: bash
+      working-directory: app
+      env:
+        SERVER_URL: ${{ inputs.server-url }}
+        DSN: ${{ inputs.dsn }}
+        RELEASE: ${{ inputs.release }}
+      run: |
+        ARGS=(--dart-define=PAPERBOAT_SERVER_URL="$SERVER_URL" --dart-define=PAPERBOAT_MOBILE_DSN="$DSN" --dart-define=PAPERBOAT_RELEASE="${RELEASE:-dev-${GITHUB_SHA::10}}"
+          --dart-define=PAPERBOAT_APP_DOWNLOAD_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest/download/app-release.apk")
+        if [ -n "$RELEASE" ]; then
+          code=$(tools/version-code.sh "$RELEASE")
+          ARGS+=(--build-name="$RELEASE" --build-number="$code")
+        fi
+        # No --obfuscate and no --split-debug-info: the app reports to the tracker of whoever runs its server, which has no
+        # symbols of ours, so an error has to name its file and line by itself (android/app/proguard-rules.pro does the same for Kotlin).
+        for attempt in 1 2 3; do
+          flutter build apk --release --target-platform android-arm64,android-x64 "${ARGS[@]}" && exit 0
+          sleep 60
+        done
+        exit 1

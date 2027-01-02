@@ -1,0 +1,1472 @@
+package tunnelcert
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/paperboat-oss/paperboat/shared/certrenewal"
+	"github.com/paperboat-oss/paperboat/shared/safego"
+)
+
+const (
+	defaultLockTTL           = 2 * time.Minute
+	defaultDistributionLimit = 20 * time.Second
+)
+
+type CAAResult struct {
+	State       string
+	Issuer      string
+	FailureCode string
+}
+
+type CAAInspector interface {
+	Check(context.Context, string, string) (CAAResult, error)
+}
+
+type DNSChallenge struct {
+	// Name is the writable TXT name. For user-owned delegated challenges it is
+	// the Paperboat-owned target; platform wildcards write directly to their
+	// server-owned _acme-challenge name.
+	Name              string
+	Type              string
+	Value             string
+	TTL               time.Duration
+	AuthorizationName string
+	TargetName        string
+}
+
+type DNS01Delegator interface {
+	Prepare(context.Context, Domain) (DNSChallenge, error)
+}
+
+type IssueRequest struct {
+	Domain       Domain
+	Strategy     Strategy
+	Challenge    DNSChallenge
+	LeafHostname string
+}
+
+type Issuer interface {
+	Issue(context.Context, IssueRequest) (CertificateBundle, error)
+}
+
+// CertificateAuthorityRevoker is the authority-side half of revocation. It
+// is intentionally separate from Issuer so a deployment cannot accidentally
+// treat removal from the local registry as a CA revocation. Implementations
+// must consume the bundle only in memory and must not retain either PEM value.
+type CertificateAuthorityRevoker interface {
+	RevokeBundle(context.Context, CertificateBundle) error
+}
+
+// DNS01Issuer owns the complete RFC 8555 DNS-01 exchange.  It is separate
+// from DNS01Delegator because an ACME challenge token is minted by the CA
+// only after the order is created; a pre-issued DNSChallenge cannot safely
+// represent that exchange.  Implementations must keep account and DNS
+// credentials in memory only and must remove records on every exit path.
+type DNS01Issuer interface {
+	IssueDNS01(context.Context, Domain) (CertificateBundle, error)
+}
+
+// ExactLeafIssuer is an Issuer that issues on demand a leaf for IssueRequest.LeafHostname, never a wildcard;
+// the coordinator checks that again before persistence.
+type ExactLeafIssuer interface {
+	IssueLeaf(context.Context, IssueRequest) (CertificateBundle, error)
+}
+
+type IssuanceLock interface {
+	Acquire(context.Context, string, string, uint64, time.Time, time.Time) (bool, error)
+	Release(context.Context, string, string) error
+}
+
+// GenerationIssuanceLock is an optional strengthening implemented by durable
+// locks. A retry from an older domain generation must not be able to release a
+// newer holder's lease merely because the owner identifier was reused.
+type GenerationIssuanceLock interface {
+	ReleaseGeneration(context.Context, string, string, uint64) error
+}
+
+type StoredCertificate struct {
+	ID         string
+	DomainID   string
+	AccountID  string
+	TunnelID   string
+	TargetKind TargetKind
+	RouteID    string
+	Hostname   string
+	// LeafHostname is non-empty only for an exact certificate issued under a
+	// verified wildcard binding.  The primary wildcard certificate keeps this
+	// field empty and remains the domain's projected certificate.
+	LeafHostname          string
+	DomainGeneration      uint64
+	CertificateGeneration uint64
+	Strategy              Strategy
+	State                 State
+	CertificateReference  string
+	MasterKeyReference    string
+	Envelope              []byte
+	CertificateCiphertext []byte
+	PrivateKeyCiphertext  []byte
+	Fingerprint           [sha256.Size]byte
+	Issuer                string
+	NotBefore             time.Time
+	ExpiresAt             time.Time
+	RenewalAt             time.Time
+	FailureCode           string
+	RevokedAt             *time.Time
+	UpdatedAt             time.Time
+}
+
+func (s StoredCertificate) Target() CertificateTarget {
+	return CertificateTarget{
+		Kind: s.TargetKind, DomainID: s.DomainID, AccountID: s.AccountID,
+		TunnelID: s.TunnelID, RouteID: s.RouteID,
+	}
+}
+
+func (s StoredCertificate) View() CertificateView {
+	return CertificateView{Reference: s.CertificateReference, Fingerprint: hex.EncodeToString(s.Fingerprint[:]), State: s.State, DomainGeneration: s.DomainGeneration, CertificateGeneration: s.CertificateGeneration, Issuer: s.Issuer, NotBefore: s.NotBefore, ExpiresAt: s.ExpiresAt, RenewalAt: s.RenewalAt, FailureCode: s.FailureCode, TargetKind: s.TargetKind, RouteID: s.RouteID}
+}
+
+// DistributionCertificateSource inspects the latest durable parent namespace
+// row, including terminal states, before retrying a failed publication.
+type DistributionCertificateSource interface {
+	LatestDistributionCertificate(context.Context, string) (StoredCertificate, bool, error)
+}
+
+type CertificateStore interface {
+	Current(context.Context, string) (StoredCertificate, bool, error)
+	PutStaged(context.Context, StoredCertificate) error
+	Activate(context.Context, string, uint64, time.Time) (StoredCertificate, error)
+	SupersedeOlder(context.Context, string, uint64, time.Time) error
+	MarkFailed(context.Context, string, string, time.Time) error
+	Revoke(context.Context, string, string, time.Time) (StoredCertificate, error)
+	// NextCertificateGeneration counts failed attempts too, so a retry never reuses a sequence.
+	NextCertificateGeneration(context.Context, string) (uint64, error)
+}
+
+// HostnameCertificateStore is implemented by durable stores that keep the
+// wildcard parent and exact on-demand leaves in separate hostname namespaces.
+// A coordinator refuses to issue a leaf through a store without this boundary
+// rather than risking a parent/sibling replacement.
+type HostnameCertificateStore interface {
+	CurrentForHostname(context.Context, string, string) (StoredCertificate, bool, error)
+	SupersedeOlderForHostname(context.Context, string, string, uint64, time.Time) error
+}
+
+type DistributionTarget struct {
+	NodeID       string
+	ProcessEpoch string
+	Generation   uint64
+}
+
+type DistributionRequest struct {
+	Certificate StoredCertificate
+	Bundle      CertificateBundle
+	Target      DistributionTarget
+}
+
+type CertificateDistributor interface {
+	Stage(context.Context, DistributionRequest) error
+	WaitReady(context.Context, DistributionRequest) error
+	Activate(context.Context, DistributionRequest) error
+	Retire(context.Context, StoredCertificate, DistributionTarget) error
+}
+
+// CertificateRevoker is optional for in-memory/test distributors but is
+// required by the production SQL distributor.  Revocation is durable first,
+// then removes every previously published edge copy. A failed removal is
+// returned so the operation can be retried without pretending the edge is
+// safe.
+type CertificateRevoker interface {
+	RevokeCertificate(context.Context, StoredCertificate) error
+}
+
+// CertificateDurableRetirer retires every non-terminal edge distribution row
+// that actually received a certificate. It is intentionally separate from
+// the request-time target list: an edge process can be replaced between
+// certificate generations, and the old process still needs cleanup.
+type CertificateDurableRetirer interface {
+	RetireCertificate(context.Context, StoredCertificate) error
+}
+
+// CertificateDistributionCoverage identifies current edge assignments that
+// do not yet hold an already-active certificate. It is used when an edge joins
+// or changes process without forcing a new CA issuance.
+type CertificateDistributionCoverage interface {
+	MissingCertificateTargets(context.Context, StoredCertificate, []DistributionTarget) ([]DistributionTarget, error)
+}
+
+// CertificateObsoleteRetirer removes rows for old node/process/assignment
+// tuples after a late edge replacement. The durable rows, not a fresh domain
+// projection, are the source of truth for cleanup.
+type CertificateObsoleteRetirer interface {
+	RetireObsoleteCertificateTargets(context.Context, StoredCertificate, []DistributionTarget) error
+}
+
+// CertificateDistributionCleanup retries cleanup for certificates that were
+// superseded or revoked after a prior edge operation failed. Durable edge rows,
+// rather than the current domain target list, are authoritative.
+type CertificateDistributionCleanup interface {
+	ReconcileCertificateDistributionCleanup(context.Context, int) (int, error)
+}
+
+// CertificateRevocationStore is the durable retry ledger for authority-side
+// revocation. The certificate row is marked revoked before the authority call;
+// a pending marker keeps a crash or unavailable CA from silently losing the
+// retry.
+type CertificateRevocationStore interface {
+	ListPendingCertificateRevocations(context.Context, int) ([]StoredCertificate, error)
+	MarkCertificateRevocationResult(context.Context, string, bool, string, time.Time) error
+}
+
+var ErrCertificateRevocationUnavailable = errors.New("certificate authority revocation is unavailable")
+
+// CertificateDistributionRollback removes a newly activated edge copy when
+// a later target or durable store step fails. Production transports implement
+// this as terminal revocation; test transports may use their equivalent
+// bounded removal operation. The old active generation is never retired by
+// this path.
+type CertificateDistributionRollback interface {
+	Revoke(context.Context, StoredCertificate, DistributionTarget) error
+}
+
+// CertificateDomainCommitter is the durable finalization boundary for a
+// certificate replacement. Implementations update the domain projection and
+// complete the matching domain.create operation in one transaction after the
+// certificate has been activated. Keeping this boundary on the store avoids
+// exposing a succeeded operation while the domain still says issuing.
+type CertificateDomainCommitter interface {
+	CommitDomainCertificateReady(context.Context, string, string, uint64, StoredCertificate, time.Time) error
+}
+
+// CertificateDomainRecovery repairs the projection of an existing active
+// certificate after current edge distributions have recovered. It does not
+// complete create operations or change the certificate's issuance generation.
+type CertificateDomainRecovery interface {
+	RecoverDomainCertificateReady(context.Context, Domain, StoredCertificate, time.Time) error
+}
+
+type Config struct {
+	Store       CertificateStore
+	Locks       IssuanceLock
+	Keys        MasterKeySource
+	Issuer      Issuer
+	CAA         CAAInspector
+	Delegated   DNS01Delegator
+	Distributor CertificateDistributor
+	// WorkspaceCertificates supplies the wildcard certificate of a workspace
+	// domain to the tunnel hostnames under it.
+	WorkspaceCertificates WorkspaceCertificateSource
+	// AdmitExactLeaf charges new exact-leaf issuance to the verified owner, before any CA work.
+	AdmitExactLeaf         func(context.Context, Domain, time.Time) error
+	MasterKeyReference     string
+	IssuerName             string
+	OwnerID                string
+	LockTTL                time.Duration
+	DistributionTimeout    time.Duration
+	MaxCertificateLifetime time.Duration
+	Now                    func() time.Time
+}
+
+// CurrentCertificate exposes the store snapshot needed by the worker's
+// atomic domain finalization boundary. It returns a defensive store-owned
+// copy and never exposes plaintext certificate material.
+func (c *Coordinator) CurrentCertificate(ctx context.Context, domainID string) (StoredCertificate, bool, error) {
+	if c == nil || c.config.Store == nil || !validIdentifier(domainID) {
+		return StoredCertificate{}, false, ErrInvalid
+	}
+	return c.config.Store.Current(ctx, domainID)
+}
+
+func (c *Coordinator) activeDistributionNeeded(ctx context.Context, certificate StoredCertificate, domain Domain) (bool, error) {
+	if len(domain.EdgeTargets) == 0 {
+		return false, nil
+	}
+	coverage, ok := c.config.Distributor.(CertificateDistributionCoverage)
+	if !ok {
+		return false, nil
+	}
+	targets := make([]DistributionTarget, 0, len(domain.EdgeTargets))
+	for _, edge := range domain.EdgeTargets {
+		targets = append(targets, DistributionTarget(edge))
+	}
+	missing, err := coverage.MissingCertificateTargets(ctx, certificate, targets)
+	return len(missing) > 0, err
+}
+
+// reconcileActiveDistribution fills only missing current edge assignments for
+// an active certificate. It never changes the CA generation or domain state;
+// this makes late edge joins and process replacement safe to retry.
+func (c *Coordinator) reconcileActiveDistribution(ctx context.Context, certificate StoredCertificate, domain Domain, now time.Time) (Result, error) {
+	coverage, ok := c.config.Distributor.(CertificateDistributionCoverage)
+	if !ok || len(domain.EdgeTargets) == 0 {
+		return Result{Certificate: certificate.View()}, nil
+	}
+	targets := make([]DistributionTarget, 0, len(domain.EdgeTargets))
+	for _, edge := range domain.EdgeTargets {
+		targets = append(targets, DistributionTarget(edge))
+	}
+	missing, err := coverage.MissingCertificateTargets(ctx, certificate, targets)
+	if err != nil {
+		return Result{}, err
+	}
+	if len(missing) == 0 {
+		return Result{Certificate: certificate.View()}, nil
+	}
+	opened, err := OpenParts(ctx, c.config.Keys, certificate.MasterKeyReference, certificate.CertificateCiphertext, certificate.PrivateKeyCiphertext)
+	if err != nil {
+		return Result{}, fmt.Errorf("%w: open active certificate for edge reconciliation: %w", ErrDistributionUnavailable, err)
+	}
+	bundle := CertificateBundle{CertificatePEM: opened.CertificatePEM, PrivateKeyPEM: opened.PrivateKeyPEM, Issuer: certificate.Issuer, NotBefore: certificate.NotBefore, NotAfter: certificate.ExpiresAt}
+	defer wipeCertificateBundle(&bundle)
+	if _, err := bundle.Validate(certificate.Hostname, now, c.config.MaxCertificateLifetime); err != nil {
+		return Result{}, err
+	}
+	staged := make([]DistributionRequest, 0, len(missing))
+	for _, target := range missing {
+		request := DistributionRequest{Certificate: certificate, Bundle: bundle, Target: target}
+		if err := c.config.Distributor.Stage(ctx, request); err != nil {
+			return Result{}, fmt.Errorf("%w: stage late edge %s: %w", ErrDistributionUnavailable, target.NodeID, err)
+		}
+		staged = append(staged, request)
+	}
+	// Every ready late edge is activated; the stragglers fail this pass so the worker retries them.
+	if _, activated, waitErr, activateErr := c.activateReady(ctx, staged, false); activated < len(staged) {
+		return Result{}, errors.Join(waitErr, activateErr)
+	}
+	var cleanupErr error
+	if retirer, ok := c.config.Distributor.(CertificateObsoleteRetirer); ok {
+		cleanupErr = retirer.RetireObsoleteCertificateTargets(ctx, certificate, targets)
+	}
+	if cleanupErr != nil {
+		return Result{Certificate: certificate.View(), CleanupPending: true, CleanupError: cleanupErr}, nil
+	}
+	return Result{Certificate: certificate.View()}, nil
+}
+
+// CommitDomainCertificateReady commits the domain and its operation through the durable store.
+func (c *Coordinator) CommitDomainCertificateReady(ctx context.Context, accountID, domainID string, expectedGeneration uint64, certificate StoredCertificate, now time.Time) error {
+	if c == nil || c.config.Store == nil || !validIdentifier(accountID) || !validIdentifier(domainID) || expectedGeneration == 0 || certificate.CertificateGeneration == 0 {
+		return ErrInvalid
+	}
+	if committer, ok := c.config.Store.(CertificateDomainCommitter); ok {
+		return committer.CommitDomainCertificateReady(ctx, accountID, domainID, expectedGeneration, certificate, now)
+	}
+	return fmt.Errorf("%w: atomic domain certificate commit is unavailable", ErrCertificateNotReady)
+}
+
+func (c *Coordinator) RecoverDomainCertificateReady(ctx context.Context, domain Domain, certificate StoredCertificate, now time.Time) error {
+	if c == nil || c.config.Store == nil || domain.Validate() != nil || domain.Target().KindValue() != TargetDurableRoute || domain.RenewalDue || len(domain.EdgeTargets) == 0 || certificate.State != StateActive || !activeCertificateMatchesDomain(certificate, domain) || !certificate.ExpiresAt.After(now) {
+		return ErrCertificateNotReady
+	}
+	recovery, ok := c.config.Store.(CertificateDomainRecovery)
+	if !ok {
+		return ErrCertificateNotReady
+	}
+	return recovery.RecoverDomainCertificateReady(ctx, domain, certificate, now)
+}
+
+// ReconcileDistributionCleanup performs one bounded durable edge cleanup pass.
+func (c *Coordinator) ReconcileDistributionCleanup(ctx context.Context, limit int) (int, error) {
+	if c == nil || c.config.Distributor == nil || limit < 1 || limit > 500 {
+		return 0, ErrInvalid
+	}
+	cleaner, ok := c.config.Distributor.(CertificateDistributionCleanup)
+	if !ok {
+		return 0, nil
+	}
+	return cleaner.ReconcileCertificateDistributionCleanup(ctx, limit)
+}
+
+// ReconcileRevocations performs one bounded authority and edge revocation
+// retry pass. It intentionally continues after a per-certificate failure so
+// one unavailable authority cannot starve unrelated terminal revocations.
+func (c *Coordinator) ReconcileRevocations(ctx context.Context, limit int) (int, error) {
+	if c == nil || c.config.Store == nil || limit < 1 || limit > 500 {
+		return 0, ErrInvalid
+	}
+	ledger, ok := c.config.Store.(CertificateRevocationStore)
+	if !ok {
+		return 0, nil
+	}
+	certificates, err := ledger.ListPendingCertificateRevocations(ctx, limit)
+	if err != nil {
+		return 0, err
+	}
+	completed := 0
+	var passErr error
+	for _, certificate := range certificates {
+		if err := ctx.Err(); err != nil {
+			return completed, errors.Join(passErr, err)
+		}
+		revokeErr := c.revokeCertificateMaterial(ctx, certificate)
+		if revokeErr != nil {
+			markErr := ledger.MarkCertificateRevocationResult(ctx, certificate.ID, false, boundedRevocationFailure(revokeErr), c.config.Now().UTC())
+			passErr = errors.Join(passErr, errors.Join(revokeErr, markErr))
+			continue
+		}
+		if markErr := ledger.MarkCertificateRevocationResult(ctx, certificate.ID, true, "", c.config.Now().UTC()); markErr != nil {
+			passErr = errors.Join(passErr, markErr)
+			continue
+		}
+		completed++
+	}
+	return completed, passErr
+}
+
+type Result struct {
+	Certificate CertificateView
+	Issued      bool
+	Challenge   *DNSChallenge
+	// CleanupPending reports that the new certificate is already authoritative
+	// but one or more old edge copies could not be retired. The durable
+	// distributor keeps those rows eligible for retry; this is deliberately a
+	// warning, not an issuance failure that could trigger another certificate.
+	CleanupPending bool
+	CleanupError   error
+}
+
+type Coordinator struct {
+	config Config
+}
+
+func NewCoordinator(config Config) (*Coordinator, error) {
+	if config.CAA == nil {
+		return nil, fmt.Errorf("%w: CAA preflight is required", ErrCAAUnavailable)
+	}
+	if config.Store == nil || config.Locks == nil || config.Keys == nil || config.Issuer == nil || config.Distributor == nil || !validKeyReference(config.MasterKeyReference) || !validIdentifier(config.OwnerID) {
+		return nil, fmt.Errorf("%w: incomplete coordinator dependencies", ErrInvalid)
+	}
+	if config.Now == nil {
+		config.Now = func() time.Time { return time.Now().UTC() }
+	}
+	if config.LockTTL <= 0 || config.LockTTL > 15*time.Minute {
+		config.LockTTL = defaultLockTTL
+	}
+	if config.DistributionTimeout <= 0 || config.DistributionTimeout > 2*time.Minute {
+		config.DistributionTimeout = defaultDistributionLimit
+	}
+	if config.MaxCertificateLifetime <= 0 || config.MaxCertificateLifetime > 90*24*time.Hour {
+		config.MaxCertificateLifetime = 90 * 24 * time.Hour
+	}
+	if config.IssuerName == "" {
+		config.IssuerName = "letsencrypt"
+	}
+	return &Coordinator{config: config}, nil
+}
+
+// WorkspaceCertificateSource opens the current wildcard certificate of a
+// workspace domain. It returns ErrWorkspaceCertificatePending until one exists.
+type WorkspaceCertificateSource interface {
+	WorkspaceCertificate(ctx context.Context, accountID, workspaceDomainID string) (CertificateBundle, error)
+}
+
+// workspaceBundle is the certificate a hostname under a workspace domain stores
+// as its own: the domain's wildcard. A renewal waits until the domain holds
+// another certificate than the hostname already serves.
+func (c *Coordinator) workspaceBundle(ctx context.Context, domain Domain, current StoredCertificate, found bool, now time.Time) (CertificateBundle, error) {
+	if c.config.WorkspaceCertificates == nil {
+		return CertificateBundle{}, fmt.Errorf("%w: workspace certificates are not configured", ErrIssuerUnavailable)
+	}
+	bundle, err := c.config.WorkspaceCertificates.WorkspaceCertificate(ctx, domain.AccountID, domain.WorkspaceDomainID)
+	if err != nil {
+		return CertificateBundle{}, err
+	}
+	identity, err := bundle.Validate(domain.Hostname, now, c.config.MaxCertificateLifetime)
+	if err != nil {
+		wipeCertificateBundle(&bundle)
+		return CertificateBundle{}, err
+	}
+	// An active copy the domain never recorded, of an older domain generation (its commit lost to a generation bump),
+	// is re-staged at the new generation rather than refused: the domain has no certificate to wait on.
+	if found && current.State == StateActive && current.ExpiresAt.After(now) && identity.Fingerprint == current.Fingerprint &&
+		(current.CertificateReference == domain.CertificateReference || current.DomainGeneration >= domain.Generation) {
+		wipeCertificateBundle(&bundle)
+		return CertificateBundle{}, ErrWorkspaceCertificatePending
+	}
+	return bundle, nil
+}
+
+// servedLeaf is the certificate a renewal replaces. Naming it to the CA is an optimisation (no rate limits), so a
+// certificate that cannot be opened only loses that.
+func (c *Coordinator) servedLeaf(ctx context.Context, current StoredCertificate) *x509.Certificate {
+	opened, err := OpenParts(ctx, c.config.Keys, current.MasterKeyReference, current.CertificateCiphertext, current.PrivateKeyCiphertext)
+	if err != nil {
+		return nil
+	}
+	defer wipeCertificateBundle(&opened)
+	leaf, err := certrenewal.Leaf(opened.CertificatePEM)
+	if err != nil {
+		return nil
+	}
+	return leaf
+}
+
+// PlanRenewal is when the current certificate is renewed. The CA's advice moves the stored renewal time; without any
+// the stored time (the shared fallback, set at issue) stands.
+func (c *Coordinator) PlanRenewal(ctx context.Context, current StoredCertificate, schedule *certrenewal.Schedule, now time.Time) (time.Time, error) {
+	store, ok := c.config.Store.(interface {
+		SetRenewalAt(context.Context, string, time.Time) error
+	})
+	leaf := c.servedLeaf(ctx, current)
+	if schedule == nil || !ok || leaf == nil {
+		return current.RenewalAt, nil
+	}
+	plan := schedule.Plan(ctx, leaf, now)
+	if !plan.FromCA || plan.RenewAt.Equal(current.RenewalAt) {
+		return current.RenewalAt, nil
+	}
+	return plan.RenewAt, store.SetRenewalAt(ctx, current.ID, plan.RenewAt)
+}
+
+func (c *Coordinator) recoverDistributionBundle(ctx context.Context, domain Domain, now time.Time) (CertificateBundle, error) {
+	source, ok := c.config.Store.(DistributionCertificateSource)
+	if !ok || domain.Target().KindValue() != TargetDurableRoute || domain.LeafHostname != "" {
+		return CertificateBundle{}, nil
+	}
+	row, found, err := source.LatestDistributionCertificate(ctx, domain.ID)
+	if err != nil || !found {
+		return CertificateBundle{}, err
+	}
+	// An active durable certificate the domain never recorded (its commit lost, and every failure mark bumps the
+	// domain generation) is re-staged from its own bundle at the new generation: ordering again on each retry would
+	// burn the CA's duplicate-certificate limit for a domain that already holds a good certificate.
+	unrecordedActive := row.State == StateActive && row.CertificateReference != domain.CertificateReference
+	if row.State != StateStaged && !unrecordedActive {
+		if row.State != StateFailed {
+			return CertificateBundle{}, nil
+		}
+		switch row.FailureCode {
+		case "no_ready_edge_targets", "edge_stage_failed", "edge_not_ready", "edge_activate_failed", "certificate_activate_failed":
+		default:
+			return CertificateBundle{}, nil
+		}
+	}
+	// The route may differ: a hostname can move to another route of its tunnel while a copy is being staged, and the
+	// certificate is the hostname's.
+	if row.DomainID != domain.ID || row.AccountID != domain.AccountID || row.TunnelID != domain.TunnelID || row.Target().KindValue() != TargetDurableRoute || row.Hostname != domain.Hostname || row.LeafHostname != domain.LeafHostname || row.Strategy != domain.Strategy || row.DomainGeneration > domain.Generation {
+		return CertificateBundle{}, ErrGenerationConflict
+	}
+	if !row.ExpiresAt.After(now) || !row.RenewalAt.After(now) {
+		return CertificateBundle{}, nil
+	}
+	opened, err := OpenParts(ctx, c.config.Keys, row.MasterKeyReference, row.CertificateCiphertext, row.PrivateKeyCiphertext)
+	if err != nil {
+		return CertificateBundle{}, err
+	}
+	bundle := CertificateBundle{CertificatePEM: opened.CertificatePEM, PrivateKeyPEM: opened.PrivateKeyPEM, Issuer: row.Issuer, NotBefore: row.NotBefore, NotAfter: row.ExpiresAt}
+	identity, err := bundle.Validate(domain.Hostname, now, c.config.MaxCertificateLifetime)
+	if err != nil || identity.Fingerprint != row.Fingerprint {
+		wipeCertificateBundle(&bundle)
+		if err != nil {
+			return CertificateBundle{}, err
+		}
+		return CertificateBundle{}, ErrCertificateInvalid
+	}
+	return bundle, nil
+}
+
+func (c *Coordinator) Ensure(ctx context.Context, domain Domain) (result Result, returnErr error) {
+	if c == nil {
+		return Result{}, ErrInvalid
+	}
+	// Issuers return transient plaintext PEM buffers. Keep that buffer under a
+	// cleanup defer from the moment it is assigned, including issuer errors and
+	// fallback failures, so an implementation cannot leave a rejected bundle
+	// reachable until the next GC cycle.
+	var issuedBundle CertificateBundle
+	defer wipeCertificateBundle(&issuedBundle)
+	if err := domain.Validate(); err != nil {
+		return Result{}, err
+	}
+	domain.EdgeTargets = SortEdgeTargets(domain.EdgeTargets)
+	now := c.config.Now().UTC()
+	if err := domain.Target().Validate(); err != nil {
+		return Result{}, err
+	}
+	current, found, err := c.currentCertificate(ctx, domain)
+	if err != nil {
+		return Result{}, err
+	}
+	if found {
+		if current.DomainGeneration > domain.Generation {
+			return Result{}, ErrGenerationConflict
+		}
+		if current.DomainGeneration == domain.Generation && current.State == StateRevoked {
+			return Result{}, ErrCertificateRevoked
+		}
+		if current.State == StateActive {
+			if domain.LeafHostname == "" && domain.Target().KindValue() != TargetDurableRoute && !activeCertificateMatchesDomain(current, domain) {
+				// An active row whose reference no longer matches the current
+				// verified domain projection is a stale/partial publication. Do
+				// not mint another certificate over it or silently repair the
+				// projection from an untrusted row.
+				return Result{}, ErrGenerationConflict
+			}
+			// A durable domain whose active certificate it has not recorded (a crash or conflict between Activate and
+			// CommitDomainCertificateReady) is recovered under the lock below, or a first issue would hang and a renewal be refused.
+			// An exact on-demand leaf is a separate SNI product under a wildcard binding: never reuse the wildcard parent for it,
+			// nor let the parent fast path suppress its issuance.
+			exactLeafMatches := activeCertificateMatchesDomain(current, domain)
+			if exactLeafMatches && !domain.RenewalDue && current.ExpiresAt.After(now) {
+				needed, err := c.activeDistributionNeeded(ctx, current, domain)
+				if err != nil {
+					return Result{}, err
+				}
+				if !needed {
+					return Result{Certificate: current.View()}, nil
+				}
+			}
+		}
+	}
+	// Missing edges cannot accept a certificate. Do not create another CA
+	// order while placement is pending; active-certificate fast paths above
+	// remain available.
+	if len(domain.EdgeTargets) == 0 {
+		return Result{}, ErrCertificateNotReady
+	}
+	if c.config.CAA != nil && domain.WorkspaceDomainID == "" { // the workspace domain's own order checked CAA
+		caa, checkErr := c.config.CAA.Check(ctx, domain.Hostname, c.config.IssuerName)
+		if checkErr != nil {
+			if errors.Is(checkErr, ErrCAABlocked) || errors.Is(checkErr, ErrCAAUnavailable) {
+				return Result{}, checkErr
+			}
+			return Result{}, fmt.Errorf("%w: %w", ErrCAAUnavailable, checkErr)
+		}
+		if caa.State != "ready" && caa.State != "not_applicable" {
+			code := caa.FailureCode
+			if code == "" {
+				code = "caa_blocked"
+			}
+			return Result{}, fmt.Errorf("%w: %s", ErrCAABlocked, code)
+		}
+	}
+	leaseUntil := now.Add(c.config.LockTTL)
+	locked, err := c.config.Locks.Acquire(ctx, domain.ID, c.config.OwnerID, domain.Generation, now, leaseUntil)
+	if err != nil {
+		return Result{}, err
+	}
+	if !locked {
+		return Result{}, ErrIssuanceLocked
+	}
+	defer func() {
+		var releaseErr error
+		if generationLock, ok := c.config.Locks.(GenerationIssuanceLock); ok {
+			releaseErr = generationLock.ReleaseGeneration(context.Background(), domain.ID, c.config.OwnerID, domain.Generation)
+		} else {
+			releaseErr = c.config.Locks.Release(context.Background(), domain.ID, c.config.OwnerID)
+		}
+		if releaseErr != nil {
+			returnErr = errors.Join(returnErr, fmt.Errorf("%w: release issuance lock: %w", ErrIssuanceLocked, releaseErr))
+		}
+	}()
+	// Re-read after the distributed lock.  Another replica may have completed
+	// issuance between the initial read and lock acquisition.
+	current, found, err = c.currentCertificate(ctx, domain)
+	if err != nil {
+		return Result{}, err
+	}
+	if found && current.DomainGeneration > domain.Generation {
+		return Result{}, ErrGenerationConflict
+	}
+	// An unrecorded certificate of this same domain generation is adopted, not issued again: finish its distribution
+	// and report it issued so the worker records it. Re-issuing would order from the CA on every retry, and a
+	// workspace-backed domain would be refused as pending (the same wildcard is already active).
+	if found && unrecordedActiveCertificate(current, domain, now) {
+		needed, err := c.activeDistributionNeeded(ctx, current, domain)
+		if err != nil {
+			return Result{}, err
+		}
+		result := Result{Certificate: current.View()}
+		if needed {
+			if result, err = c.reconcileActiveDistribution(ctx, current, domain, now); err != nil {
+				return Result{}, err
+			}
+		}
+		result.Issued = true
+		return result, nil
+	}
+	exactLeafMatches := activeCertificateMatchesDomain(current, domain)
+	if found && current.State == StateActive && current.DomainGeneration <= domain.Generation && exactLeafMatches && !domain.RenewalDue && current.ExpiresAt.After(now) {
+		needed, err := c.activeDistributionNeeded(ctx, current, domain)
+		if err != nil {
+			return Result{}, err
+		}
+		if !needed {
+			return Result{Certificate: current.View()}, nil
+		}
+		return c.reconcileActiveDistribution(ctx, current, domain, now)
+	}
+	recovered, recoverErr := c.recoverDistributionBundle(ctx, domain, now)
+	if recoverErr != nil {
+		return Result{}, recoverErr
+	}
+	issuedBundle = recovered
+	reused := len(issuedBundle.CertificatePEM) != 0
+	if !reused && domain.WorkspaceDomainID != "" {
+		issuedBundle, err = c.workspaceBundle(ctx, domain, current, found, now)
+		if err != nil {
+			return Result{}, err
+		}
+		reused = true
+	}
+	if !reused && domain.Strategy == StrategyOnDemandLeaf && domain.LeafHostname != "" && c.config.AdmitExactLeaf != nil {
+		if err := c.config.AdmitExactLeaf(ctx, domain, now); err != nil {
+			return Result{}, err
+		}
+	}
+	challenge := DNSChallenge{}
+	var challengePtr *DNSChallenge
+	_, completeDNS01Issuer := c.config.Issuer.(DNS01Issuer)
+	if !reused && !completeDNS01Issuer && (domain.Strategy == StrategyDelegatedDNS01 || domain.Strategy == StrategyOnDemandLeaf) {
+		if domain.Strategy == StrategyDelegatedDNS01 && c.config.Delegated == nil {
+			return Result{}, ErrDNSChallengeUnavailable
+		}
+		if c.config.Delegated != nil {
+			challenge, err = c.config.Delegated.Prepare(ctx, domain)
+			if err != nil {
+				if errors.Is(err, ErrDNSChallengePending) || errors.Is(err, ErrDNSChallengeUnavailable) {
+					return Result{}, err
+				}
+				return Result{}, fmt.Errorf("%w: %w", ErrDNSChallengeUnavailable, err)
+			}
+			if err := validateChallenge(domain, challenge); err != nil {
+				return Result{}, err
+			}
+			challengePtr = &challenge
+		}
+	}
+	if !reused && found && current.State == StateActive && domain.LeafHostname == "" {
+		domain.Replaces = c.servedLeaf(ctx, current)
+	}
+	if reused {
+		// The valid issued leaf resumes through the ordinary current-generation
+		// storage and authenticated distribution path below.
+	} else if domain.Strategy == StrategyOnDemandLeaf && domain.LeafHostname != "" {
+		leafIssuer, ok := c.config.Issuer.(ExactLeafIssuer)
+		if ok {
+			issuedBundle, err = leafIssuer.IssueLeaf(ctx, IssueRequest{Domain: domain, Strategy: StrategyOnDemandLeaf, Challenge: challenge, LeafHostname: domain.LeafHostname})
+		} else {
+			err = fmt.Errorf("%w: exact on-demand leaf issuer is unavailable", ErrIssuerUnavailable)
+		}
+	} else if completeDNS01Issuer && (domain.Strategy == StrategyDelegatedDNS01 || domain.Strategy == StrategyPlatformDNS01 || domain.Strategy == StrategyOnDemandLeaf || domain.Strategy == StrategyWildcard) {
+		issuedBundle, err = c.config.Issuer.(DNS01Issuer).IssueDNS01(ctx, domain)
+	} else {
+		issuedBundle, err = c.config.Issuer.Issue(ctx, IssueRequest{Domain: domain, Strategy: domain.Strategy, Challenge: challenge})
+	}
+	if err != nil {
+		if errors.Is(err, ErrIssuerRateLimited) || errors.Is(err, ErrIssuerUnavailable) {
+			return Result{}, err
+		}
+		return Result{}, fmt.Errorf("%w: %w", ErrIssuerUnavailable, err)
+	}
+	// Take ownership of a private copy so the coordinator can wipe every
+	// plaintext buffer it created without mutating an issuer-owned return
+	// value. No result or durable record aliases these PEM slices. Wipe the
+	// issuer's original immediately rather than waiting for this call to end.
+	bundle := cloneCertificateBundle(issuedBundle)
+	wipeCertificateBundle(&issuedBundle)
+	defer wipeCertificateBundle(&bundle)
+	// An on-demand request is bound to a verified wildcard parent, but the
+	// issued certificate must cover the requested exact SNI. Validate against
+	// that leaf before persisting it; validating the wildcard parent here would
+	// reject a correct leaf and would also blur the parent/leaf identity fence.
+	validationHostname := domain.Hostname
+	if domain.LeafHostname != "" {
+		validationHostname = domain.LeafHostname
+	}
+	identity, err := bundle.Validate(validationHostname, now, c.config.MaxCertificateLifetime)
+	if err != nil {
+		return Result{}, err
+	}
+	if domain.Strategy == StrategyOnDemandLeaf && domain.LeafHostname != "" {
+		requested := domain.Hostname
+		if domain.LeafHostname != "" {
+			requested = domain.LeafHostname
+		}
+		if err := validateExactLeafBundle(bundle, requested, now, c.config.MaxCertificateLifetime); err != nil {
+			return Result{}, err
+		}
+	}
+	// Always asked, renewals too: a failed attempt may have used a sequence.
+	certGeneration, err := c.config.Store.NextCertificateGeneration(ctx, domain.ID)
+	if err != nil {
+		return Result{}, err
+	}
+	if certGeneration == 0 || (found && certGeneration <= current.CertificateGeneration) {
+		return Result{}, ErrGenerationConflict
+	}
+	certificateCiphertext, privateKeyCiphertext, err := SealParts(ctx, c.config.Keys, c.config.MasterKeyReference, bundle)
+	if err != nil {
+		return Result{}, err
+	}
+	leaf, err := certrenewal.Leaf(bundle.CertificatePEM)
+	if err != nil {
+		return Result{}, err
+	}
+	renewalAt := certrenewal.Fallback(leaf)
+	certID := certificateID(domain, certGeneration, identity.Fingerprint)
+	stored := StoredCertificate{ID: certID, DomainID: domain.ID, AccountID: domain.AccountID, TunnelID: domain.TunnelID, TargetKind: domain.TargetKind, RouteID: domain.RouteID, Hostname: identity.Hostname, LeafHostname: domain.LeafHostname, DomainGeneration: domain.Generation, CertificateGeneration: certGeneration, Strategy: domain.Strategy, State: StateStaged, CertificateReference: "tcert_" + certID, MasterKeyReference: c.config.MasterKeyReference, CertificateCiphertext: certificateCiphertext, PrivateKeyCiphertext: privateKeyCiphertext, Envelope: append([]byte(nil), certificateCiphertext...), Fingerprint: identity.Fingerprint, Issuer: identity.Issuer, NotBefore: identity.NotBefore, ExpiresAt: identity.NotAfter, RenewalAt: renewalAt}
+	stored.UpdatedAt = now
+	if err := c.config.Store.PutStaged(ctx, stored); err != nil {
+		return Result{}, err
+	}
+	if len(domain.EdgeTargets) == 0 {
+		return Result{}, c.failStaged(ctx, stored.ID, "no_ready_edge_targets", fmt.Errorf("%w: no ready edge targets", ErrCertificateNotReady), now)
+	}
+	staged := make([]DistributionRequest, 0, len(domain.EdgeTargets))
+	for _, target := range domain.EdgeTargets {
+		request := DistributionRequest{Certificate: stored, Bundle: bundle, Target: DistributionTarget(target)}
+		if err := c.config.Distributor.Stage(ctx, request); err != nil {
+			cause := fmt.Errorf("%w: stage edge %s: %w", ErrDistributionUnavailable, target.NodeID, err)
+			if rollbackErr := c.rollbackStaged(stored, staged); rollbackErr != nil {
+				cause = errors.Join(cause, rollbackErr)
+			}
+			return Result{}, c.failStaged(ctx, stored.ID, "edge_stage_failed", cause, now)
+		}
+		staged = append(staged, request)
+	}
+	// One straggler edge must not hold a certificate back from the edges that are ready: it is activated where it is
+	// staged, and the straggler catches up through reconcileActiveDistribution (the worker finds the active
+	// certificate with a missing edge) or fetches it on its first handshake. Only no ready edge fails. A
+	// domain's first certificate is all or nothing: its commit ends `domain add --wait`, and an edge without the
+	// certificate would fail that visitor's first request. Renewals stay partial so one dead edge cannot expire it.
+	requireAll := domain.CertificateReference == ""
+	staged, activated, waitErr, activateErr := c.activateReady(ctx, staged, requireAll)
+	if activated == 0 || requireAll && activated < len(staged) {
+		cause, code := activateErr, "edge_activate_failed"
+		if waitErr != nil {
+			cause, code = errors.Join(waitErr, activateErr), "edge_not_ready"
+		}
+		if rollbackErr := c.rollbackStaged(stored, staged); rollbackErr != nil {
+			cause = errors.Join(cause, rollbackErr)
+		}
+		return Result{}, c.failStaged(ctx, stored.ID, code, cause, now)
+	}
+	active, err := c.config.Store.Activate(ctx, stored.ID, domain.Generation, now)
+	if err != nil {
+		cause := fmt.Errorf("%w: activate durable certificate: %w", ErrDistributionUnavailable, err)
+		if rollbackErr := c.rollbackStaged(stored, staged); rollbackErr != nil {
+			cause = errors.Join(cause, rollbackErr)
+		}
+		return Result{}, c.failStaged(ctx, stored.ID, "certificate_activate_failed", cause, now)
+	}
+	if domain.LeafHostname != "" {
+		leafStore, ok := c.config.Store.(HostnameCertificateStore)
+		if !ok {
+			return Result{}, fmt.Errorf("%w: exact leaf store is unavailable", ErrDistributionUnavailable)
+		}
+		if err := leafStore.SupersedeOlderForHostname(ctx, domain.ID, domain.LeafHostname, active.CertificateGeneration, now); err != nil {
+			return Result{}, err
+		}
+	} else if err := c.config.Store.SupersedeOlder(ctx, domain.ID, active.CertificateGeneration, now); err != nil {
+		return Result{}, err
+	}
+	var cleanupErr error
+	if found && current.State == StateActive {
+		if durableRetirer, ok := c.config.Distributor.(CertificateDurableRetirer); ok {
+			if err := durableRetirer.RetireCertificate(ctx, current); err != nil {
+				cleanupErr = fmt.Errorf("%w: retire prior edge distributions: %w", ErrDistributionUnavailable, err)
+			}
+		} else {
+			for _, target := range domain.EdgeTargets {
+				if err := c.config.Distributor.Retire(ctx, current, DistributionTarget(target)); err != nil {
+					cleanupErr = errors.Join(cleanupErr, fmt.Errorf("%w: retire edge %s: %w", ErrDistributionUnavailable, target.NodeID, err))
+				}
+			}
+		}
+	}
+	return Result{Certificate: active.View(), Issued: true, Challenge: challengePtr, CleanupPending: cleanupErr != nil, CleanupError: cleanupErr}, nil
+}
+
+func (c *Coordinator) currentCertificate(ctx context.Context, domain Domain) (StoredCertificate, bool, error) {
+	if domain.LeafHostname == "" {
+		return c.config.Store.Current(ctx, domain.ID)
+	}
+	store, ok := c.config.Store.(HostnameCertificateStore)
+	if !ok {
+		return StoredCertificate{}, false, fmt.Errorf("%w: exact leaf store is unavailable", ErrDistributionUnavailable)
+	}
+	return store.CurrentForHostname(ctx, domain.ID, domain.LeafHostname)
+}
+
+// unrecordedActiveCertificate: the active durable certificate of this exact domain generation, target and hostname
+// that the domain has not recorded (tunnel_domains.certificate_reference is NULL, or still names the certificate a
+// renewal superseded: Activate leaves one active row per domain).
+func unrecordedActiveCertificate(certificate StoredCertificate, domain Domain, now time.Time) bool {
+	return certificate.CertificateReference != domain.CertificateReference && domain.LeafHostname == "" && domain.Target().KindValue() == TargetDurableRoute &&
+		certificate.State == StateActive && certificate.CertificateReference != "" && certificate.LeafHostname == "" &&
+		certificate.DomainGeneration == domain.Generation && certificate.Target().Key() == domain.Target().Key() &&
+		certificate.Hostname == domain.Hostname && certificate.ExpiresAt.After(now)
+}
+
+func activeCertificateMatchesDomain(certificate StoredCertificate, domain Domain) bool {
+	if certificate.CertificateReference == "" || certificate.Target().Key() != domain.Target().Key() {
+		return false
+	}
+	if domain.LeafHostname != "" {
+		return certificate.LeafHostname == domain.LeafHostname && certificate.Hostname == domain.LeafHostname
+	}
+	return certificate.LeafHostname == "" && certificate.Hostname == domain.Hostname && certificate.CertificateReference == domain.CertificateReference
+}
+
+// activateReady waits for every staged edge in parallel (one slow edge costs one timeout, not one per edge) and
+// activates the ones that are ready. It returns the requests with the activated ones first, their number, and the
+// errors of the edges that were not ready or failed to activate. With requireAll nothing is activated while an edge
+// is not ready, and activation stops at the first failure.
+func (c *Coordinator) activateReady(ctx context.Context, staged []DistributionRequest, requireAll bool) (ordered []DistributionRequest, activated int, waitErr, activateErr error) {
+	waitCtx, cancel := context.WithTimeout(ctx, c.config.DistributionTimeout)
+	defer cancel()
+	waits := make([]error, len(staged))
+	var group sync.WaitGroup
+	for i := range staged {
+		group.Add(1)
+		go func() {
+			defer safego.Report()
+			defer group.Done()
+			waits[i] = c.config.Distributor.WaitReady(waitCtx, staged[i])
+		}()
+	}
+	group.Wait()
+	// A straggler may have used up the wait; the ready edges get their own deadline to activate.
+	activateCtx, cancelActivate := context.WithTimeout(ctx, c.config.DistributionTimeout)
+	defer cancelActivate()
+	for i, request := range staged {
+		if waits[i] != nil {
+			waitErr = errors.Join(waitErr, fmt.Errorf("%w: edge %s: %w", ErrCertificateNotReady, request.Target.NodeID, waits[i]))
+		}
+	}
+	var behind []DistributionRequest
+	for i, request := range staged {
+		if waits[i] != nil || requireAll && (waitErr != nil || activateErr != nil) {
+			behind = append(behind, request)
+			continue
+		}
+		if err := c.config.Distributor.Activate(activateCtx, request); err != nil {
+			activateErr = errors.Join(activateErr, fmt.Errorf("%w: activate edge %s: %w", ErrDistributionUnavailable, request.Target.NodeID, err))
+		} else {
+			ordered = append(ordered, request)
+			continue
+		}
+		behind = append(behind, request)
+	}
+	return append(ordered, behind...), len(staged) - len(behind), waitErr, activateErr
+}
+
+func (c *Coordinator) rollbackStaged(certificate StoredCertificate, staged []DistributionRequest) error {
+	if len(staged) == 0 {
+		return nil
+	}
+	rollbackCtx, cancel := context.WithTimeout(context.Background(), c.config.DistributionTimeout)
+	defer cancel()
+	var rollbackErr error
+	for _, request := range staged {
+		var err error
+		if rollback, ok := c.config.Distributor.(CertificateDistributionRollback); ok {
+			err = rollback.Revoke(rollbackCtx, certificate, request.Target)
+		} else {
+			err = c.config.Distributor.Retire(rollbackCtx, certificate, request.Target)
+		}
+		if err != nil {
+			rollbackErr = errors.Join(rollbackErr, fmt.Errorf("%w: rollback edge %s: %w", ErrDistributionUnavailable, request.Target.NodeID, err))
+		}
+	}
+	return rollbackErr
+}
+
+func (c *Coordinator) failStaged(ctx context.Context, id, reason string, cause error, now time.Time) error {
+	if err := c.config.Store.MarkFailed(ctx, id, reason, now); err != nil {
+		return fmt.Errorf("%w: persist staged failure: %w", cause, err)
+	}
+	return cause
+}
+
+func (c *Coordinator) Revoke(ctx context.Context, domainID, reason string) (CertificateView, error) {
+	if c == nil || !validIdentifier(domainID) {
+		return CertificateView{}, ErrInvalid
+	}
+	current, found, err := c.config.Store.Current(ctx, domainID)
+	if err != nil {
+		return CertificateView{}, err
+	}
+	if !found {
+		return CertificateView{}, ErrCertificateNotReady
+	}
+	return c.revokeCurrent(ctx, current, reason)
+}
+
+func (c *Coordinator) revokeCertificateMaterial(ctx context.Context, certificate StoredCertificate) error {
+	caRevoker, ok := c.config.Issuer.(CertificateAuthorityRevoker)
+	if !ok {
+		return fmt.Errorf("%w: configured issuer cannot revoke certificates", ErrCertificateRevocationUnavailable)
+	}
+	bundle, err := OpenParts(ctx, c.config.Keys, certificate.MasterKeyReference, certificate.CertificateCiphertext, certificate.PrivateKeyCiphertext)
+	if err != nil {
+		return fmt.Errorf("%w: open certificate bundle: %w", ErrCertificateRevocationUnavailable, err)
+	}
+	defer wipeCertificateBundle(&bundle)
+	if err := caRevoker.RevokeBundle(ctx, bundle); err != nil {
+		return fmt.Errorf("%w: authority rejected certificate revocation: %w", ErrCertificateRevocationUnavailable, err)
+	}
+	return nil
+}
+
+func wipeCertificateBundle(bundle *CertificateBundle) {
+	if bundle == nil {
+		return
+	}
+	clear(bundle.CertificatePEM)
+	clear(bundle.PrivateKeyPEM)
+	bundle.CertificatePEM = nil
+	bundle.PrivateKeyPEM = nil
+}
+
+func cloneCertificateBundle(bundle CertificateBundle) CertificateBundle {
+	return CertificateBundle{
+		CertificatePEM: append([]byte(nil), bundle.CertificatePEM...),
+		PrivateKeyPEM:  append([]byte(nil), bundle.PrivateKeyPEM...),
+		Issuer:         bundle.Issuer,
+		NotBefore:      bundle.NotBefore,
+		NotAfter:       bundle.NotAfter,
+	}
+}
+
+func boundedRevocationFailure(err error) string {
+	if err == nil {
+		return "ca_revoked"
+	}
+	const prefix = "ca_revocation_pending"
+	return prefix
+}
+
+func validateChallenge(domain Domain, challenge DNSChallenge) error {
+	host, wildcard, err := normalizeHostname(domain.Hostname)
+	if err != nil {
+		return err
+	}
+	if challenge.Type != "TXT" || challenge.Name == "" || challenge.Value == "" || len(challenge.Value) > 512 || challenge.TTL < 30*time.Second || challenge.TTL > 24*time.Hour {
+		return fmt.Errorf("%w: delegated DNS challenge is invalid", ErrDNSChallengeUnavailable)
+	}
+	base := host
+	if wildcard {
+		base = host[2:]
+	}
+	authorizationName := challenge.AuthorizationName
+	if authorizationName == "" {
+		authorizationName = "_acme-challenge." + base
+	}
+	wantAuthorization := "_acme-challenge." + base
+	if !strings.EqualFold(strings.TrimSuffix(authorizationName, "."), wantAuthorization) {
+		return fmt.Errorf("%w: challenge authorization name is not bound to hostname", ErrDNSChallengeUnavailable)
+	}
+	targetName := challenge.TargetName
+	if targetName == "" {
+		targetName = challenge.Name
+	}
+	if !strings.EqualFold(strings.TrimSuffix(challenge.Name, "."), strings.TrimSuffix(targetName, ".")) {
+		return fmt.Errorf("%w: challenge write target mismatch", ErrDNSChallengeUnavailable)
+	}
+	if domain.ChallengeReference != "" && domain.Target().KindValue() != TargetPlatformWildcard {
+		// The coordinator cannot know the configured challenge zone, but it can
+		// still reject the unsafe direct-customer target whenever the
+		// issuer supplied a distinct authorization name.
+		if strings.EqualFold(strings.TrimSuffix(targetName, "."), wantAuthorization) && !strings.EqualFold(strings.TrimSuffix(challenge.Name, "."), wantAuthorization) {
+			return fmt.Errorf("%w: challenge target is not delegated", ErrDNSChallengeUnavailable)
+		}
+	}
+	return nil
+}
+
+func certificateID(domain Domain, generation uint64, fingerprint [sha256.Size]byte) string {
+	hash := sha256.New()
+	for _, value := range []string{
+		string(domain.Target().KindValue()), domain.ID, domain.AccountID,
+		domain.TunnelID, domain.RouteID, fmt.Sprint(generation), domain.Hostname,
+		domain.LeafHostname,
+	} {
+		_, _ = hash.Write([]byte(value))
+		_, _ = hash.Write([]byte{0})
+	}
+	hash.Write(fingerprint[:])
+	return hex.EncodeToString(hash.Sum(nil)[:16])
+}
+
+// MemoryStore is deterministic storage for unit tests and for callers that
+// need an explicit state machine without a database.  Production uses the SQL
+// implementation in sql_store.go.
+type MemoryStore struct {
+	mu          sync.Mutex
+	current     map[string]StoredCertificate
+	leafCurrent map[string]StoredCertificate
+	all         map[string]StoredCertificate
+}
+
+func (s *MemoryStore) LatestDistributionCertificate(_ context.Context, domainID string) (StoredCertificate, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var latest StoredCertificate
+	found := false
+	for _, row := range s.all {
+		if row.DomainID != domainID || row.LeafHostname != "" {
+			continue
+		}
+		if !found || row.CertificateGeneration > latest.CertificateGeneration {
+			latest, found = row, true
+		}
+	}
+	latest.Envelope = append([]byte(nil), latest.Envelope...)
+	latest.CertificateCiphertext = append([]byte(nil), latest.CertificateCiphertext...)
+	latest.PrivateKeyCiphertext = append([]byte(nil), latest.PrivateKeyCiphertext...)
+	return latest, found, nil
+}
+
+func (s *MemoryStore) Current(_ context.Context, domainID string) (StoredCertificate, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value, ok := s.current[domainID]
+	value.Envelope = append([]byte(nil), value.Envelope...)
+	value.CertificateCiphertext = append([]byte(nil), value.CertificateCiphertext...)
+	value.PrivateKeyCiphertext = append([]byte(nil), value.PrivateKeyCiphertext...)
+	return value, ok, nil
+}
+
+// NextCertificateGeneration mirrors the durable store's no-reuse rule for
+// tests and in-memory callers. Scan every row in this domain namespace, not
+// only the active projection, because a staged or failed row already consumed
+// its sequence.
+func (s *MemoryStore) NextCertificateGeneration(_ context.Context, domainID string) (uint64, error) {
+	if s == nil || !validIdentifier(domainID) {
+		return 0, ErrInvalid
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var maximum uint64
+	for _, value := range s.all {
+		if value.DomainID != domainID {
+			continue
+		}
+		if value.CertificateGeneration > maximum {
+			maximum = value.CertificateGeneration
+		}
+	}
+	if maximum == ^uint64(0) {
+		return 0, ErrGenerationConflict
+	}
+	return maximum + 1, nil
+}
+
+func (s *MemoryStore) CurrentForHostname(_ context.Context, domainID, hostname string) (StoredCertificate, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value, ok := s.leafCurrent[domainHostnameKey(domainID, hostname)]
+	value.Envelope = append([]byte(nil), value.Envelope...)
+	value.CertificateCiphertext = append([]byte(nil), value.CertificateCiphertext...)
+	value.PrivateKeyCiphertext = append([]byte(nil), value.PrivateKeyCiphertext...)
+	return value, ok, nil
+}
+
+func (s *MemoryStore) PutStaged(_ context.Context, value StoredCertificate) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := value.Target().Validate(); err != nil {
+		return err
+	}
+	if existing, exists := s.all[value.ID]; exists {
+		if existing.DomainID != value.DomainID || existing.AccountID != value.AccountID || existing.TunnelID != value.TunnelID || existing.Target().Key() != value.Target().Key() || existing.Hostname != value.Hostname || existing.LeafHostname != value.LeafHostname || existing.DomainGeneration != value.DomainGeneration || existing.CertificateGeneration != value.CertificateGeneration || existing.Fingerprint != value.Fingerprint || existing.State != StateStaged && existing.State != StateFailed {
+			return ErrGenerationConflict
+		}
+		if existing.State == StateFailed {
+			existing.State = StateStaged
+			existing.FailureCode = ""
+			existing.UpdatedAt = value.UpdatedAt
+			s.all[value.ID] = existing
+		}
+		return nil
+	}
+	value.Envelope = append([]byte(nil), value.Envelope...)
+	value.CertificateCiphertext = append([]byte(nil), value.CertificateCiphertext...)
+	value.PrivateKeyCiphertext = append([]byte(nil), value.PrivateKeyCiphertext...)
+	s.all[value.ID] = value
+	return nil
+}
+
+func (s *MemoryStore) Activate(_ context.Context, id string, domainGeneration uint64, now time.Time) (StoredCertificate, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value, ok := s.all[id]
+	if !ok || value.DomainGeneration != domainGeneration || value.State != StateStaged {
+		return StoredCertificate{}, ErrGenerationConflict
+	}
+	for otherID, other := range s.all {
+		if otherID != id && other.DomainID == value.DomainID && other.Target().Key() == value.Target().Key() && other.LeafHostname == value.LeafHostname && other.State == StateActive && other.CertificateGeneration < value.CertificateGeneration {
+			other.State = StateSuperseded
+			other.UpdatedAt = now
+			s.all[otherID] = other
+		}
+	}
+	value.State = StateActive
+	value.UpdatedAt = now
+	s.all[id] = value
+	if value.LeafHostname == "" {
+		s.current[value.DomainID] = value
+	} else {
+		s.leafCurrent[domainHostnameKey(value.DomainID, value.LeafHostname)] = value
+	}
+	return value, nil
+}
+
+func (s *MemoryStore) SupersedeOlder(_ context.Context, domainID string, generation uint64, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, value := range s.all {
+		kind := value.Target().KindValue()
+		if value.DomainID == domainID && (kind == TargetDurableRoute || kind == TargetPlatformWildcard) && value.LeafHostname == "" && value.CertificateGeneration < generation && value.State == StateActive {
+			value.State = StateSuperseded
+			value.UpdatedAt = now
+			s.all[id] = value
+		}
+	}
+	return nil
+}
+
+func (s *MemoryStore) SupersedeOlderForHostname(_ context.Context, domainID, hostname string, generation uint64, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, value := range s.all {
+		if value.DomainID == domainID && value.Target().KindValue() == TargetDurableRoute && value.LeafHostname == hostname && value.CertificateGeneration < generation && value.State == StateActive {
+			value.State = StateSuperseded
+			value.UpdatedAt = now
+			s.all[id] = value
+		}
+	}
+	return nil
+}
+
+func (s *MemoryStore) MarkFailed(_ context.Context, id, reason string, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value, ok := s.all[id]
+	if !ok {
+		return ErrCertificateNotReady
+	}
+	value.State, value.FailureCode, value.UpdatedAt = StateFailed, reason, now
+	s.all[id] = value
+	return nil
+}
+
+func (s *MemoryStore) Revoke(_ context.Context, id, reason string, now time.Time) (StoredCertificate, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value, ok := s.all[id]
+	if !ok {
+		return StoredCertificate{}, ErrCertificateNotReady
+	}
+	value.State, value.FailureCode, value.RevokedAt, value.UpdatedAt = StateRevoked, reason, &now, now
+	s.all[id] = value
+	if value.LeafHostname == "" {
+		if current, ok := s.current[value.DomainID]; ok && current.ID == value.ID {
+			delete(s.current, value.DomainID)
+		}
+	} else {
+		key := domainHostnameKey(value.DomainID, value.LeafHostname)
+		if current, ok := s.leafCurrent[key]; ok && current.ID == value.ID {
+			delete(s.leafCurrent, key)
+		}
+	}
+	return value, nil
+}
+
+type MemoryLock struct {
+	mu     sync.Mutex
+	leases map[string]memoryLease
+}
+
+type memoryLease struct {
+	owner      string
+	until      time.Time
+	generation uint64
+}
+
+func (l *MemoryLock) Acquire(_ context.Context, domainID, owner string, generation uint64, now, until time.Time) (bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	lease, ok := l.leases[domainID]
+	if ok {
+		// Once a higher domain generation has been observed, an older retry
+		// remains fenced even if the previous lease expired. The same owner
+		// may renew or advance its own generation, but never move backward.
+		if generation < lease.generation {
+			return false, nil
+		}
+		if lease.until.After(now) && lease.owner != owner {
+			return false, nil
+		}
+	}
+	l.leases[domainID] = memoryLease{owner: owner, until: until, generation: generation}
+	return true, nil
+}
+func (l *MemoryLock) Release(_ context.Context, domainID, owner string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if lease, ok := l.leases[domainID]; ok && lease.owner == owner {
+		delete(l.leases, domainID)
+	}
+	return nil
+}
+
+func (l *MemoryLock) ReleaseGeneration(_ context.Context, domainID, owner string, generation uint64) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if lease, ok := l.leases[domainID]; ok && lease.owner == owner && lease.generation == generation {
+		delete(l.leases, domainID)
+	}
+	return nil
+}
+
+// MemoryDistributor records the state transitions and enforces the intended
+// ordering.  It is also useful as a deterministic test build host.
+type MemoryDistributor struct {
+	mu      sync.Mutex
+	Targets map[string]bool
+	Active  map[string]bool
+	Events  []string
+	FailAt  string
+}
+
+func (d *MemoryDistributor) Stage(_ context.Context, request DistributionRequest) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.Events = append(d.Events, "stage:"+request.Target.NodeID)
+	if d.FailAt == "stage" {
+		return ErrDistributionUnavailable
+	}
+	return nil
+}
+func (d *MemoryDistributor) WaitReady(_ context.Context, request DistributionRequest) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.Events = append(d.Events, "ready:"+request.Target.NodeID)
+	if d.FailAt == "ready" {
+		return ErrCertificateNotReady
+	}
+	d.Targets[request.Target.NodeID] = true
+	return nil
+}
+func (d *MemoryDistributor) Activate(_ context.Context, request DistributionRequest) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.Events = append(d.Events, "activate:"+request.Target.NodeID)
+	if d.FailAt == "activate" {
+		return ErrDistributionUnavailable
+	}
+	if !d.Targets[request.Target.NodeID] {
+		return ErrCertificateNotReady
+	}
+	d.Active[distributionTargetKey(request.Target)] = true
+	return nil
+}
+func (d *MemoryDistributor) Retire(_ context.Context, certificate StoredCertificate, target DistributionTarget) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.Events = append(d.Events, "retire:"+certificate.CertificateReference+":"+target.NodeID)
+	if d.FailAt == "retire" {
+		return ErrDistributionUnavailable
+	}
+	return nil
+}
+
+func (d *MemoryDistributor) Revoke(_ context.Context, certificate StoredCertificate, target DistributionTarget) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.Events = append(d.Events, "rollback:"+certificate.CertificateReference+":"+target.NodeID)
+	if d.FailAt == "rollback" {
+		return ErrDistributionUnavailable
+	}
+	return nil
+}
+
+func (d *MemoryDistributor) RevokeCertificate(_ context.Context, certificate StoredCertificate) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.Events = append(d.Events, "revoke:"+certificate.CertificateReference)
+	if d.FailAt == "revoke" {
+		return ErrDistributionUnavailable
+	}
+	return nil
+}
+
+func (d *MemoryDistributor) MissingCertificateTargets(_ context.Context, certificate StoredCertificate, targets []DistributionTarget) ([]DistributionTarget, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	missing := make([]DistributionTarget, 0, len(targets))
+	for _, target := range targets {
+		if err := target.Validate(); err != nil {
+			return nil, err
+		}
+		if !d.Active[distributionTargetKey(target)] {
+			missing = append(missing, target)
+		}
+	}
+	return missing, nil
+}
+
+func (c MemoryCAA) Check(context.Context, string, string) (CAAResult, error) { return c.Result, c.Err }
+
+func (d MemoryDelegator) Prepare(context.Context, Domain) (DNSChallenge, error) {
+	return d.Challenge, d.Err
+}
+
+func (c *Coordinator) revokeCurrent(ctx context.Context, current StoredCertificate, reason string) (CertificateView, error) {
+	now := c.config.Now().UTC()
+	revoked, err := c.config.Store.Revoke(ctx, current.ID, reason, now)
+	if err != nil {
+		return CertificateView{}, err
+	}
+	var revokeErr error
+	if revoker, ok := c.config.Distributor.(CertificateRevoker); ok {
+		if err := revoker.RevokeCertificate(ctx, revoked); err != nil {
+			revokeErr = errors.Join(revokeErr, fmt.Errorf("%w: revoke edge distribution: %w", ErrDistributionUnavailable, err))
+		}
+	} else {
+		revokeErr = errors.Join(revokeErr, fmt.Errorf("%w: edge transport does not support terminal revocation", ErrDistributionUnavailable))
+	}
+	if err := c.revokeCertificateMaterial(ctx, revoked); err != nil {
+		revokeErr = errors.Join(revokeErr, err)
+	}
+	if ledger, ok := c.config.Store.(CertificateRevocationStore); ok {
+		confirmed := revokeErr == nil
+		markErr := ledger.MarkCertificateRevocationResult(ctx, revoked.ID, confirmed, boundedRevocationFailure(revokeErr), now)
+		if markErr != nil {
+			revokeErr = errors.Join(revokeErr, markErr)
+		}
+	} else if revokeErr == nil {
+		// Production SQL storage always implements the ledger. Refuse to claim
+		// terminal authority revocation when a custom store cannot retry it.
+		revokeErr = fmt.Errorf("%w: durable revocation ledger is unavailable", ErrCertificateRevocationUnavailable)
+	}
+	if revokeErr != nil {
+		return revoked.View(), revokeErr
+	}
+	return revoked.View(), nil
+}
+
+func domainHostnameKey(domainID, hostname string) string {
+	return domainID + "\x00" + strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))
+}
+
+type MemoryCAA struct {
+	Result CAAResult
+	Err    error
+}
+
+type MemoryDelegator struct {
+	Challenge DNSChallenge
+	Err       error
+}

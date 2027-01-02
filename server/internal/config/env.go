@@ -1,0 +1,233 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/paperboat-oss/paperboat/shared/buildinfo"
+)
+
+func overlayEnv(c *Config, lookup func(string) (string, bool), readFile func(string) ([]byte, error)) error {
+	env := Env{Lookup: lookup, ReadFile: readFile}
+	setString, setSecret := env.String, env.Secret
+	// A derived or defaulted name: an empty value (Compose passes unset optional variables that way) means "not set",
+	// never "erase the default".
+	setDerived := func(name string, target *string) {
+		if v, ok := lookup(name); ok && strings.TrimSpace(v) != "" {
+			*target = v
+		}
+	}
+
+	setString("PAPERBOAT_SMTP_IDEMPOTENCY_HEADER", &c.Mail.SMTPIdempotencyHeader)
+	setDerived("PAPERBOAT_MAIL_SITE_URL", &c.Mail.SiteURL)
+
+	if v, ok := lookup("PAPERBOAT_LOG_LEVEL"); ok && strings.TrimSpace(v) != "" {
+		if err := c.LogLevel.UnmarshalText([]byte(v)); err != nil {
+			return errors.New("PAPERBOAT_LOG_LEVEL must be debug, info, warn or error")
+		}
+	}
+	if v, ok := lookup("PAPERBOAT_SELFHOST_ALLOW_PRIVATE_INGRESS"); ok && strings.TrimSpace(v) != "" {
+		parsed, err := strconv.ParseBool(v)
+		if err != nil {
+			return errors.New("PAPERBOAT_SELFHOST_ALLOW_PRIVATE_INGRESS must be boolean")
+		}
+		c.SelfhostAllowPrivateIngress = parsed
+	}
+	if v, ok := lookup("PAPERBOAT_SENTRY_ENABLED"); ok && strings.TrimSpace(v) != "" {
+		parsed, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("PAPERBOAT_SENTRY_ENABLED must be boolean")
+		}
+		c.Reporting.Enabled = parsed
+	}
+	setString("PAPERBOAT_SENTRY_API_BASE_URL", &c.Reporting.APIBaseURL)
+	setString("PAPERBOAT_ERROR_TRACKER_HOST", &c.Reporting.TrackerHost)
+	setString("PAPERBOAT_SENTRY_INTERNAL_ADDRESS", &c.Reporting.InternalAddress)
+	setString("PAPERBOAT_SENTRY_ORGANIZATION", &c.Reporting.Organization)
+	if v, ok := lookup("PAPERBOAT_SENTRY_PROJECTS"); ok {
+		c.Reporting.Projects = nil
+		if strings.TrimSpace(v) != "" {
+			for _, project := range strings.Split(v, ",") {
+				c.Reporting.Projects = append(c.Reporting.Projects, strings.TrimSpace(project))
+			}
+		}
+	}
+	if err := setSecret("PAPERBOAT_SENTRY_API_TOKEN", &c.Secrets.SentryAPIToken); err != nil {
+		return err
+	}
+	if err := setSecret("PAPERBOAT_TEST_FIXTURES_TOKEN", &c.Secrets.TestFixturesToken); err != nil {
+		return err
+	}
+	if err := setSecret("PAPERBOAT_STATUS_NODES_TOKEN", &c.Secrets.StatusNodesToken); err != nil {
+		return err
+	}
+	setString("PAPERBOAT_SENTRY_REGION", &c.Reporting.Region)
+	setString("PAPERBOAT_SENTRY_INSTANCE", &c.Reporting.Instance)
+	setString("PAPERBOAT_SENTRY_ISSUE_URL", &c.Reporting.IssueURL)
+	// Compose commonly passes an optional variable as an empty string. An empty
+	// direct value must not erase an official artifact's embedded destination;
+	// a nonempty runtime value or a secret file is a deployment-owned override.
+	if v, ok := lookup("PAPERBOAT_SENTRY_DSN"); ok && strings.TrimSpace(v) != "" {
+		c.Secrets.SentryDSN = v
+	}
+	if v, ok := lookup("PAPERBOAT_SENTRY_PROJECT_DSNS"); ok && strings.TrimSpace(v) != "" {
+		c.Secrets.SentryProjectDSNs = map[string]string{}
+		for _, entry := range strings.Split(v, ",") {
+			project, dsn, _ := strings.Cut(strings.TrimSpace(entry), "=")
+			c.Secrets.SentryProjectDSNs[project] = dsn
+		}
+	}
+	if path, ok := lookup("PAPERBOAT_SENTRY_DSN_FILE"); ok {
+		b, err := readFile(path)
+		if err != nil {
+			return fmt.Errorf("read PAPERBOAT_SENTRY_DSN_FILE: %w", err)
+		}
+		c.Secrets.SentryDSN = strings.TrimSpace(string(b))
+	}
+	// The release names the running build, never a deployment setting that outlives it.
+	if c.Secrets.SentryDSN != "" && c.Reporting.Release == "" {
+		c.Reporting.Release = "paperboat-server:" + buildinfo.Version
+	}
+	setString("PAPERBOAT_ENV", (*string)(&c.Environment))
+	setString("PAPERBOAT_HTTP_ADDRESS", &c.HTTP.Address)
+	setString("PAPERBOAT_DOMAIN", &c.Domain)
+	setDerived("PAPERBOAT_PUBLIC_BASE_URL", &c.HTTP.PublicBaseURL)
+	setString("PAPERBOAT_MCP_AUTHORIZATION_SERVER", &c.MCP.AuthorizationServer)
+	setDerived("PAPERBOAT_RUNTIME_BASE_DOMAIN", &c.RuntimeBaseDomain)
+	setDerived("PAPERBOAT_STORAGE_HOST", &c.StorageHost)
+	setDerived("PAPERBOAT_TUNNEL_BASE_DOMAIN", &c.Tunnel.BaseDomain)
+	setDerived("PAPERBOAT_RELEASE_BASE_URL", &c.ReleaseBaseURL)
+	setString("PAPERBOAT_STATE_DIRECTORY", &c.StateDirectory)
+	if v, ok := lookup("PAPERBOAT_BROWSER_LOGIN_ORIGIN"); ok && strings.TrimSpace(v) != "" {
+		origins := strings.Split(v, ",")
+		c.HTTP.BrowserLoginOrigin, c.HTTP.BrowserLoginExtraOrigins = strings.TrimSpace(origins[0]), nil
+		for _, o := range origins[1:] {
+			if o = strings.TrimSpace(o); o != "" {
+				c.HTTP.BrowserLoginExtraOrigins = append(c.HTTP.BrowserLoginExtraOrigins, o)
+			}
+		}
+	}
+	setDerived("PAPERBOAT_ADMIN_ORIGIN", &c.HTTP.AdminOrigin)
+	// The DSN carries the database password: pbh passes it by file, like every other secret.
+	if err := setSecret("PAPERBOAT_DATABASE_DSN", &c.Database.DSN); err != nil {
+		return err
+	}
+	if err := setSecret("PAPERBOAT_DATABASE_DIRECT_DSN", &c.Database.DirectDSN); err != nil {
+		return err
+	}
+	if err := setSecret("PAPERBOAT_DATABASE_REPLICA_DSN", &c.Database.ReplicaDSN); err != nil {
+		return err
+	}
+	if v, ok := lookup("PAPERBOAT_DATABASE_STARTUP_PARAMS"); ok && strings.TrimSpace(v) != "" {
+		parsed, err := strconv.ParseBool(v)
+		if err != nil {
+			return errors.New("PAPERBOAT_DATABASE_STARTUP_PARAMS must be true or false")
+		}
+		c.Database.StartupParams = &parsed
+	}
+	setString("PAPERBOAT_MINT_ACTIVE_KEY_ID", &c.CLIAuth.MintActiveKeyID)
+	setString("PAPERBOAT_GITHUB_APP_ID", &c.GitHub.AppID)
+	setString("PAPERBOAT_GITHUB_APP_SLUG", &c.GitHub.AppSlug)
+	setDerived("PAPERBOAT_LOCAL_ACCESS_BASE_DOMAIN", &c.LocalAccessBaseDomain)
+	if v, ok := lookup("PAPERBOAT_SSH_ENDINGS"); ok && strings.TrimSpace(v) != "" {
+		c.SSHEndings = splitCSV(v)
+	}
+	setString("PAPERBOAT_OPERATOR_EMAIL", &c.OperatorBootstrapEmail)
+	setString("PAPERBOAT_DIAGNOSTICS_OBJECT_ENDPOINT", &c.Diagnostics.ObjectEndpoint)
+	setString("PAPERBOAT_DIAGNOSTICS_OBJECT_REGION", &c.Diagnostics.ObjectRegion)
+	setString("PAPERBOAT_DIAGNOSTICS_OBJECT_BUCKET", &c.Diagnostics.ObjectBucket)
+	setString("PAPERBOAT_DIAGNOSTICS_OBJECT_INTERNAL_ADDRESS", &c.Diagnostics.ObjectInternalAddress)
+	setString("PAPERBOAT_RELEASE_DIRECTORY", &c.ReleaseDirectory)
+	setString("PAPERBOAT_CERTIFICATES_DIRECTORY_URL", &c.Certificates.DirectoryURL)
+	setString("PAPERBOAT_CERTIFICATES_ACCOUNT_KID", &c.Certificates.AccountKID)
+	setString("PAPERBOAT_CERTIFICATES_ACCOUNT_EMAIL", &c.Certificates.AccountEmail)
+	setString("PAPERBOAT_CERTIFICATES_ISSUER", &c.Certificates.Issuer)
+	setString("PAPERBOAT_CERTIFICATES_CHALLENGE", &c.Certificates.Challenge)
+	setString("PAPERBOAT_CERTIFICATES_ACCOUNT_KEY_REFERENCE", &c.Certificates.AccountKeyReference)
+	setString("PAPERBOAT_CERTIFICATES_MASTER_KEY_REFERENCE", &c.Certificates.MasterKeyReference)
+	setString("PAPERBOAT_CERTIFICATES_DNS_PROVIDER", &c.Certificates.DNSProvider)
+	setString("PAPERBOAT_CERTIFICATES_DNS_WRITE_BASE", &c.Certificates.DNSWriteBase)
+	setString("PAPERBOAT_CERTIFICATES_CAA_RESOLVER", &c.Certificates.CAAResolver)
+	setString("PAPERBOAT_CERTIFICATES_DISTRIBUTION_CREDENTIAL_REFERENCE", &c.Certificates.DistributionCredentialReference)
+	setString("PAPERBOAT_CERTIFICATES_OWNER_ID", &c.Certificates.OwnerID)
+	if value, ok := lookup("PAPERBOAT_CERTIFICATES_ENABLED"); ok {
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("PAPERBOAT_CERTIFICATES_ENABLED: %w", err)
+		}
+		c.Certificates.Enabled = parsed
+	}
+	if value, ok := lookup("PAPERBOAT_CERTIFICATES_MANAGE_EDGE_WILDCARDS"); ok {
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("PAPERBOAT_CERTIFICATES_MANAGE_EDGE_WILDCARDS: %w", err)
+		}
+		c.Certificates.ManageEdgeWildcards = parsed
+	}
+	if v, ok := lookup("PAPERBOAT_ALLOWED_ORIGINS"); ok && strings.TrimSpace(v) != "" {
+		c.HTTP.AllowedOrigins = splitCSV(v)
+	}
+	if v, ok := lookup("PAPERBOAT_TRUSTED_PROXY_CIDRS"); ok {
+		c.HTTP.TrustedProxyCIDRs = splitCSV(v)
+	}
+	if err := setSecret("PAPERBOAT_ENCRYPTION_KEY", &c.Secrets.EncryptionKey); err != nil {
+		return err
+	}
+	if err := setSecret("PAPERBOAT_CONSOLE_CLIENT_IP_KEY", &c.Secrets.ConsoleClientIPKey); err != nil {
+		return err
+	}
+	if err := setSecret("PAPERBOAT_GITHUB_CLIENT_ID", &c.Secrets.GitHubClientID); err != nil {
+		return err
+	}
+	if err := setSecret("PAPERBOAT_GITHUB_APP_PRIVATE_KEY", &c.Secrets.GitHubAppPrivateKey); err != nil {
+		return err
+	}
+	if err := setSecret("PAPERBOAT_GITHUB_CLIENT_SECRET", &c.Secrets.GitHubClientSecret); err != nil {
+		return err
+	}
+	if err := setSecret("PAPERBOAT_EDGE_CONTROL_CREDENTIAL", &c.Secrets.EdgeControlCredential); err != nil {
+		return err
+	}
+	if err := setSecret("PAPERBOAT_CERTIFICATES_DNS_SETTINGS", &c.Secrets.CertificateDNSSettings); err != nil {
+		return err
+	}
+	if err := setSecret("PAPERBOAT_DIAGNOSTICS_ACCESS_KEY", &c.Secrets.DiagnosticsAccessKey); err != nil {
+		return err
+	}
+	if err := setSecret("PAPERBOAT_DIAGNOSTICS_SECRET_KEY", &c.Secrets.DiagnosticsSecretKey); err != nil {
+		return err
+	}
+	if value, ok := lookup("PAPERBOAT_DIAGNOSTICS_FORCE_PATH_STYLE"); ok {
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("PAPERBOAT_DIAGNOSTICS_FORCE_PATH_STYLE: %w", err)
+		}
+		c.Diagnostics.ForcePathStyle = parsed
+	}
+	if v, ok := lookup("PAPERBOAT_SESSION_KEYS"); ok {
+		c.Secrets.SessionKeys = splitCSV(v)
+	}
+	if v, ok := lookup("PAPERBOAT_MINT_SIGNING_KEYS"); ok {
+		c.Secrets.MintSigningKeys = splitCSV(v)
+	}
+	if v, ok := lookup("PAPERBOAT_MINT_WITHDRAWN_KEY_IDS"); ok {
+		c.CLIAuth.MintWithdrawnKeyIDs = splitCSV(v)
+	}
+	if path, ok := lookup("PAPERBOAT_MINT_SIGNING_KEYS_FILE"); ok {
+		b, err := readFile(path)
+		if err != nil {
+			return fmt.Errorf("read PAPERBOAT_MINT_SIGNING_KEYS_FILE: %w", err)
+		}
+		c.Secrets.MintSigningKeys = splitCSV(strings.ReplaceAll(string(b), "\n", ","))
+	}
+	if path, ok := lookup("PAPERBOAT_SESSION_KEYS_FILE"); ok {
+		b, err := readFile(path)
+		if err != nil {
+			return fmt.Errorf("read PAPERBOAT_SESSION_KEYS_FILE: %w", err)
+		}
+		c.Secrets.SessionKeys = splitCSV(strings.ReplaceAll(string(b), "\n", ","))
+	}
+	return nil
+}

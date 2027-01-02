@@ -1,0 +1,134 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+// quotedSystemdWord quotes one word the way a written systemd definition does (the old systemdEscape):
+// double-quoted, with backslash, quote, % and $ escaped, so splitSystemdWords reads it back unchanged.
+func quotedSystemdWord(word string) string {
+	word = strings.ReplaceAll(word, `\`, `\\`)
+	word = strings.ReplaceAll(word, `"`, `\"`)
+	word = strings.ReplaceAll(word, `%`, `%%`)
+	word = strings.ReplaceAll(word, `$`, `$$`)
+	return `"` + word + `"`
+}
+
+func TestSplitSystemdWordsReversesEscape(t *testing.T) {
+	words := []string{"/opt/pb", "daemon", `a "quoted" \ value`, "100%", "$HOME"}
+	line := ""
+	for i, word := range words {
+		if i > 0 {
+			line += " "
+		}
+		line += quotedSystemdWord(word)
+	}
+	got, err := splitSystemdWords(line)
+	if err != nil || !reflect.DeepEqual(got, words) {
+		t.Fatalf("splitSystemdWords(%q) = %q, %v; want %q", line, got, err, words)
+	}
+	if _, err := splitSystemdWords(`/bin/sh -c x`); err == nil {
+		t.Fatal("unquoted ExecStart accepted")
+	}
+}
+
+// A non-root user's daemon on a host without systemd: started from its unit file in its own session, one instance
+// however often it is applied, and stopped by Remove.
+func TestDetachedControllerStartsOneDaemonFromTheUnitAndStopsIt(t *testing.T) {
+	directory := t.TempDir()
+	// The daemon is this test binary, copied (a multi-call /bin/sleep would not run under another name), in a
+	// helper mode that only sleeps.
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	executable := filepath.Join(directory, "pb")
+	if err := os.WriteFile(executable, body, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	definition := filepath.Join(directory, "paperboatd.service")
+	unitBody := "[Service]\nExecStart=" + quotedSystemdWord(executable) + " " + quotedSystemdWord("-test.run=^TestDetachedHelperDaemon$") +
+		"\nEnvironment=" + quotedSystemdWord("PB_DETACHED_HELPER=1") + "\n"
+	if err := os.WriteFile(definition, []byte(unitBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	controller := DetachedController{Definition: definition}
+	ctx := context.Background()
+	if err := controller.Apply(ctx, definition, false); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = controller.Stop(ctx, "") })
+	first := detachedPID(definition)
+	if first == 0 {
+		t.Fatal("no daemon running after Apply")
+	}
+	if err := controller.Start(ctx, ""); err != nil || detachedPID(definition) != first {
+		t.Fatalf("second start: %v, pid %d; want the running daemon %d kept", err, detachedPID(definition), first)
+	}
+	if status, _ := controller.Inspect(ctx, ""); !status.Running || !status.Registered {
+		t.Fatalf("Inspect = %+v; want registered and running", status)
+	}
+	// This test process is the daemon's parent and never reaps it: Remove must not wait out its limit on the zombie.
+	started := time.Now()
+	if err := controller.Remove(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(started); took > 5*time.Second {
+		t.Fatalf("Remove took %s, want under 5s", took)
+	}
+	if detachedPID(definition) != 0 {
+		t.Fatal("daemon still running after Remove")
+	}
+	if _, err := os.Stat(definition); !os.IsNotExist(err) {
+		t.Fatalf("unit file left after Remove: %v", err)
+	}
+}
+
+// A caller that gives up does not wait out the check for a daemon that dies at once.
+func TestDetachedControllerStartReturnsWhenTheCallerGivesUp(t *testing.T) {
+	directory := t.TempDir()
+	definition := filepath.Join(directory, "paperboatd.service")
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	executable := filepath.Join(directory, "pb")
+	if err := os.WriteFile(executable, body, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unitBody := "[Service]\nExecStart=" + quotedSystemdWord(executable) + " " + quotedSystemdWord("-test.run=^TestDetachedHelperDaemon$") +
+		"\nEnvironment=" + quotedSystemdWord("PB_DETACHED_HELPER=1") + "\n"
+	if err := os.WriteFile(definition, []byte(unitBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	controller := DetachedController{Definition: definition}
+	t.Cleanup(func() { _ = controller.Stop(context.Background(), "") })
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := controller.Start(ctx, ""); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Start = %v, want context.Canceled", err)
+	}
+}
+
+// TestDetachedHelperDaemon is the daemon the controller test starts: it only waits to be stopped.
+func TestDetachedHelperDaemon(t *testing.T) {
+	if os.Getenv("PB_DETACHED_HELPER") != "1" {
+		t.Skip("helper process for TestDetachedControllerStartsOneDaemonFromTheUnitAndStopsIt")
+	}
+	time.Sleep(5 * time.Minute)
+}

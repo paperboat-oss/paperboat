@@ -1,0 +1,86 @@
+---
+import Feature from "../../layouts/Feature.astro"
+import Shot from "../../components/front/Shot.astro"
+import Part from "../../components/front/Part.astro"
+import Cells from "../../components/front/Cells.astro"
+import Player from "../../components/front/Player.astro"
+
+const basics = [
+  [
+    "Find out what happened",
+    "The fix at two in the morning, the deploy that went wrong: step by step, with its timing.",
+  ],
+  ["Show it once", "Record a setup, and the next person watches it at their own pace."],
+  ["Skip the waiting", "Play at up to eight times the speed, and leave out the pauses."],
+] as const
+const teams = [
+  ["By rule", "Say in your team's rules which sessions are recorded. Nobody has to press a button."],
+  ["In your own storage", "A copy goes to your team's S3-compatible bucket, encrypted, and is kept there for 60 days."],
+  ["Nobody is surprised", "Everyone in a recorded terminal sees a REC mark for as long as it records."],
+  ["Every replay is logged", "The log says who watched or exported which recording, and when."],
+] as const
+const facts = [
+  ["What is recorded", "Terminals, from <code>pb</code> or the browser, and the output of <code>pb exec</code>."],
+  ["Where it is kept", "On the machine, encrypted, for 30 days and up to 2 GB."],
+  ["Who can play it", "You, and the people you or your team's rules allow."],
+  ["Share by link", "For 7 days, or as you choose. On Free, for people you name."],
+  ["Export", "As an asciicast file, which other players read too."],
+  ["Plans", "Your own machines on all plans. Team machines need Team."],
+]
+const faq = [
+  {
+    q: "Can a session be recorded without people knowing?",
+    a: "No. Everyone attached to a recorded terminal sees the REC mark. A recorded command has no screen to mark, so it is listed with its machine and user.",
+  },
+  {
+    q: "Can Paperboat watch my recordings?",
+    a: "No. They are encrypted on the machine, and opened on the computer or in the browser that plays them.",
+  },
+  {
+    q: "What does a link give away?",
+    a: "That one recording, everything shown in it, and nothing else. You can end the link at any time.",
+  },
+  {
+    q: "What do I need to start?",
+    a: 'An ENV password, because it protects the key of your recordings. You set it up once, see <a href="/features/env/">ENV</a>.',
+  },
+]
+---
+
+<Feature
+  slug="recordings"
+  title="Record and replay terminals | Paperboat"
+  description="Record a terminal or a command and play it back later, encrypted on your machine. Teams can record by rule."
+  headline="Play back any terminal session"
+  lead="Record while you work and watch it again later, in the browser or in your terminal. This one is real: press play."
+  docs="/terminals"
+  scene="harbor"
+  facts={facts}
+  faq={faq}
+  related={["terminal", "exec", "teams"]}
+  compare="teleport"
+>
+  <div slot="visual" class="player"><Player /></div>
+  <Cells slot="first" items={basics} />
+
+  <Part
+    id="team-title"
+    title="For teams, without anyone remembering to"
+    lead="All recordings of your team's machines in one list, by hand or by rule."
+    dark
+  >
+    <div class="scene whole wide g-dunes">
+      <Shot
+        name="recordings"
+        alt="The recordings of a team in the console, with the machine, who was there, when and how long"
+      />
+    </div>
+    <Cells items={teams} />
+  </Part>
+</Feature>
+
+<style>
+  .player {
+    width: min(960px, 100%);
+  }
+</style>

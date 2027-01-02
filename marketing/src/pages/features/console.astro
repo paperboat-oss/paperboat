@@ -1,0 +1,102 @@
+---
+import { Image } from "astro:assets"
+import Feature from "../../layouts/Feature.astro"
+import Shot from "../../components/front/Shot.astro"
+import Part from "../../components/front/Part.astro"
+import Cells from "../../components/front/Cells.astro"
+import Split from "../../components/front/Split.astro"
+import phone from "../../assets/front/session-phone.png"
+import { plans } from "../../site"
+
+const basics = [
+  ["A borrowed computer", "Open a shell on your server from any browser, with nothing installed."],
+  ["What did I put online?", "All your tunnels in one list, who can open each, and when it ends."],
+  ["Someone new", "Invite them, pick a role, and choose their machines."],
+  ["Who was that?", "The log says who did what, where, and whether it was allowed."],
+] as const
+const traffic = [
+  ["Direct costs nothing", "Traffic straight between your machines doesn't count against your plan."],
+  ["By machine", "See which one sends the most, and by which way."],
+  ["If it runs out", "Traffic gets slower until the next billing date. It never stops, and never costs extra."],
+] as const
+const onPhone = [
+  ["The same terminals", "With the keys a phone lacks: escape, tab, control and arrows."],
+  ["As private as pb", "The browser itself encrypts for the machine. We pass on what we can't read."],
+  ["No app needed", "There is an <a href='/apps/'>Android app</a> too, for private addresses and files."],
+] as const
+const facts = [
+  [
+    "Terminals at once",
+    `${plans[0].browserTerminals} on Free, ${plans[1].browserTerminals} on Pro, ${plans[2].browserTerminals} on Team.`,
+  ],
+  ["On your own server", "Included, at an address of yours."],
+  ["Plans", "All of them."],
+]
+const faq = [
+  {
+    q: "Do I need the console?",
+    a: "No. <code>pb</code> does almost everything it does, except billing. Some things are quicker to see in a browser.",
+  },
+  {
+    q: "Can Paperboat see my browser terminals?",
+    a: 'No. They are encrypted between your browser and the machine. <a href="/security/">What we can and can\'t see</a>.',
+  },
+  {
+    q: "Can I run the console myself?",
+    a: 'Yes, with the rest of Paperboat. See <a href="/features/self-hosting/">self-hosting</a>.',
+  },
+]
+---
+
+<Feature
+  slug="console"
+  title="The Paperboat web console"
+  description="Your machines in a browser tab: terminals, files, tunnels, secrets, your team and billing in one place."
+  headline="All your machines in a browser tab"
+  lead="Open a terminal, check a tunnel, send a file or change who can reach what, from any computer or phone."
+  docs="/machines"
+  scene="ridge"
+  facts={facts}
+  faq={faq}
+  related={["terminal", "tunnels", "teams"]}
+>
+  <Shot
+    slot="visual"
+    name="machines-dark"
+    alt="The console: seven machines with their addresses and what runs on each, and the traffic of this month"
+  />
+  <Cells slot="first" items={basics} />
+
+  <Part id="usage-title" title="Know where your traffic goes" dark>
+    <div class="scene whole wide g-tide">
+      <Shot
+        name="usage"
+        alt="Traffic of a month in the console: direct, by relay and by edge, each day and for each machine"
+      />
+    </div>
+    <Cells items={traffic} />
+  </Part>
+
+  <Part id="phone-title" title="It fits your phone">
+    <Split items={onPhone} scene="harbor">
+      <Image
+        class="phone"
+        src={phone}
+        alt="Claude Code in a terminal of the machine homelab, in a phone's browser"
+        widths={[300, 600, 900]}
+        sizes="300px"
+        format="webp"
+      />
+    </Split>
+  </Part>
+</Feature>
+
+<style>
+  .phone {
+    width: min(300px, 78%);
+    height: auto;
+    border: 8px solid #121212;
+    border-radius: 40px;
+    box-shadow: 0 24px 60px rgb(10 20 40 / 0.35);
+  }
+</style>

@@ -1,0 +1,30 @@
+{
+  "name": "paperboat-status",
+  "private": true,
+  "description": "The Paperboat status page.",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "bun@1.4.5",
+  "scripts": {
+    "dev": "astro dev",
+    "prebuild": "bun ../packages/ui/tools/notices.mjs",
+    "build": "astro build",
+    "test": "node --import ./test/sockets.ts --test test/*.test.ts",
+    "check": "tsc --noEmit && tsc --noEmit -p src",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "dependencies": {
+    "astro": "^7.5.2",
+    "vite": "^8.4.4",
+    "worker-mailer": "1.3.1"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "*",
+    "@types/node": "^26.6.6",
+    "prettier": "3.10.3",
+    "prettier-plugin-astro": "1.1.2",
+    "typescript": "^5.9.3",
+    "wrangler": "^4.176.0"
+  }
+}

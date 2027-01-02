@@ -1,0 +1,9 @@
+# Built in CI (app/tools/build-*.sh), never committed.
+android/app/src/main/jniLibs/
+android/app/libs/core.aar
+android/.gradle/
+android/.kotlin/
+.dart_tool/
+.flutter-plugins-dependencies
+pubspec.lock
+native/libghostty-vt/host/

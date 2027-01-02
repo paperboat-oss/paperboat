@@ -1,0 +1,32 @@
+package config
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/paperboat-oss/paperboat/shared/edgelimits"
+)
+
+// Without billing every plan's setting is the most there is, and what the edges are sent stays valid.
+func TestWithoutPlansIncludesEverything(t *testing.T) {
+	c := Default().WithoutPlans()
+	if err := c.EdgeIngressLimits.Validate(); err != nil || c.EdgeIngressLimits.Account != edgelimits.Default().Account || c.EdgeIngressLimits.MaxRequestBytes != 0 {
+		t.Fatalf("edge limits = %+v, %v", c.EdgeIngressLimits, err)
+	}
+	b := c.Business
+	if !c.Billing.Limits.NoPlans || b.AuditRetentionFree != b.AuditRetentionTeam || b.FlowRetentionFree != b.FlowRetentionTeam || b.validate() != nil {
+		t.Fatalf("limits = %+v, business = %+v", c.Billing, b)
+	}
+}
+
+// Edge ingress limits come from one config field, default to edgelimits.Default(), and are validated at startup.
+func TestEdgeIngressLimitsDefaultAndValidation(t *testing.T) {
+	c := Default()
+	if c.EdgeIngressLimits != edgelimits.Default() {
+		t.Fatalf("default ingress limits = %+v", c.EdgeIngressLimits)
+	}
+	c.EdgeIngressLimits.Publication.BytesPerSecond = -1
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "edge_ingress_limits") {
+		t.Fatalf("invalid ingress limits accepted: %v", err)
+	}
+}

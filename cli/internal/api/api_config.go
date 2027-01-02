@@ -1,0 +1,325 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	wireconfig "github.com/paperboat-oss/paperboat/shared/configsync"
+	"net/http"
+	"net/url"
+	"time"
+
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/configsync"
+	clientapi "github.com/paperboat-oss/paperboat/shared/client/api"
+)
+
+type AvailabilityPolicy struct {
+	Schema             string     `json:"schema"`
+	DesiredMode        string     `json:"desired_mode"`
+	DesiredVersion     int64      `json:"desired_version"`
+	ObservedMode       string     `json:"observed_mode,omitempty"`
+	ObservedVersion    int64      `json:"observed_version"`
+	ObservedAt         *time.Time `json:"observed_at,omitempty"`
+	Status             string     `json:"status"`
+	ErrorCode          string     `json:"error_code,omitempty"`
+	HostServiceVersion string     `json:"host_service_version,omitempty"`
+	HostServiceScope   string     `json:"host_service_scope,omitempty"`
+	UpdateRollbacks    int64      `json:"update_rollbacks"`
+	UpdateHealth       string     `json:"update_health"`
+}
+
+type ConfigRepository struct {
+	State       string `json:"state"`
+	ID          string `json:"id"`
+	Provider    string `json:"provider"`
+	ExternalRef string `json:"external_ref"`
+	DisplayName string `json:"display_name"`
+	// TeamID: the team whose connection reads it.
+	TeamID string `json:"team_id,omitempty"`
+}
+
+type ConfigPathRule = wireconfig.PathRule
+
+type ConfigRepositoryBinding = wireconfig.RepositoryBinding
+
+type ConfigAssignment = wireconfig.Assignment
+
+// ConfigMachineRule is the workspace policy config_sync rule that picks a machine's repository
+// when its owner made no explicit choice (GET /v1/machines/{id}/config-rule).
+type ConfigMachineRule struct {
+	Matched    bool   `json:"matched"`
+	TeamID     string `json:"team_id"`
+	Target     string `json:"target"`
+	Repository string `json:"repository"`
+	// RepositoryURL is what the owner connects for a repository machines read with their own credentials.
+	RepositoryURL string `json:"repository_url"`
+	Branch        string `json:"branch"`
+	RepositoryID  string `json:"repository_id"`
+	State         string `json:"state"`
+	// AllowOtherRepository false: the server refuses another repository for this machine.
+	AllowOtherRepository bool `json:"allow_other_repository"`
+	// ReadOnly: the team's GitHub connection reads the repository, and nothing is written to it.
+	ReadOnly bool `json:"read_only"`
+	// Start: the team's policy starts config sync here; applying it on one's own machine accepts that.
+	Start string `json:"start"`
+}
+
+type ConfigWarningFacts struct {
+	Revision string `json:"revision"`
+	Text     string `json:"text"`
+	// SyncsFrom is what runs on the machine now; nil for nothing.
+	SyncsFrom *ConfigSyncSource `json:"syncs_from"`
+}
+
+type ConfigSyncSource struct {
+	RepositoryID string `json:"repository_id"`
+	Name         string `json:"name"`
+	Branch       string `json:"branch"`
+}
+
+type Favorite struct {
+	Kind       string    `json:"kind"`
+	ResourceID string    `json:"resource_id"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+func (c *Client) ListFavorites(ctx context.Context) ([]Favorite, error) {
+	var out []Favorite
+	err := c.do(ctx, http.MethodGet, "/v1/favorites", nil, &out)
+	return out, err
+}
+
+func (c *Client) SetFavorite(ctx context.Context, kind, resourceID string, favorite bool) ([]Favorite, error) {
+	var out []Favorite
+	err := c.do(ctx, http.MethodPut, "/v1/favorites", map[string]any{"kind": kind, "resource_id": resourceID, "favorite": favorite}, &out)
+	return out, err
+}
+
+func (c *Client) ListConfigRepositories(ctx context.Context) ([]ConfigRepository, error) {
+	return collectOffsetInventory[ConfigRepository](ctx, c, "/v1/config-repositories", nil)
+}
+
+// ListConfigRepositoriesPage reads at most maxItems repositories and the server's total.
+func (c *Client) ListConfigRepositoriesPage(ctx context.Context, filters url.Values, maxItems int) ([]ConfigRepository, int, error) {
+	return collectOffsetInventoryPage[ConfigRepository](ctx, c, "/v1/config-repositories", filters, maxItems)
+}
+
+type ConfigRepositoryCandidate struct {
+	Provider      string `json:"provider"`
+	ExternalID    string `json:"external_id"`
+	DisplayName   string `json:"display_name"`
+	DefaultBranch string `json:"default_branch"`
+}
+
+// ConfigRepositoryAccountFailure is a connected GitHub account whose repositories could not be listed.
+type ConfigRepositoryAccountFailure struct {
+	Login   string `json:"login"`
+	Message string `json:"message"`
+}
+
+// ConfigRepositoryCandidates lists the repositories of all connected GitHub accounts, each once, and the accounts that
+// could not be listed.
+func (c *Client) ConfigRepositoryCandidates(ctx context.Context) ([]ConfigRepositoryCandidate, []ConfigRepositoryAccountFailure, error) {
+	listed, failed, err := clientapi.CollectCursorInventory[ConfigRepositoryCandidate, ConfigRepositoryAccountFailure](ctx, c.inventoryRequest(), "/v1/config-repositories/candidates")
+	seen := map[string]bool{}
+	items := []ConfigRepositoryCandidate{}
+	for _, item := range listed { // two accounts can reach one repository
+		if !seen[item.ExternalID] {
+			seen[item.ExternalID] = true
+			items = append(items, item)
+		}
+	}
+	return items, failed, err
+}
+
+func (c *Client) ConnectConfigRepository(ctx context.Context, candidate ConfigRepositoryCandidate) (ConfigRepository, error) {
+	var out ConfigRepository
+	err := c.do(ctx, http.MethodPost, "/v1/config-repositories", map[string]string{"provider": candidate.Provider, "external_ref": candidate.ExternalID, "display_name": candidate.DisplayName}, &out)
+	return out, err
+}
+
+func (c *Client) ConnectCustomConfigRepository(ctx context.Context, endpoint, displayName, branch string) (ConfigRepository, error) {
+	var out ConfigRepository
+	err := c.do(ctx, http.MethodPost, "/v1/config-repositories", map[string]string{"provider": "git", "external_ref": endpoint, "display_name": displayName, "branch": branch}, &out)
+	return out, err
+}
+
+// ConnectTeamConfigRepository connects a repository by its address for the team (owners and admins).
+func (c *Client) ConnectTeamConfigRepository(ctx context.Context, team, address, name, branch string) error {
+	return c.do(ctx, http.MethodPost, "/v1/teams/"+url.PathEscape(team)+"/config-repositories/git", map[string]string{"external_ref": address, "display_name": name, "branch": branch}, nil)
+}
+
+func (c *Client) ConfigRepositoryReadAccess(ctx context.Context, repositoryID, endpoint string) (configsync.RepositoryReadAccess, error) {
+	var out configsync.RepositoryReadAccess
+	err := c.do(ctx, http.MethodPost, "/v1/config-repositories/"+url.PathEscape(repositoryID)+"/read-access", map[string]string{"url": endpoint}, &out)
+	return out, err
+}
+
+func (c *Client) ConfigAssignment(ctx context.Context, machineID string) (ConfigAssignment, error) {
+	var out ConfigAssignment
+	err := c.do(ctx, http.MethodGet, "/v1/machines/"+url.PathEscape(machineID)+"/config-assignment", nil, &out)
+	return out, err
+}
+
+func (c *Client) ConfigMachineRule(ctx context.Context, machineID string) (ConfigMachineRule, error) {
+	var out ConfigMachineRule
+	err := c.do(ctx, http.MethodGet, "/v1/machines/"+url.PathEscape(machineID)+"/config-rule", nil, &out)
+	return out, err
+}
+
+func (c *Client) ConfigureConfigProjection(ctx context.Context, machineID, pullRepositoryID, pushRepositoryID, mode string, automaticUpdates bool, expectedVersion int64, rules []ConfigPathRule, bindings []ConfigRepositoryBinding, revision, source string) (ConfigAssignment, error) {
+	if rules == nil {
+		rules = []ConfigPathRule{}
+	}
+	if bindings == nil {
+		bindings = []ConfigRepositoryBinding{}
+	}
+	var out ConfigAssignment
+	err := c.do(ctx, http.MethodPut, "/v1/machines/"+url.PathEscape(machineID)+"/config-assignment", map[string]any{"pull_repository_id": pullRepositoryID, "push_repository_id": pushRepositoryID, "mode": mode, "automatic_updates": automaticUpdates, "warning_revision": "", "expected_version": expectedVersion, "path_rules": rules, "repository_bindings": bindings, "configuration_revision": revision, "source": source}, &out)
+	return out, err
+}
+
+func (c *Client) ApproveConfigPullRevision(ctx context.Context, machineID, revision string, expectedVersion int64) (ConfigAssignment, error) {
+	var out ConfigAssignment
+	err := c.do(ctx, http.MethodPost, "/v1/machines/"+url.PathEscape(machineID)+"/config-assignment/approve", map[string]any{"remote_revision": revision, "expected_version": expectedVersion}, &out)
+	return out, err
+}
+
+func (c *Client) UnassignConfig(ctx context.Context, machineID string, expectedVersion int64) error {
+	path := fmt.Sprintf("/v1/machines/%s/config-assignment?expected_version=%d", url.PathEscape(machineID), expectedVersion)
+	return c.do(ctx, http.MethodDelete, path, nil, nil)
+}
+
+func (c *Client) ConfigWarning(ctx context.Context, machineID string) (ConfigWarningFacts, error) {
+	var out ConfigWarningFacts
+	err := c.do(ctx, http.MethodGet, "/v1/machines/"+url.PathEscape(machineID)+"/config-assignment/warning", nil, &out)
+	return out, err
+}
+
+func (c *Client) AcceptConfigConsent(ctx context.Context, machineID, warningRevision string, expectedVersion int64) (ConfigAssignment, error) {
+	var out ConfigAssignment
+	err := c.do(ctx, http.MethodPost, "/v1/machines/"+url.PathEscape(machineID)+"/config-assignment/consent", map[string]any{"warning_revision": warningRevision, "expected_version": expectedVersion}, &out)
+	return out, err
+}
+
+// ConfigSyncStatus is the account-wide status response. The CLI selects the
+// entry matching the attached machine and intentionally ignores path/error
+// details when rendering its local status line.
+type ConfigSyncStatus struct {
+	State        string                       `json:"state"`
+	Environments []ConfigSyncEnvironmentState `json:"items"`
+}
+
+type ConfigSyncEnvironmentState struct {
+	MachineID             string                  `json:"machine_id"`
+	EnvironmentID         string                  `json:"environment_id"`
+	Alias                 string                  `json:"alias"`
+	State                 string                  `json:"state"`
+	Mode                  string                  `json:"mode"`
+	AssignmentVersion     int64                   `json:"assignment_version"`
+	RemoteRevision        string                  `json:"remote_revision"`
+	ManifestHealth        string                  `json:"manifest_health"`
+	ManifestRevision      string                  `json:"manifest_revision"`
+	ManagedPathCount      int                     `json:"managed_path_count"`
+	PendingCleanPathCount int                     `json:"pending_clean_path_count"`
+	LastAppliedRevision   string                  `json:"last_applied_revision"`
+	LastPublishedRevision string                  `json:"last_published_revision"`
+	Skipped               []ConfigSyncPathSummary `json:"skipped"`
+	Conflicts             []ConfigSyncPathSummary `json:"conflicts"`
+	Review                []ConfigSyncPathSummary `json:"review"`
+	ErrorCode             string                  `json:"error_code,omitempty"`
+	RecoveryActions       []string                `json:"recovery_actions,omitempty"`
+	TeamRequest           *ConfigTeamRequest      `json:"team_request,omitempty"`
+	TeamFailure           string                  `json:"team_failure,omitempty"`
+}
+
+// ConfigTeamRequest is a team that wants to sync its config to its member's own machine.
+type ConfigTeamRequest struct {
+	TeamName       string `json:"team_name"`
+	RepositoryName string `json:"repository_name"`
+	Branch         string `json:"branch"`
+	// Replaces is what the machine syncs from now and no longer will.
+	Replaces *ConfigSyncSource `json:"replaces"`
+}
+
+type ConfigSyncPathSummary struct {
+	Path     string `json:"path"`
+	Bytes    int64  `json:"bytes,omitempty"`
+	Reason   string `json:"reason"`
+	Detail   string `json:"detail,omitempty"`
+	Revision string `json:"revision,omitempty"`
+}
+
+// ErrConfigStatusInvalid means the server's config status pages did not end or did not advance.
+var ErrConfigStatusInvalid = errors.New("paperboat-server returned an invalid config status page")
+
+// configStatusPageSize is the largest page the server serves; configStatusMaxPages bounds the walk.
+const configStatusPageSize, configStatusMaxPages = 200, 50
+
+// ConfigSyncStatus reads every machine's status. The server pages it, so every page
+// is read: status, conflict, force and approve must reach any machine.
+func (c *Client) ConfigSyncStatus(ctx context.Context) (ConfigSyncStatus, error) {
+	var out ConfigSyncStatus
+	offset := 0
+	for page := 0; page < configStatusMaxPages; page++ {
+		var current struct {
+			ConfigSyncStatus
+			Pagination *struct {
+				NextOffset *int `json:"next_offset"`
+			} `json:"pagination"`
+		}
+		path := fmt.Sprintf("/v1/config-sync/status?limit=%d&offset=%d", configStatusPageSize, offset)
+		if err := c.do(ctx, http.MethodGet, path, nil, &current); err != nil {
+			return ConfigSyncStatus{}, err
+		}
+		if page == 0 {
+			out.State = current.State
+		}
+		out.Environments = append(out.Environments, current.Environments...)
+		if current.Pagination == nil || current.Pagination.NextOffset == nil {
+			return out, nil
+		}
+		if *current.Pagination.NextOffset <= offset {
+			return ConfigSyncStatus{}, fmt.Errorf("config status page did not advance: %w", ErrConfigStatusInvalid)
+		}
+		offset = *current.Pagination.NextOffset
+	}
+	return ConfigSyncStatus{}, fmt.Errorf("config status has more than %d pages: %w", configStatusMaxPages, ErrConfigStatusInvalid)
+}
+
+type ConfigConflictRequest struct {
+	Path                      string `json:"path"`
+	ConflictRevision          string `json:"conflict_revision"`
+	ExpectedRemoteRevision    string `json:"expected_remote_revision"`
+	ExpectedAssignmentVersion int64  `json:"expected_assignment_version"`
+	Action                    string `json:"action"`
+}
+
+type ConfigOperation struct {
+	ID     string `json:"id"`
+	Path   string `json:"path"`
+	Scope  string `json:"scope"`
+	Action string `json:"action"`
+}
+
+func (c *Client) ResolveConfigConflict(ctx context.Context, machineID string, request ConfigConflictRequest) (ConfigOperation, error) {
+	var out ConfigOperation
+	err := c.do(ctx, http.MethodPost, "/v1/config-sync/environments/"+url.PathEscape(machineID)+"/conflict-resolutions", request, &out)
+	return out, err
+}
+
+type ConfigForceRequest struct {
+	Scope                     string `json:"scope"`
+	Path                      string `json:"path,omitempty"`
+	ConflictRevision          string `json:"conflict_revision,omitempty"`
+	ExpectedRemoteRevision    string `json:"expected_remote_revision"`
+	ExpectedAssignmentVersion int64  `json:"expected_assignment_version"`
+	Action                    string `json:"action"`
+	Confirmation              string `json:"confirmation"`
+}
+
+func (c *Client) ForceConfig(ctx context.Context, machineID string, request ConfigForceRequest) (ConfigOperation, error) {
+	var out ConfigOperation
+	err := c.do(ctx, http.MethodPost, "/v1/config-sync/environments/"+url.PathEscape(machineID)+"/force", request, &out)
+	return out, err
+}

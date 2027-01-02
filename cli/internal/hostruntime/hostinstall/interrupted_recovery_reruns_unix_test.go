@@ -1,0 +1,82 @@
+//go:build linux || darwin
+
+package hostinstall
+
+import (
+	"context"
+	"errors"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/installsource"
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/statedir"
+)
+
+// A killed install leaves candidate files and kept previous copies. A recovery install that fails
+// midway undoes itself, putting every kept copy back before starting the previous service, so a later
+// install reruns the overwrite from the top; once one completes, a further install changes nothing.
+func TestInterruptedRecoveryRunsAgainFromTheTop(t *testing.T) {
+	h, _ := testHost(t, "linux")
+	source := sourceBinary(t)
+	previousImage, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := ServiceRequest{Executable: source, ControlURL: "https://pprbt.example", Source: installsource.Source{Version: "1"}}
+	if err := h.install(context.Background(), request, loginAccount, nil); err != nil {
+		t.Fatal(err)
+	}
+	candidate := []byte("#!/bin/sh\necho candidate\n")
+	simulateKilledInstall(t, h, candidate, "2")
+
+	// The recovery install is itself interrupted: the service never becomes ready, so it undoes itself.
+	h.readyWait = 150 * time.Millisecond
+	h.ready = func(context.Context) error { return errors.New("not ready") }
+	if err := h.install(context.Background(), request, loginAccount, nil); err == nil {
+		t.Fatal("the interrupted recovery install succeeded")
+	}
+	// Its undo restored the killed attempt's files whole - the state a rerun starts from - not a half-overwritten mix.
+	if body, err := os.ReadFile(h.binary); err != nil || string(body) != string(candidate) {
+		t.Fatalf("the interrupted recovery left the binary half-restored: %q %v", body, err)
+	}
+	if record, err := h.readInstall(); err != nil || record.Version != "2" {
+		t.Fatalf("the interrupted recovery left the record half-restored: %+v %v", record, err)
+	}
+	if body, err := os.ReadFile(h.unitPath); err != nil || string(body) != "candidate unit\n" {
+		t.Fatalf("the interrupted recovery left the unit half-restored: %q %v", body, err)
+	}
+	assertNoInstallAsides(t, h)
+	if _, err := os.Lstat(statedir.InstallFile()); err != nil {
+		t.Fatalf("the install record vanished in the interrupted recovery: %v", err)
+	}
+
+	// Rerun from the top: the whole install happens again and completes on the previous source.
+	h.ready = func(context.Context) error { return nil }
+	h.readyWait = time.Second
+	if err := h.install(context.Background(), request, loginAccount, nil); err != nil {
+		t.Fatalf("the rerun recovery install: %v", err)
+	}
+	if body, err := os.ReadFile(h.binary); err != nil || string(body) != string(previousImage) {
+		t.Fatalf("the rerun did not put the previous binary back: %q %v", body, err)
+	}
+	if record, err := h.readInstall(); err != nil || record.Version != "1" {
+		t.Fatalf("the rerun did not put the previous record back: %+v %v", record, err)
+	}
+	if body, err := os.ReadFile(h.unitPath); err != nil || string(body) != string(h.unitText()) {
+		t.Fatalf("the rerun did not put the installed unit back: %q %v", body, err)
+	}
+	assertNoInstallAsides(t, h)
+
+	// A finished recovery never reruns: one more identical install leaves every file byte-identical.
+	if err := h.install(context.Background(), request, loginAccount, nil); err != nil {
+		t.Fatalf("the install after the finished recovery: %v", err)
+	}
+	if body, err := os.ReadFile(h.binary); err != nil || string(body) != string(previousImage) {
+		t.Fatalf("the finished recovery was rerun (binary): %q %v", body, err)
+	}
+	if record, err := h.readInstall(); err != nil || record.Version != "1" {
+		t.Fatalf("the finished recovery was rerun (record): %+v %v", record, err)
+	}
+	assertNoInstallAsides(t, h)
+}

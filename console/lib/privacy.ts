@@ -1,0 +1,43 @@
+"use client"
+
+import { useSyncExternalStore } from "react"
+
+/** A privacy preference of this browser alone: a flag in localStorage, false when storage is unavailable. */
+function browserFlag(key: string) {
+  const listeners = new Set<() => void>()
+  const read = () => {
+    try {
+      return localStorage.getItem(key) === "1"
+    } catch {
+      return false
+    }
+  }
+  const subscribe = (listener: () => void) => {
+    listeners.add(listener)
+    const onStorage = (event: StorageEvent) => event.key === key && listener()
+    window.addEventListener("storage", onStorage)
+    return () => {
+      listeners.delete(listener)
+      window.removeEventListener("storage", onStorage)
+    }
+  }
+  return {
+    read,
+    use: () => useSyncExternalStore(subscribe, read, () => false),
+    set(on: boolean) {
+      try {
+        if (on) localStorage.setItem(key, "1")
+        else localStorage.removeItem(key)
+      } catch {
+        // Storage unavailable (private mode); the preference simply does not persist.
+      }
+      listeners.forEach((listener) => listener())
+    },
+  }
+}
+
+/** "Share usage statistics" switched off (lib/analytics.ts sends nothing then). */
+const analyticsOff = browserFlag("pb-analytics-off")
+export const isAnalyticsOff = analyticsOff.read
+export const useAnalyticsOff = analyticsOff.use
+export const setAnalyticsOff = analyticsOff.set

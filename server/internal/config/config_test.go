@@ -1,0 +1,630 @@
+package config
+
+import (
+	"context"
+	"encoding/base64"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestLoadOverlaysEnvAndSecretFiles(t *testing.T) {
+	files := map[string][]byte{
+		"/run/secrets/encryption": []byte("secret-from-file\n"),
+	}
+	env := map[string]string{
+		"PAPERBOAT_ENV":                      "test",
+		"PAPERBOAT_LOCAL_ACCESS_BASE_DOMAIN": "local.example.test",
+		"PAPERBOAT_DOMAIN":                   "tunnel.example.test",
+		"PAPERBOAT_TUNNEL_BASE_DOMAIN":       "links.example.test",
+		"PAPERBOAT_HTTP_ADDRESS":             "127.0.0.1:9090",
+		"PAPERBOAT_ENCRYPTION_KEY_FILE":      "/run/secrets/encryption",
+		"PAPERBOAT_SESSION_KEYS":             "one,two",
+	}
+	cfg, err := Load(context.Background(), LoadOptions{
+		LookupEnv: func(key string) (string, bool) {
+			v, ok := env[key]
+			return v, ok
+		},
+		ReadFile: func(path string) ([]byte, error) {
+			return files[path], nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Environment != EnvironmentTest {
+		t.Fatalf("environment = %q", cfg.Environment)
+	}
+	if cfg.LocalAccessBaseDomain != "local.example.test" {
+		t.Fatalf("local access domain = %q", cfg.LocalAccessBaseDomain)
+	}
+	if cfg.Tunnel.BaseDomain != "links.example.test" {
+		t.Fatalf("tunnel base domain = %q", cfg.Tunnel.BaseDomain)
+	}
+	if cfg.HTTP.Address != "127.0.0.1:9090" {
+		t.Fatalf("address = %q", cfg.HTTP.Address)
+	}
+	if cfg.Secrets.EncryptionKey != "secret-from-file" {
+		t.Fatalf("encryption key was not loaded from secret file")
+	}
+	if got := strings.Join(cfg.Secrets.SessionKeys, ","); got != "one,two" {
+		t.Fatalf("session keys = %q", got)
+	}
+}
+
+func TestValidationRejectsInvalidRuntimeBaseDomain(t *testing.T) {
+	cfg := Default()
+	cfg.RuntimeBaseDomain = "https://runtime.example.test/path"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "runtime_base_domain") {
+		t.Fatalf("validation error = %v", err)
+	}
+}
+
+func TestValidationRejectsInvalidTunnelBaseDomains(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		mutate func(*Config)
+		want   string
+	}{
+		{name: "tunnel URL", mutate: func(cfg *Config) { cfg.Tunnel.BaseDomain = "https://tunnel.example.test" }, want: "tunnel.base_domain"},
+		{name: "tunnel port", mutate: func(cfg *Config) { cfg.Tunnel.BaseDomain = "tunnels.example.test:443" }, want: "tunnel.base_domain"},
+		{name: "tunnel single label", mutate: func(cfg *Config) { cfg.Tunnel.BaseDomain = "localhost" }, want: "tunnel.base_domain"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := Default()
+			test.mutate(&cfg)
+			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("validation error = %v", err)
+			}
+		})
+	}
+}
+
+func TestValidationRejectsInvalidTerminalSessionAlertThreshold(t *testing.T) {
+	cfg := Default()
+	cfg.TerminalSessions.MaxAttemptsBeforeAlert = 0
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "terminal_sessions") {
+		t.Fatalf("validation error = %v", err)
+	}
+}
+
+func TestValidationRejectsConfigSyncPoliciesHelpersCannotConsume(t *testing.T) {
+	tests := map[string]func(*Config){
+		"file size":        func(cfg *Config) { cfg.ConfigSync.MaxFileBytes = 100<<20 + 1 },
+		"batch size":       func(cfg *Config) { cfg.ConfigSync.MaxBatchBytes = 500<<20 + 1 },
+		"manifest bytes":   func(cfg *Config) { cfg.ConfigSync.ManifestMaxBytes = 4<<20 + 1 },
+		"manifest lines":   func(cfg *Config) { cfg.ConfigSync.ManifestMaxLines = 65537 },
+		"manifest pattern": func(cfg *Config) { cfg.ConfigSync.ManifestMaxPatternBytes = 8193 },
+		"debounce":         func(cfg *Config) { cfg.ConfigSync.Debounce = 5*time.Minute + 1 },
+		"push interval":    func(cfg *Config) { cfg.ConfigSync.MinPushInterval = 24*time.Hour + 1 },
+		"push floor":       func(cfg *Config) { cfg.ConfigSync.MinPushInterval = cfg.ConfigSync.Debounce - 1 },
+		"dirty delay":      func(cfg *Config) { cfg.ConfigSync.MaxDirtyDelay = cfg.ConfigSync.Debounce - 1 },
+		"poll interval":    func(cfg *Config) { cfg.ConfigSync.RemotePollInterval = time.Hour + 1 },
+		"retry limit":      func(cfg *Config) { cfg.ConfigSync.RetryLimit = 21 },
+		"flush timeout":    func(cfg *Config) { cfg.ConfigSync.ShutdownFlushTimeout = 10*time.Minute + 1 },
+		"summary limit":    func(cfg *Config) { cfg.ConfigSync.SummaryLimit = 1001 },
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			cfg := Default()
+			mutate(&cfg)
+			if err := cfg.Validate(); err == nil {
+				t.Fatal("helper-incompatible config sync policy was accepted")
+			}
+		})
+	}
+}
+
+func TestProductionValidationRejectsMissingProvidersAndWeakSecrets(t *testing.T) {
+	cfg := Default()
+	cfg.Environment = EnvironmentProduction
+	cfg.HTTP.PublicBaseURL = "https://pb.example.test"
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("expected production validation error")
+	}
+	got := err.Error()
+	for _, want := range []string{"production mint active key id", "production secrets"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in validation error %q", want, got)
+		}
+	}
+}
+
+func TestLocalAccessDomainIsNotTheTunnelsDomain(t *testing.T) {
+	cfg := validProductionConfig()
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.LocalAccessBaseDomain = cfg.Tunnel.BaseDomain
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "local_access_base_domain must differ") {
+		t.Fatalf("one domain for both: %v", err)
+	}
+}
+
+func validProductionConfig() Config {
+	cfg := Default()
+	cfg.Environment = EnvironmentProduction
+	cfg.Domain = "example.test"
+	cfg.HTTP.PublicBaseURL = "https://pb.example.test"
+	cfg.ReleaseBaseURL = "https://get.example.test"
+	cfg.Secrets.SessionKeys = []string{"0123456789abcdef0123456789abcdef"}
+	cfg.Secrets.EncryptionKey = "abcdef0123456789abcdef0123456789"
+	cfg.Secrets.GitHubClientID = "github-client-id"
+	cfg.Secrets.GitHubClientSecret = "github-client-secret"
+	cfg.GitHub.AppID, cfg.GitHub.AppSlug = "12345", "paperboat-test"
+	cfg.Secrets.EdgeControlCredential = "edge-control-credential-0123456789"
+	cfg.LocalAccessBaseDomain = "local.example.test"
+	cfg.ReleaseDirectory = "/srv/paperboat-releases"
+	cfg.ReleaseBaseURL = "https://get.example.test"
+	cfg.Tunnel.BaseDomain = "tunnel.example.test"
+	cfg.CLIAuth.MintActiveKeyID = "current"
+	cfg.Secrets.MintSigningKeys = []string{"current:" + base64.RawURLEncoding.EncodeToString(make([]byte, 32))}
+	cfg.Diagnostics.ObjectEndpoint = "https://diagnostics.example.test"
+	cfg.Diagnostics.ObjectRegion = "fsn1"
+	cfg.Diagnostics.ObjectBucket = "paperboat-diagnostics"
+	cfg.Diagnostics.ObjectInternalAddress = "127.0.0.1:3900"
+	cfg.Secrets.DiagnosticsAccessKey = "diagnostics-access-key"
+	cfg.Secrets.DiagnosticsSecretKey = "diagnostics-secret-key"
+	cfg.Secrets.CertificateDNSSettings = `{"api_token":"dns-secret-value"}`
+	cfg.Certificates = Certificates{
+		Enabled:                         true,
+		DirectoryURL:                    "https://acme.example.test/directory",
+		Issuer:                          "letsencrypt",
+		Challenge:                       "dns-01",
+		AccountKeyReference:             "secret://acme/account",
+		MasterKeyReference:              "secret://paperboat/master",
+		DNSProvider:                     "cloudflare",
+		ChallengeZone:                   "challenges.example.test",
+		CAAResolver:                     "127.0.0.1:53",
+		DistributionCredentialReference: "secret://edge/distribution",
+		OwnerID:                         "server_01",
+	}
+	return cfg
+}
+
+// Config sync is a feature: production runs without GitHub OAuth, but never with half of it.
+func TestProductionGitHubOAuthIsOptionalButPaired(t *testing.T) {
+	cfg := validProductionConfig()
+	cfg.Secrets.GitHubClientID, cfg.Secrets.GitHubClientSecret = "", ""
+	cfg.GitHub.AppID, cfg.GitHub.AppSlug = "", ""
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("production without GitHub OAuth refused: %v", err)
+	}
+	cfg.Secrets.GitHubClientID = "github-client-id"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "GitHub client ID and secret") {
+		t.Fatalf("a GitHub client ID without its secret accepted: %v", err)
+	}
+}
+
+func TestProductionValidationRequiresManagedCertificates(t *testing.T) {
+	cfg := validProductionConfig()
+	cfg.Certificates.Enabled = false
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "managed certificates are required in production") {
+		t.Fatalf("disabled production certificate runtime error = %v", err)
+	}
+}
+
+func TestProductionValidationAllowsConnectedUserRepositoryAccessWithoutGitHubApp(t *testing.T) {
+	cfg := validProductionConfig()
+	cfg.GitHub.AppID = ""
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("enabled config sync rejected connected-user credentials: %v", err)
+	}
+}
+
+func TestGitHubAppRequiresItsSlug(t *testing.T) {
+	cfg := validProductionConfig()
+	for _, slug := range []string{"", "Not A Slug", "evil/../path"} {
+		cfg.GitHub.AppSlug = slug
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "github.app_slug") {
+			t.Fatalf("slug %q accepted: %v", slug, err)
+		}
+	}
+	cfg.GitHub.AppSlug = "paperboat-test"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid slug rejected: %v", err)
+	}
+}
+
+func TestValidationRequiresPostgres(t *testing.T) {
+	cfg := Default()
+	cfg.Database.Driver = "memory"
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("expected validation error")
+	}
+	got := err.Error()
+	if !strings.Contains(got, "database.driver") {
+		t.Fatalf("expected database.driver in validation error %q", got)
+	}
+}
+
+func TestValidationRejectsInvalidCLIAuthURLAndTrustedProxyCIDR(t *testing.T) {
+	for _, raw := range []string{"dashboard.example.com/cli/authorize", "ftp://dashboard.example.com/cli/authorize", "://bad"} {
+		cfg := Default()
+		cfg.CLIAuth.VerificationURL = raw
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "cli_auth.verification_url") {
+			t.Fatalf("verification URL %q error = %v", raw, err)
+		}
+	}
+	for _, raw := range []string{"dashboard.example.com/machines", "ftp://dashboard.example.com/machines", "://bad"} {
+		cfg := Default()
+		cfg.CLIAuth.MachinesURL = raw
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "cli_auth.machines_url") {
+			t.Fatalf("machines URL %q error = %v", raw, err)
+		}
+	}
+	cfg := Default()
+	cfg.HTTP.TrustedProxyCIDRs = []string{"not-a-cidr"}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "trusted_proxy_cidrs") {
+		t.Fatalf("trusted proxy error = %v", err)
+	}
+}
+
+func TestValidationRequiresCLIScopes(t *testing.T) {
+	for _, missing := range []string{
+		"machines:read", "machines:connect", "tunnels:read", "tunnels:write", "operations:read", "operations:write",
+	} {
+		t.Run(missing, func(t *testing.T) {
+			cfg := Default()
+			filtered := make([]string, 0, len(cfg.CLIAuth.AllowedScopes)-1)
+			for _, scope := range cfg.CLIAuth.AllowedScopes {
+				if scope != missing {
+					filtered = append(filtered, scope)
+				}
+			}
+			cfg.CLIAuth.AllowedScopes = filtered
+			err := cfg.Validate()
+			if err == nil || !strings.Contains(err.Error(), "cli_auth.allowed_scopes") || !strings.Contains(err.Error(), missing) {
+				t.Fatalf("missing scope %q validation error = %v", missing, err)
+			}
+		})
+	}
+
+	cfg := Default()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("default CLI enrollment scopes rejected: %v", err)
+	}
+}
+
+func TestValidationAcceptsAbsoluteCLIAuthURLAndTrustedProxyCIDR(t *testing.T) {
+	cfg := Default()
+	cfg.CLIAuth.VerificationURL = "https://dashboard.example.com/cli/authorize"
+	cfg.CLIAuth.MachinesURL = "https://dashboard.example.com/dashboard/machines"
+	cfg.HTTP.TrustedProxyCIDRs = []string{"10.0.0.0/8", "2001:db8::/32"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRedactedJSONDoesNotExposeSecrets(t *testing.T) {
+	cfg := Default()
+	cfg.Secrets.EncryptionKey = "super-secret-encryption-key"
+	cfg.Secrets.EdgeControlCredential = "edge-control-credential-secret"
+	cfg.Secrets.GitHubClientID = "github-client-id-secret"
+	cfg.Secrets.GitHubClientSecret = "github-client-secret"
+	cfg.Secrets.MintSigningKeys = []string{"current:mint-signing-private-value"}
+	wantMintSigningKeys := append([]string(nil), cfg.Secrets.MintSigningKeys...)
+	cfg.Secrets.DiagnosticsAccessKey = "diagnostics-access-private-value"
+	cfg.Secrets.DiagnosticsSecretKey = "diagnostics-secret-private-value"
+	out := cfg.RedactedJSON()
+	if !reflect.DeepEqual(cfg.Secrets.MintSigningKeys, wantMintSigningKeys) {
+		t.Fatal("redacting config mutated the configured mint signing keys")
+	}
+	if strings.Contains(out, "super-secret-encryption-key") ||
+		strings.Contains(out, "edge-control-credential-secret") ||
+		strings.Contains(out, "github-client-id-secret") ||
+		strings.Contains(out, "github-client-secret") ||
+		strings.Contains(out, "current:") || strings.Contains(out, "mint-signing-private-value") ||
+		strings.Contains(out, "diagnostics-access-private-value") ||
+		strings.Contains(out, "diagnostics-secret-private-value") ||
+		strings.Contains(out, "private-value") {
+		t.Fatal("redacted config leaked configured credentials")
+	}
+	if !strings.Contains(out, "supe") || !strings.Contains(out, "cret") {
+		t.Fatalf("redacted config should retain diagnostic prefix/suffix: %s", out)
+	}
+}
+
+func TestCertificatesValidationRequiresReferenceOnlyProductionInputs(t *testing.T) {
+	cfg := Default()
+	cfg.Certificates.Enabled = true
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "certificates.") {
+		t.Fatalf("enabled certificates accepted incomplete configuration: %v", err)
+	}
+	cfg.Secrets.CertificateDNSSettings = `{"api_token":"dns-secret-value"}`
+	cfg.Certificates = Certificates{
+		Enabled:                         true,
+		DirectoryURL:                    "https://acme.example.test/directory",
+		Issuer:                          "letsencrypt",
+		Challenge:                       "dns-01",
+		AccountKeyReference:             "secret://acme/account",
+		MasterKeyReference:              "secret://paperboat/master",
+		DNSProvider:                     "cloudflare",
+		ChallengeZone:                   "challenges.example.test",
+		CAAResolver:                     "127.0.0.1:53",
+		DistributionCredentialReference: "secret://edge/distribution",
+		OwnerID:                         "server_01",
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid certificate configuration rejected: %v", err)
+	}
+	cfg.Certificates.DirectoryURL = "http://acme.example.test/directory"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "directory_url") {
+		t.Fatalf("non-loopback HTTP ACME directory accepted: %v", err)
+	}
+}
+
+func TestCertificatesEnvironmentReferencesOverlayWithoutSecretFields(t *testing.T) {
+	cfg, err := Load(context.Background(), LoadOptions{
+		LookupEnv: func(name string) (string, bool) {
+			values := map[string]string{
+				"PAPERBOAT_CERTIFICATES_ENABLED":                           "true",
+				"PAPERBOAT_CERTIFICATES_DIRECTORY_URL":                     "https://acme.example.test/directory",
+				"PAPERBOAT_CERTIFICATES_ISSUER":                            "letsencrypt",
+				"PAPERBOAT_CERTIFICATES_ACCOUNT_KEY_REFERENCE":             "secret://acme/account",
+				"PAPERBOAT_CERTIFICATES_MASTER_KEY_REFERENCE":              "secret://paperboat/master",
+				"PAPERBOAT_CERTIFICATES_DNS_PROVIDER":                      "cloudflare",
+				"PAPERBOAT_CERTIFICATES_DNS_SETTINGS":                      `{"api_token":"dns-secret-value"}`,
+				"PAPERBOAT_CERTIFICATES_CAA_RESOLVER":                      "127.0.0.1:53",
+				"PAPERBOAT_CERTIFICATES_DISTRIBUTION_CREDENTIAL_REFERENCE": "secret://edge/distribution",
+				"PAPERBOAT_CERTIFICATES_OWNER_ID":                          "server_01",
+				"PAPERBOAT_CERTIFICATES_MANAGE_EDGE_WILDCARDS":             "true",
+			}
+			value, ok := values[name]
+			return value, ok
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Certificates.Enabled || cfg.Certificates.MasterKeyReference != "secret://paperboat/master" {
+		t.Fatalf("certificate references were not overlaid: %#v", cfg.Certificates)
+	}
+	if !cfg.Certificates.ManageEdgeWildcards {
+		t.Fatal("PAPERBOAT_CERTIFICATES_MANAGE_EDGE_WILDCARDS was not read")
+	}
+	if settings, err := cfg.DNSSettings(); err != nil || settings["api_token"] != "dns-secret-value" {
+		t.Fatalf("DNS settings: %d fields, %v", len(settings), err)
+	}
+	if strings.Contains(cfg.RedactedJSON(), "secret-value") {
+		t.Fatal("certificate configuration unexpectedly exposed a secret value")
+	}
+}
+
+func TestValidationRejectsUnboundedSDKLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name, field string
+		change      func(*Config)
+	}{
+		{"session rate", "rate_limits", func(c *Config) { c.RateLimits.SDKSessionPerMinute = 0 }},
+		{"session burst", "rate_limits", func(c *Config) { c.RateLimits.SDKSessionBurst = 0 }},
+		{"descriptor rate", "rate_limits", func(c *Config) { c.RateLimits.SDKDescriptorPerMinute = 0 }},
+		{"descriptor burst", "rate_limits", func(c *Config) { c.RateLimits.SDKDescriptorBurst = 0 }},
+		{"search rate", "rate_limits", func(c *Config) { c.RateLimits.SearchPerMinute = 0 }},
+		{"search burst", "rate_limits", func(c *Config) { c.RateLimits.SearchBurst = 0 }},
+		{"token operations", "billing.limits.sdk", func(c *Config) { c.Billing.Limits.SDK.OperationsPerToken = 0 }},
+		{"account operations", "billing.limits.sdk", func(c *Config) { c.Billing.Limits.SDK.OperationsPerAccount = 1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Default()
+			tc.change(&c)
+			if err := c.Validate(); err == nil || !strings.Contains(err.Error(), tc.field) {
+				t.Fatal("unbounded SDK configuration accepted")
+			}
+		})
+	}
+}
+
+// The defaults: config sync takes 25 MiB per file (100 MiB and 20,000 files in all) and a
+// team audit export stops at one million rows.
+func TestDefaultScaleBounds(t *testing.T) {
+	cfg := Default()
+	if cfg.ConfigSync.MaxFileBytes != 25<<20 || cfg.ConfigSync.MaxBatchBytes != 100<<20 || cfg.ConfigSync.ManifestMaxLines != 20_000 {
+		t.Fatalf("config sync file/batch bytes, files = %d/%d, %d, want 25 MiB/100 MiB, 20000", cfg.ConfigSync.MaxFileBytes, cfg.ConfigSync.MaxBatchBytes, cfg.ConfigSync.ManifestMaxLines)
+	}
+	if cfg.Business.AuditExportMaxRows != 1_000_000 {
+		t.Fatalf("audit export cap = %d rows, want 1,000,000", cfg.Business.AuditExportMaxRows)
+	}
+}
+
+func TestBrowserLoginOriginTakesAListWithTheFirstAsPrimary(t *testing.T) {
+	cfg := Default()
+	env := map[string]string{"PAPERBOAT_BROWSER_LOGIN_ORIGIN": " https://app.example.test , https://dev.example.test,"}
+	if err := overlayEnv(&cfg, func(k string) (string, bool) { v, ok := env[k]; return v, ok }, nil); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.HTTP.BrowserLoginOrigin != "https://app.example.test" || len(cfg.HTTP.BrowserLoginExtraOrigins) != 1 || cfg.HTTP.BrowserLoginExtraOrigins[0] != "https://dev.example.test" {
+		t.Fatalf("primary %q extras %v", cfg.HTTP.BrowserLoginOrigin, cfg.HTTP.BrowserLoginExtraOrigins)
+	}
+	if got := cfg.HTTP.TrustedBrowserOrigins(); len(got) != 2 || got[0] != "https://app.example.test" || got[1] != "https://dev.example.test" {
+		t.Fatalf("trusted origins %v", got)
+	}
+	cfg.HTTP.BrowserLoginExtraOrigins = []string{"https://dev.example.test/path"}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "browser_login_origin") {
+		t.Fatalf("an extra origin with a path passed validation: %v", err)
+	}
+}
+
+// The Automatic bound is the product's 2,000,000,000 bytes: the daemon and the edge refuse a larger policy, so the
+// server refuses to publish one.
+func TestValidationRejectsAnAutomaticBoundOver2GB(t *testing.T) {
+	cfg := Default()
+	cfg.Access.FileTransfer.AutomaticMaxBatchBytes = 2_000_000_001
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "file_transfer") {
+		t.Fatalf("a bound over 2 GB validated: %v", err)
+	}
+}
+
+func TestBrowserLoginOriginMustStayOutOfTheTunnelDomain(t *testing.T) {
+	for _, origin := range []string{"https://customer.tunnel.example.test", "https://a.app.tunnel.example.test", "https://tunnel.example.test"} {
+		for _, origins := range [][]string{{origin}, {"https://app.example.test", origin}} {
+			cfg := validProductionConfig()
+			cfg.HTTP.BrowserLoginOrigin, cfg.HTTP.BrowserLoginExtraOrigins = origins[0], origins[1:]
+			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "PAPERBOAT_TUNNEL_BASE_DOMAIN") {
+				t.Fatalf("login origins %q: %v, want refusal", origins, err)
+			}
+		}
+	}
+}
+
+// Every part may have a name under any domain, but one of its own, and none that a customer's tunnel or machine could have.
+func TestEveryPartHasANameOfItsOwn(t *testing.T) {
+	parts := map[string]func(*Config, string){
+		"PAPERBOAT_PUBLIC_BASE_URL":      func(c *Config, host string) { c.HTTP.PublicBaseURL = "https://" + host },
+		"PAPERBOAT_BROWSER_LOGIN_ORIGIN": func(c *Config, host string) { c.HTTP.BrowserLoginOrigin = "https://" + host },
+		"PAPERBOAT_ADMIN_ORIGIN":         func(c *Config, host string) { c.HTTP.AdminOrigin = "https://" + host },
+		"PAPERBOAT_STORAGE_HOST":         func(c *Config, host string) { c.StorageHost = host },
+		"PAPERBOAT_ERROR_TRACKER_HOST":   func(c *Config, host string) { c.Reporting.TrackerHost = host },
+	}
+	for setting, set := range parts {
+		for host, other := range map[string]string{
+			"panel.example.org": "", "panel.tunnel.example.test": "PAPERBOAT_TUNNEL_BASE_DOMAIN", "panel.runtime.example.test": "PAPERBOAT_RUNTIME_BASE_DOMAIN",
+			"local.example.test": "PAPERBOAT_LOCAL_ACCESS_BASE_DOMAIN",
+		} {
+			cfg := validProductionConfig()
+			cfg.RuntimeBaseDomain = "runtime.example.test"
+			set(&cfg, host)
+			if err := cfg.Validate(); (err == nil) != (other == "") || err != nil && (!strings.Contains(err.Error(), setting) || !strings.Contains(err.Error(), other)) {
+				t.Errorf("%s at %s: %v", setting, host, err)
+			}
+		}
+		for second, setSecond := range parts {
+			if second == setting {
+				continue
+			}
+			cfg := validProductionConfig()
+			set(&cfg, "one.example.org")
+			setSecond(&cfg, "one.example.org")
+			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), setting) || !strings.Contains(err.Error(), second) {
+				t.Errorf("%s and %s with one name: %v", setting, second, err)
+			}
+		}
+	}
+	// The admin panel may be one of the pages people sign in on.
+	cfg := validProductionConfig()
+	cfg.HTTP.AdminOrigin, cfg.HTTP.BrowserLoginExtraOrigins = "https://panel.example.org", []string{"https://panel.example.org"}
+	if err := cfg.Validate(); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestBrowserLoginOriginMustBeWrittenAsABrowserSendsIt(t *testing.T) {
+	for _, origin := range []string{"https://App.Example.Test", "https://app.example.test:443", "https://app.example.test.", "https://APP.TUNNEL.EXAMPLE.TEST"} {
+		cfg := Default()
+		cfg.Tunnel.BaseDomain = "tunnel.example.test"
+		cfg.HTTP.BrowserLoginOrigin = origin
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "as a browser sends it") {
+			t.Fatalf("login origin %q: %v, want refusal", origin, err)
+		}
+	}
+	cfg := Default()
+	cfg.HTTP.BrowserLoginOrigin = "https://app.example.test:8443"
+	if err := cfg.Validate(); err != nil && strings.Contains(err.Error(), "browser_login_origin") {
+		t.Fatalf("a non-default port refused: %v", err)
+	}
+}
+
+// The tuning values live in Default(); the environment no longer changes them, so a stale server.env line is inert.
+func TestTuningValuesAreNotReadFromEnvironment(t *testing.T) {
+	removed := []string{
+		"PAPERBOAT_INVITATION_LIFETIME_SECONDS", "PAPERBOAT_SENTRY_LOGS_ENABLED", "PAPERBOAT_SENTRY_METRICS_ENABLED",
+		"PAPERBOAT_SENTRY_TRACES_SAMPLE_RATE", "PAPERBOAT_WORKER_STALL_TIMEOUT", "PAPERBOAT_BACKUP_DATABASE_ID",
+		"PAPERBOAT_BACKUP_MAX_AGE_SECONDS", "PAPERBOAT_BACKUP_RESTORE_MAX_AGE_SECONDS", "PAPERBOAT_NODE_MONTHLY_TRAFFIC_BYTES",
+		"PAPERBOAT_NODE_CAPACITY_LOAD_OUT_PERCENT", "PAPERBOAT_NODE_CAPACITY_LOAD_IN_PERCENT", "PAPERBOAT_DATABASE_DRIVER",
+		"PAPERBOAT_CONFIG_SYNC_HOME", "PAPERBOAT_CONFIG_SYNC_POLICY_REVISION", "PAPERBOAT_CONFIG_SYNC_WARNING_REVISION",
+		"PAPERBOAT_CONFIG_SYNC_MANIFEST_CONTRACT", "PAPERBOAT_CONFIG_SYNC_MAX_FILE_BYTES", "PAPERBOAT_CONFIG_SYNC_MAX_BATCH_BYTES",
+		"PAPERBOAT_CONFIG_SYNC_DEBOUNCE", "PAPERBOAT_CONFIG_SYNC_MIN_PUSH_INTERVAL", "PAPERBOAT_CONFIG_SYNC_MAX_DIRTY_DELAY",
+		"PAPERBOAT_CONFIG_SYNC_REMOTE_POLL_INTERVAL", "PAPERBOAT_CONFIG_SYNC_SHUTDOWN_FLUSH_TIMEOUT",
+		"PAPERBOAT_CONFIG_SYNC_SHUTDOWN_GRACE_PERIOD", "PAPERBOAT_CONFIG_SYNC_SHUTDOWN_REPORT_TIMEOUT",
+		"PAPERBOAT_CONFIG_SYNC_STALE_HEARTBEAT_AFTER", "PAPERBOAT_CONFIG_SYNC_MANIFEST_MAX_BYTES",
+		"PAPERBOAT_CONFIG_SYNC_MANIFEST_MAX_LINES", "PAPERBOAT_CONFIG_SYNC_MANIFEST_MAX_PATTERN_BYTES",
+		"PAPERBOAT_CONFIG_SYNC_RETRY_LIMIT", "PAPERBOAT_CONFIG_SYNC_SUMMARY_LIMIT", "PAPERBOAT_CLI_CLIENT_ID",
+		"PAPERBOAT_CLI_ALLOWED_SCOPES", "PAPERBOAT_CLI_DEVICE_GRANT_LIFETIME", "PAPERBOAT_CLI_ACCESS_TOKEN_LIFETIME",
+		"PAPERBOAT_CLI_REFRESH_TOKEN_LIFETIME", "PAPERBOAT_CLI_POLL_INTERVAL", "PAPERBOAT_CLI_SESSION_TOUCH_INTERVAL",
+		"PAPERBOAT_MINT_JWKS_MAX_AGE", "PAPERBOAT_MINT_PROOF_LIFETIME", "PAPERBOAT_CLI_MAX_CLIENT_LABEL_LENGTH",
+		"PAPERBOAT_CLI_NETWORK_REQUESTS_PER_MINUTE", "PAPERBOAT_CLI_GRANT_POLLS_PER_MINUTE",
+		"PAPERBOAT_CLI_ACCOUNT_ACTIONS_PER_MINUTE", "PAPERBOAT_GITHUB_OAUTH_AUTHORIZE_URL", "PAPERBOAT_GITHUB_OAUTH_TOKEN_URL",
+		"PAPERBOAT_GITHUB_OAUTH_SCOPES", "PAPERBOAT_GITHUB_CONFIG_REPO_NAME", "PAPERBOAT_GITHUB_CONFIG_REPO_BRANCH",
+		"PAPERBOAT_WORKOS_BASE_URL", "PAPERBOAT_STRIPE_BASE_URL", "PAPERBOAT_GITHUB_BASE_URL", "PAPERBOAT_MAIL_ENDPOINT", "PAPERBOAT_MAIL_RECORD_ONLY", "PAPERBOAT_RESEND_API_KEY", "PAPERBOAT_RECEIPT_EMAIL_ENDPOINT", "PAPERBOAT_RECEIPT_EMAIL_FROM", "PAPERBOAT_RECEIPT_EMAIL_TOKEN",
+		"PAPERBOAT_TUNNEL_SUBDOMAIN_PREFIX", "PAPERBOAT_BILLING_TOPUP_MAX_QUANTITY",
+		"PAPERBOAT_MANAGED_SSH_CERTIFICATE_VALIDITY_HOURS", "PAPERBOAT_USER_MACHINES_OFFLINE_AFTER_SECONDS",
+		"PAPERBOAT_USER_MACHINES_HELPER_LISTEN_PORT", "PAPERBOAT_BROWSER_SESSIONS_LOGIN_LIFETIME",
+		"PAPERBOAT_BROWSER_SESSIONS_LOGIN_ROTATE_BEFORE", "PAPERBOAT_BROWSER_SESSIONS_RESOURCE_ABSOLUTE_LIFETIME",
+		"PAPERBOAT_BROWSER_SESSIONS_RESOURCE_IDLE_LIFETIME", "PAPERBOAT_CERTIFICATES_LOCK_TTL",
+		"PAPERBOAT_CERTIFICATES_DISTRIBUTION_TIMEOUT", "PAPERBOAT_CERTIFICATES_MAX_LIFETIME", "PAPERBOAT_CERTIFICATES_ACME_TIMEOUT",
+		"PAPERBOAT_CERTIFICATES_PROPAGATION_TIMEOUT", "PAPERBOAT_CERTIFICATES_CLEANUP_TIMEOUT",
+		"PAPERBOAT_CERTIFICATES_POLL_INTERVAL", "PAPERBOAT_CERTIFICATES_RETRY_BASE", "PAPERBOAT_CERTIFICATES_RETRY_MAX",
+		"PAPERBOAT_CERTIFICATES_MAX_ATTEMPTS", "PAPERBOAT_FILE_TRANSFER_POLICY_JSON",
+		"PAPERBOAT_TERMINAL_SESSIONS_MAX_ATTEMPTS_BEFORE_ALERT", "PAPERBOAT_TERMINAL_SESSIONS_OPERATION_TIMEOUT",
+		"PAPERBOAT_TERMINAL_SESSIONS_RETRY_BACKOFF", "PAPERBOAT_TERMINAL_SESSIONS_WORKER_INTERVAL",
+		"PAPERBOAT_TUNNEL_SHARED_FILE_MAX_BYTES", "PAPERBOAT_ACCESS_CONNECT_READY_TIMEOUT",
+		"PAPERBOAT_ACCESS_CONNECT_POLL_INTERVAL", "PAPERBOAT_MAX_BODY_BYTES", "PAPERBOAT_DIAGNOSTICS_RETENTION",
+	}
+	junk := map[string]string{}
+	for _, name := range removed {
+		junk[name] = "not-a-value"
+	}
+	got, err := Load(context.Background(), LoadOptions{LookupEnv: func(k string) (string, bool) { v, ok := junk[k]; return v, ok }})
+	if err != nil {
+		t.Fatalf("a removed tuning name was still read: %v", err)
+	}
+	want, _ := Load(context.Background(), LoadOptions{LookupEnv: func(string) (string, bool) { return "", false }})
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal("a removed tuning name still changed the configuration")
+	}
+}
+
+func TestProductionRequiresReleaseBaseURL(t *testing.T) {
+	cfg := validProductionConfig()
+	cfg.ReleaseBaseURL = ""
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "PAPERBOAT_RELEASE_BASE_URL") {
+		t.Fatalf("production without a release URL: %v", err)
+	}
+}
+
+func TestProductionRefusesARuntimeDomainOverlappingTheTunnelDomain(t *testing.T) {
+	for _, overlap := range []string{"tunnel.example.test", "runtime.tunnel.example.test", "example.test"} {
+		cfg := validProductionConfig()
+		cfg.RuntimeBaseDomain = overlap
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "PAPERBOAT_RUNTIME_BASE_DOMAIN") || !strings.Contains(err.Error(), "must not overlap") {
+			t.Errorf("runtime %q: validation error = %v", overlap, err)
+		}
+	}
+	cfg := validProductionConfig()
+	cfg.RuntimeBaseDomain = "runtime.other.test"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("a runtime domain outside the tunnel domain: %v", err)
+	}
+}
+
+func TestMailSiteURLIsChecked(t *testing.T) {
+	m := TransactionalMail{InvitationLifetimeSeconds: 3600, SiteURL: "not-a-url"}
+	if err := m.Validate(); err == nil || !strings.Contains(err.Error(), "site_url") {
+		t.Fatalf("a site URL that is no HTTPS origin was accepted: %v", err)
+	}
+	m.SiteURL = "https://site.example.test"
+	if err := m.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The internal address of the server's S3 carries plain HTTP, so only this machine or its private network.
+func TestDiagnosticsInternalAddressIsLoopbackOrPrivate(t *testing.T) {
+	for address, ok := range map[string]bool{
+		"127.0.0.1:3900": true, "[::1]:3900": true, "10.1.2.3:3900": true, "[fd00::2]:3900": true,
+		"203.0.113.7:3900": false, "": false, "127.0.0.1": false, "127.0.0.1:0": false, "localhost:3900": false, "0.0.0.0:3900": false, "http://127.0.0.1:3900": false,
+	} {
+		cfg := validProductionConfig()
+		cfg.Diagnostics.ObjectInternalAddress = address
+		err := cfg.Validate()
+		refused := err != nil && strings.Contains(err.Error(), "object_internal_address")
+		if refused == ok {
+			t.Errorf("%q: refused %v (%v)", address, refused, err)
+		}
+	}
+}

@@ -1,0 +1,103 @@
+package peeridentity
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/paperboat-oss/paperboat/server/internal/audit"
+	"github.com/paperboat-oss/paperboat/server/internal/config"
+	"github.com/paperboat-oss/paperboat/server/internal/db"
+	wire "github.com/paperboat-oss/paperboat/shared/peeridentity"
+)
+
+// Every machine stores the account trust set, one key per active endpoint, and the set must not outgrow what clients
+// store. A session counts only while it can refresh, rotation does not add keys, and an ended session does not count.
+func TestTransportKeysCountOnlySessionsThatCanStillRefresh(t *testing.T) {
+	dsn := os.Getenv("PAPERBOAT_TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("set PAPERBOAT_TEST_DATABASE_DSN to run peer identity repository integration tests")
+	}
+	if err := db.ValidateIsolatedTestDSN(dsn, os.Getenv("PAPERBOAT_DATABASE_DSN")); err != nil {
+		t.Fatal(err)
+	}
+	store, err := db.Open(config.Database{Driver: "postgres", DSN: dsn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	if err := db.Migrate(ctx, store); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	suffix := strings.ToLower(t.Name()) + strconv.FormatInt(time.Now().UnixNano(), 10)
+	userID, removedMachineID := "peer_trust_user_"+suffix, "peer_trust_removed_"+suffix
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := store.SQL().ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO paperboat.users (id,workos_subject,primary_email,status) VALUES ($1,$2,$3,'active')`, userID, "workos_"+userID, userID+"@example.test")
+	exec(`INSERT INTO paperboat.user_machines (id,user_id,environment_id,platform,architecture,workspace_root,state,online,public_identity_key) VALUES ($1,$2,$3,'linux','amd64','/home/test','disconnected',false,$4)`, removedMachineID, userID, "env_"+suffix, "identity_"+suffix)
+	repository, err := NewSQLRepository(store, audit.NewWriter(store))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyOf := map[string]string{}
+	session := func(name string, machineID any, refreshExpiries ...time.Duration) {
+		t.Helper()
+		id := "peer_trust_" + name + "_" + suffix
+		exec(`INSERT INTO paperboat.cli_client_sessions (id,user_id,client_id,client_label,device_type,os,scopes,state,created_at,approved_at,user_machine_id) VALUES ($1,$2,$3,$4,'desktop','linux',ARRAY['machines:connect'],'active',$5,$5,$6)`, id, userID, "client_"+id, name, now.Add(-time.Hour), machineID)
+		for index, expiry := range refreshExpiries {
+			state := "active"
+			if index < len(refreshExpiries)-1 {
+				state = "rotated"
+			}
+			exec(`INSERT INTO paperboat.cli_refresh_tokens (token_hash,cli_client_session_id,state,expires_at,created_at) VALUES ($1,$2,$3,$4,$5)`, "hash_"+id+"_"+state+string(rune('a'+index)), id, state, now.Add(expiry), now.Add(-time.Hour))
+		}
+		public, private, _ := ed25519.GenerateKey(nil)
+		raw := signedFixture(t, private, userID, wire.RoleCLI, id, 1, 1, now.Add(-time.Minute), now.Add(time.Hour))
+		certificate, err := wire.Verify(raw, public, wire.Expected{AccountID: userID, Role: wire.RoleCLI, EndpointID: id, Generation: 1, Serial: 1}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fingerprint := sha256.Sum256(public)
+		certificate.KeyID, certificate.RootFingerprint = keyIDForFingerprint(fingerprint), fingerprint
+		if _, err := repository.BootstrapFresh(ctx, "operation_trust_"+id, userID, id, public, certificate, now); err != nil {
+			t.Fatal(err)
+		}
+		keyOf[name] = certificate.KeyID
+	}
+	day := 24 * time.Hour
+	session("live", nil, 30*day)
+	session("rotated", nil, -day, 29*day)
+	session("idle", nil, -day)
+	session("removed_pairing", removedMachineID, 30*day)
+	expect := func(step string, names ...string) {
+		t.Helper()
+		root, err := repository.ResolveTransportKeys(ctx, userID, now)
+		got := map[string]bool{}
+		for _, key := range root.Keys {
+			got[key.KeyID] = true
+		}
+		if err != nil || len(root.Keys) != len(names) {
+			t.Fatalf("%s: %d keys, want %v: err=%v", step, len(root.Keys), names, err)
+		}
+		for _, name := range names {
+			if !got[keyOf[name]] {
+				t.Fatalf("%s: %s missing from %d keys", step, name, len(root.Keys))
+			}
+		}
+	}
+	expect("before the machine's session ended", "live", "rotated", "removed_pairing")
+
+	exec(`UPDATE paperboat.cli_client_sessions SET state='revoked',revoked_at=$2,revocation_reason='machine_removed' WHERE id=$1`, "peer_trust_removed_pairing_"+suffix, now)
+	expect("after the machine's session ended", "live", "rotated")
+}

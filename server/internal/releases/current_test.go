@@ -1,0 +1,389 @@
+package releases
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"github.com/paperboat-oss/paperboat/shared/releaseindex"
+	"github.com/paperboat-oss/paperboat/shared/releasepolicy"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const testRepository = "example/paperboat-cli"
+const testVersion = "2026.08.25.1"
+
+func testCurrent() Current {
+	current := Current{Schema: CurrentSchemaV1, Version: testVersion, Repository: testRepository, Assets: map[string]Asset{}}
+	for _, target := range []struct{ platform, architecture, format string }{{"darwin", "arm64", "macho"}, {"linux", "amd64", "elf"}, {"linux", "arm64", "elf"}, {"windows", "amd64", "pe"}, {"windows", "arm64", "pe"}} {
+		name := "pb-" + target.platform + "-" + target.architecture
+		if target.platform == "windows" {
+			name += ".exe"
+		}
+		body := []byte(name + " bytes")
+		digest := sha256.Sum256(body)
+		current.Assets[name] = Asset{Version: testVersion, Platform: target.platform, Architecture: target.architecture, Format: target.format, URL: "https://github.com/" + testRepository + "/releases/download/" + testVersion + "/" + name, SHA256: hex.EncodeToString(digest[:]), Length: int64(len(body))}
+	}
+	return current
+}
+
+func testAssetName(asset Asset) string {
+	name := "pb-" + asset.Platform + "-" + asset.Architecture
+	if asset.Platform == "windows" {
+		name += ".exe"
+	}
+	return name
+}
+
+func TestReadCurrent(t *testing.T) {
+	directory := t.TempDir()
+	writeReadyBundle(t, directory, false)
+	current, err := ReadCurrent(directory)
+	if err != nil || current.Version != testVersion || len(current.Assets) != 5 {
+		t.Fatalf("current = %#v, %v", current, err)
+	}
+}
+
+// A release signed only into the next channel is not the server's current release: next/… targets are ignored.
+func TestReadCurrentIgnoresNextChannel(t *testing.T) {
+	directory := t.TempDir()
+	writeReadyBundle(t, directory, false)
+	editTargets(t, directory, func(targets map[string]any) {
+		for name, target := range targets {
+			targets["next/"+name] = target
+		}
+	})
+	current, err := ReadCurrent(directory)
+	if err != nil || current.Version != testVersion || len(current.Assets) != 5 {
+		t.Fatalf("current = %#v, %v", current, err)
+	}
+}
+
+func TestReadCurrentFilesystemFailurePreservesCauseWithoutPath(t *testing.T) {
+	directory := t.TempDir()
+	if err := os.WriteFile(filepath.Join(directory, "tuf"), []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := ReadCurrent(directory)
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) || pathErr.Path != filepath.Join(directory, "tuf", "metadata", "targets.json") {
+		t.Fatalf("filesystem cause was lost: %#v, %v", pathErr, err)
+	}
+	if strings.Contains(err.Error(), directory) {
+		t.Fatalf("private release directory escaped in error: %q", err.Error())
+	}
+	if err := os.Remove(filepath.Join(directory, "tuf")); err != nil {
+		t.Fatal(err)
+	}
+	writeReadyBundle(t, directory, false)
+	current, err := ReadCurrent(directory)
+	if err != nil || current.Version != testVersion {
+		t.Fatalf("valid bundle did not recover after filesystem failure: version=%q err=%v", current.Version, err)
+	}
+}
+
+func TestCurrentRejectsNonCanonicalGitHubCoordinates(t *testing.T) {
+	cases := []struct {
+		name string
+		edit func(*Current)
+	}{
+		{name: "repository punctuation", edit: func(current *Current) {
+			current.Repository = "example owner/paperboat-cli"
+		}},
+		{name: "repository port", edit: func(current *Current) {
+			asset := current.Assets["pb-linux-amd64"]
+			asset.URL = "https://github.com:443/example/paperboat-cli/releases/download/" + current.Version + "/pb-linux-amd64"
+			current.Assets["pb-linux-amd64"] = asset
+		}},
+		{name: "escaped URL", edit: func(current *Current) {
+			asset := current.Assets["pb-linux-amd64"]
+			asset.URL = strings.Replace(asset.URL, "pb-linux-amd64", "pb-linux%2Dam"+"d64", 1)
+			current.Assets["pb-linux-amd64"] = asset
+		}},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			current := testCurrent()
+			test.edit(&current)
+			if err := current.Validate(); err == nil {
+				t.Fatal("non-canonical release coordinates were accepted")
+			}
+		})
+	}
+}
+
+func TestReadCurrentRejectsUnknownFieldsAndSymlink(t *testing.T) {
+	directory := t.TempDir()
+	writeReadyBundle(t, directory, false)
+	body, err := os.ReadFile(filepath.Join(directory, "tuf", "metadata", "targets.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(directory, "target.json")
+	if err := os.WriteFile(target, append(body[:len(body)-1], []byte(`,"extra":true}`)...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(directory, "tuf", "metadata", "targets.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(directory, "tuf", "metadata", "targets.json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadCurrent(directory); err == nil {
+		t.Fatal("expected invalid current manifest")
+	}
+}
+
+func TestReadCurrentRejectsMissingBundle(t *testing.T) {
+	directory := t.TempDir()
+	if _, err := ReadCurrent(directory); err == nil {
+		t.Fatal("expected incomplete bundle rejection")
+	}
+}
+
+func TestReadCurrentRejectsIncompleteReleaseIndex(t *testing.T) {
+	for _, field := range []string{"manifest_sha256", "deployment_plan_sha256", "deployment_plan"} {
+		t.Run(field, func(t *testing.T) {
+			directory := t.TempDir()
+			writeReadyBundle(t, directory, false)
+			path := filepath.Join(directory, "tuf", "metadata", "targets.json")
+			body, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var document map[string]any
+			if err := json.Unmarshal(body, &document); err != nil {
+				t.Fatal(err)
+			}
+			signed, ok := document["signed"].(map[string]any)
+			if !ok {
+				t.Fatal("targets metadata has no signed envelope")
+			}
+			targets, ok := signed["targets"].(map[string]any)
+			if !ok {
+				t.Fatal("targets metadata has no targets")
+			}
+			target, ok := targets["pb-linux-arm64"].(map[string]any)
+			if !ok {
+				t.Fatal("targets metadata has no linux arm64 target")
+			}
+			custom, ok := target["custom"].(map[string]any)
+			if !ok {
+				t.Fatal("target metadata has no custom envelope")
+			}
+			index, ok := custom["release_index"].(map[string]any)
+			if !ok {
+				t.Fatal("target metadata has no release index")
+			}
+			delete(index, field)
+			body, err = json.Marshal(document)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, body, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ReadCurrent(directory); err == nil {
+				t.Fatalf("release reader accepted release index missing %s", field)
+			}
+			index[field] = nil
+			body, err = json.Marshal(document)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, body, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ReadCurrent(directory); err == nil {
+				t.Fatalf("release reader accepted release index with null %s", field)
+			}
+		})
+	}
+}
+
+func TestReadCurrentRejectsDeploymentPlanDigestMismatch(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		edit func(map[string]any)
+	}{
+		{name: "digest", edit: func(index map[string]any) {
+			index["deployment_plan_sha256"] = strings.Repeat("b", sha256.Size*2)
+		}},
+		{name: "plan", edit: func(index map[string]any) {
+			plan := index["deployment_plan"].(map[string]any)
+			plan["rollout_state"] = "paused"
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			directory := t.TempDir()
+			writeReadyBundle(t, directory, false)
+			path := filepath.Join(directory, "tuf", "metadata", "targets.json")
+			body, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var document map[string]any
+			if err := json.Unmarshal(body, &document); err != nil {
+				t.Fatal(err)
+			}
+			signed := document["signed"].(map[string]any)
+			targets := signed["targets"].(map[string]any)
+			target := targets["pb-linux-arm64"].(map[string]any)
+			custom := target["custom"].(map[string]any)
+			index := custom["release_index"].(map[string]any)
+			test.edit(index)
+			body, err = json.Marshal(document)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, body, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ReadCurrent(directory); err == nil {
+				t.Fatalf("release reader accepted deployment plan %s mismatch", test.name)
+			}
+		})
+	}
+}
+
+func TestReadCurrentRejectsDarwinAMD64Target(t *testing.T) {
+	directory := t.TempDir()
+	writeReadyBundle(t, directory, false)
+	if _, err := ReadCurrent(directory); err != nil {
+		t.Fatalf("supported release bundle was rejected: %v", err)
+	}
+	editTargets(t, directory, func(targets map[string]any) { targets["pb-darwin-amd64"] = targets["pb-darwin-arm64"] })
+	if _, err := ReadCurrent(directory); err == nil {
+		t.Fatal("release bundle containing darwin amd64 was accepted")
+	}
+}
+
+func TestReadCurrentRequiresEveryLaunchAsset(t *testing.T) {
+	for _, name := range []string{"pb-linux-amd64", "pb-linux-arm64", "pb-darwin-arm64"} {
+		t.Run(name, func(t *testing.T) {
+			directory := t.TempDir()
+			writeReadyBundle(t, directory, false)
+			editTargets(t, directory, func(targets map[string]any) { delete(targets, name) })
+			if _, err := ReadCurrent(directory); err == nil {
+				t.Fatal("release missing a launch asset was accepted")
+			}
+		})
+	}
+	t.Run("extra_platform", func(t *testing.T) {
+		directory := t.TempDir()
+		writeReadyBundle(t, directory, false)
+		editTargets(t, directory, func(targets map[string]any) { targets["pb-freebsd-amd64"] = targets["pb-linux-amd64"] })
+		if _, err := ReadCurrent(directory); err == nil {
+			t.Fatal("release with an unsupported asset was accepted")
+		}
+	})
+}
+
+func editTargets(t *testing.T, directory string, edit func(map[string]any)) {
+	t.Helper()
+	path := filepath.Join(directory, "tuf", "metadata", "targets.json")
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document map[string]any
+	if err := json.Unmarshal(body, &document); err != nil {
+		t.Fatal(err)
+	}
+	targets := document["signed"].(map[string]any)["targets"].(map[string]any)
+	edit(targets)
+	body, err = json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeReadyBundle(t *testing.T, directory string, _ bool) {
+	t.Helper()
+	current := testCurrent()
+	for _, relative := range []string{"install", "windows", "tuf/metadata/root.json", "tuf/metadata/timestamp.json", "tuf/metadata/snapshot.json", "tuf/metadata/targets.json"} {
+		path := filepath.Join(directory, filepath.FromSlash(relative))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("metadata"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assets := map[string]any{}
+	for name, asset := range current.Assets {
+		index := testPublishedReleaseIndex(asset, time.Now().UTC())
+		assets[name] = map[string]any{
+			"length": asset.Length,
+			"hashes": map[string]string{"sha256": asset.SHA256},
+			"custom": map[string]any{
+				"schema": "paperboat.tuf-asset/v1", "kind": "github-release-asset", "version": current.Version,
+				"platform": asset.Platform, "architecture": asset.Architecture, "format": asset.Format,
+				"asset_name": name, "repository": current.Repository, "url": asset.URL, "sha256": asset.SHA256, "length": asset.Length,
+				"release_index": index,
+			},
+		}
+	}
+	metadata, err := json.Marshal(map[string]any{"signed": map[string]any{"targets": assets}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(directory, "tuf", "metadata", "targets.json"), metadata, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(directory, "tuf", "targets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func testPublishedReleaseIndex(asset Asset, now time.Time) publishedReleaseIndex {
+	manifest := strings.Repeat("a", sha256.Size*2)
+	targets := []releasepolicy.PlatformTarget{}
+	for _, target := range supportedPlatformArchitectures {
+		targets = append(targets, releasepolicy.PlatformTarget{Platform: target.platform, Architecture: target.architecture})
+	}
+	plan, err := releasepolicy.Default(testVersion, manifest, 1, "routine", "test-seed", targets)
+	if err != nil {
+		panic(err)
+	}
+	planDigest, err := plan.PlanSHA256()
+	if err != nil {
+		panic(err)
+	}
+	index := publishedReleaseIndex{
+		Schema: "paperboat.release-index/v1", ReleaseID: "rel_" + testVersion, Version: testVersion, Channel: "stable", Severity: "routine", CreatedAt: now.Add(-time.Minute),
+		Platform: asset.Platform, Architecture: asset.Architecture, BinaryFormat: asset.Format,
+		Targets:     []releaseindex.Target{{Component: "pb", TargetPath: testAssetName(asset), AssetName: testAssetName(asset), Repository: testRepository, DownloadURL: asset.URL, SHA256: asset.SHA256, Length: asset.Length, Platform: asset.Platform, Architecture: asset.Architecture, BinaryFormat: asset.Format}},
+		HostdAPIMin: 1, HostdAPIMax: 2, RuntimeAPIMin: 1, RuntimeAPIMax: 2, RolloutPolicyRevision: 1, ManifestSHA256: manifest,
+		DeploymentPlanSHA256: planDigest, DeploymentPlan: &plan,
+	}
+	if asset.Platform == "windows" {
+		index.Stability = "stable"
+		index.NativeTested = true
+		index.TestedWindowsBuilds = []string{"22631"}
+		index.OpenSSHPackageID = "Microsoft.OpenSSH.Preview"
+		index.OpenSSHApprovedVersion = "10.0.0.0"
+	}
+	return index
+}
+
+func TestSupportedPlatformArchitectureMatchesReleaseMatrix(t *testing.T) {
+	supported := map[string]bool{
+		"darwin/arm64": true, "linux/amd64": true, "linux/arm64": true, "windows/amd64": true, "windows/arm64": true,
+	}
+	for _, platform := range []string{"darwin", "linux", "windows", "freebsd"} {
+		for _, architecture := range []string{"amd64", "arm64", "386"} {
+			key := platform + "/" + architecture
+			if got := SupportedPlatformArchitecture(platform, architecture); got != supported[key] {
+				t.Fatalf("SupportedPlatformArchitecture(%q, %q) = %v, want %v", platform, architecture, got, supported[key])
+			}
+		}
+	}
+}

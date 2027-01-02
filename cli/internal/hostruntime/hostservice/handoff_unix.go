@@ -1,0 +1,40 @@
+//go:build darwin || linux
+
+package hostservice
+
+import (
+	"net"
+	"os"
+	"syscall"
+)
+
+// NewChannel returns paperboatd's end and the end to pass to the host child as ExtraFiles[0]
+// (descriptor 3). Both are close-on-exec here; exec.Cmd clears the flag on the child's copy. The child
+// writes "ready\n" once it serves and exits when the pipe reads EOF. Root work it needs (keep-awake)
+// goes over the admin socket (adminapi.OpKeepAwake).
+func NewChannel() (parent *net.UnixConn, child *os.File, err error) {
+	fds, err := socketpair()
+	if err != nil {
+		return nil, nil, err
+	}
+	parentFile := os.NewFile(uintptr(fds[0]), "paperboatd-channel")
+	defer parentFile.Close()
+	connection, err := net.FileConn(parentFile)
+	if err != nil {
+		syscall.Close(fds[1])
+		return nil, nil, err
+	}
+	return connection.(*net.UnixConn), os.NewFile(uintptr(fds[1]), "paperboatd-channel-child"), nil
+}
+
+func socketpair() ([2]int, error) {
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		return fds, err
+	}
+	syscall.CloseOnExec(fds[0])
+	syscall.CloseOnExec(fds[1])
+	return fds, nil
+}

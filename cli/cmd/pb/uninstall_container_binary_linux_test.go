@@ -1,0 +1,28 @@
+//go:build linux
+
+package main
+
+import (
+	"os"
+	"strings"
+	"testing"
+)
+
+// A non-root uninstall in a container must check for root's /usr/local/bin/pb before reporting success;
+// ForegroundBinaryLeft's own test covers what it finds.
+func TestUninstallFailsOverTheContainersRootBinary(t *testing.T) {
+	source, err := os.ReadFile("uninstall_command.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(source)
+	check := strings.Index(text, "hostruntimecmd.ForegroundBinaryLeft()")
+	success := strings.Index(text, "platformUninstallSuccessMessage()")
+	jsonSuccess := strings.Index(text, "uninstallJSONResult(hostname")
+	if check < 0 || success < 0 || jsonSuccess < 0 || check > success || check > jsonSuccess {
+		t.Fatal("uninstall no longer checks for the container's root-owned pb before reporting success")
+	}
+	if got := (uninstallCleanupError{err: uninstallStepFailure{name: uninstallSystemRuntimeStep, err: &os.PathError{Op: "remove", Path: "/usr/local/bin/pb", Err: os.ErrPermission}}}).Error(); !strings.Contains(got, "/usr/local/bin/pb") || !strings.Contains(got, "Run `pb uninstall`") {
+		t.Fatalf("message does not name the binary and the retry: %q", got)
+	}
+}

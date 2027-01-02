@@ -1,0 +1,45 @@
+import { Suspense } from "react"
+import { AnalyticsPageviews } from "@/components/analytics-pageviews"
+import { PresenceWatch } from "@/components/presence-watch"
+import { AnnouncementBanner } from "@/components/announcement-banner"
+import { AppSidebar } from "@/components/app-sidebar"
+import { ActiveNavigation, Navigation } from "@/components/navigation"
+import { QuotaBanner } from "@/components/quota-banner"
+import { SidebarInset, SidebarProvider } from "@/components/sidebar"
+import { UserMenu } from "@/components/user-menu"
+import { ServerMaintenance, WithSession } from "@/components/with-session"
+import { WorkspacePage } from "@/components/workspace-page"
+
+export default function ConsoleLayout({ children }: LayoutProps<"/">) {
+  return (
+    <SidebarProvider>
+      <AppSidebar
+        navigation={
+          // The active item depends on the URL, which streams in after the static shell.
+          <Suspense fallback={<Navigation pathname={null} />}>
+            <ActiveNavigation />
+          </Suspense>
+        }
+        userMenu={
+          <WithSession>
+            <UserMenu />
+          </WithSession>
+        }
+      />
+      <SidebarInset className="min-w-0">
+        <Suspense>
+          <ServerMaintenance />
+        </Suspense>
+        <Suspense>
+          <AnalyticsPageviews />
+          <PresenceWatch />
+        </Suspense>
+        <WithSession>
+          <QuotaBanner />
+          <AnnouncementBanner />
+          <WorkspacePage>{children}</WorkspacePage>
+        </WithSession>
+      </SidebarInset>
+    </SidebarProvider>
+  )
+}

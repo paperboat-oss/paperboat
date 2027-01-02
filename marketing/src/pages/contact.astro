@@ -1,0 +1,97 @@
+---
+/** Contact: one address for people, and the right place for each other kind of message. */
+import "../styles/front.css"
+import Page from "../layouts/Page.astro"
+import Top from "../components/front/Top.astro"
+import { breadcrumbSchema } from "../schema"
+import { company } from "../legal-data"
+import { docsUrl, linkTarget, sourceUrl } from "../site"
+
+const mail = `mailto:${company.contactEmail}`
+const routes = [
+  {
+    title: "General questions",
+    body: "Questions about Paperboat, plans or teams. Your email reaches the people who build it.",
+    links: [{ href: mail, label: company.contactEmail }],
+  },
+  {
+    title: "Help with Paperboat",
+    body: "Start with the docs. If something is broken, open an issue on GitHub so others can find the answer too.",
+    links: [
+      { href: docsUrl, label: "Docs" },
+      { href: `${sourceUrl}/issues`, label: "GitHub issues" },
+    ],
+  },
+  {
+    title: "Security issues",
+    body: "Report a vulnerability privately through a GitHub security advisory. Please don't open a public issue.",
+    links: [
+      { href: `${sourceUrl}/security/advisories/new`, label: "Report privately" },
+      { href: "/security/", label: "How Paperboat is secured" },
+    ],
+  },
+  {
+    title: "Abuse",
+    body: "Tell us about a Paperboat link or tunnel that hosts malware, phishing or anything else that breaks our rules.",
+    links: [{ href: "/report-abuse/", label: "Report abuse" }],
+  },
+  {
+    title: "Privacy and legal",
+    body: "Questions about your data, our policies or a legal notice.",
+    links: [{ href: mail, label: company.contactEmail }],
+  },
+  {
+    title: "Press",
+    body: "Logos, colours and how to write the name are on the brand page. For anything else, email us.",
+    links: [{ href: "/brand/", label: "Brand" }],
+  },
+]
+---
+
+<Page
+  title="Contact us | Paperboat"
+  description="How to reach the people behind Paperboat, and where to send support, security, abuse and press questions."
+  schema={[breadcrumbSchema(Astro.site, [["Contact", "/contact/"]])]}
+>
+  <div class="front">
+    <Top title="Contact us">
+      <p>Write to <a href={mail}>{company.contactEmail}</a>, or go straight to the right place.</p>
+    </Top>
+
+    <section aria-label="Where to write">
+      <div class="sheet">
+        <div class="cells three flush">
+          {routes.map((route) => <div>
+            <h2>{route.title}</h2>
+            <p>{route.body}</p>
+            <p class="links">
+              {route.links.map((link) => <a href={link.href} {...linkTarget(link.href)}>{link.label}</a>)}
+            </p>
+          </div>)}
+        </div>
+      </div>
+    </section>
+  </div>
+</Page>
+
+<style>
+  .cells h2 {
+    font-size: var(--text-card);
+    line-height: 1.3;
+    letter-spacing: -0.012em;
+  }
+
+  .cells > div {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .cells .links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 20px;
+    margin-top: auto;
+    padding-top: 18px;
+    color: var(--ink);
+  }
+</style>

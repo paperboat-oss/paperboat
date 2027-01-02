@@ -1,0 +1,83 @@
+package tunnelstore
+
+import (
+	"context"
+	"errors"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/paperboat-oss/paperboat/server/internal/accessrights"
+	"github.com/paperboat-oss/paperboat/server/internal/workspace"
+)
+
+// AccessPeople is the choice of a list of people; the other choices are the access modes.
+const AccessPeople = "people"
+
+// AccessRight is what an account may do about who can open a tunnel (accessrights), whether the tunnel is its own on its own
+// machine, the team that owns the tunnel, and whether a rule lets it open the tunnel to everyone there. A tunnel that does not exist is
+// accessrights.ErrNoRight.
+func AccessRight(ctx context.Context, q workspaceQuerier, actor, tunnel string, person bool) (right accessrights.Right, own bool, team string, public bool, err error) {
+	resource := accessrights.Resource{Kind: "tunnel", ID: tunnel, Action: "tunnel_manage"}
+	err = q.QueryRow(ctx, `SELECT account_id,created_by_host_id,coalesce(owner_team_id,''),paperboat.tunnel_public_allowed($2,owner_team_id,created_by_host_id) FROM paperboat.tunnels WHERE id=$1`, tunnel, actor).
+		Scan(&resource.Owner, &resource.Machine, &team, &public)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return right, false, "", false, accessrights.ErrNoRight
+	}
+	if err != nil {
+		return right, false, "", false, err
+	}
+	right, err = accessrights.Of(ctx, q, actor, resource, person)
+	return right, right.Team == "" && actor == resource.Owner && actor == right.MachineOwner, team, public, err
+}
+
+// AccessChoices is what an account may change a tunnel's access to (access modes and AccessPeople, which covers access
+// keys). Whoever manages a tunnel can close it. A team's machine opens to its team and to anyone unless a rule denies it;
+// on a personal machine only the maker's own tunnel opens to more. notTeam says why "team" is left out (teamRefusal).
+func AccessChoices(ctx context.Context, q workspaceQuerier, actor, tunnel string, person bool) (choices []string, notTeam, err error) {
+	right, own, team, public, err := AccessRight(ctx, q, actor, tunnel, person)
+	if errors.Is(err, accessrights.ErrNoRight) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	toTeam := own || right.Manages && right.Change && right.Team == team
+	if toTeam && team != "" {
+		if notTeam, err = teamRefusal(ctx, q, actor, team); err != nil {
+			return nil, nil, err
+		}
+	}
+	for _, choice := range []struct {
+		name    string
+		allowed bool
+	}{
+		{"private", right.Team == "" || right.Manages},
+		{AccessPeople, right.Change},
+		{"team", toTeam && notTeam == nil},
+		{"public", toTeam && public},
+	} {
+		if choice.allowed {
+			choices = append(choices, choice.name)
+		}
+	}
+	return choices, notTeam, nil
+}
+
+// teamRefusal is why actor cannot open a tunnel to the team that owns it: they are not in it, their single sign-on there is
+// due, or it does not pay.
+func teamRefusal(ctx context.Context, q workspaceQuerier, actor, team string) (refusal, err error) {
+	var member, signedOn, paid bool
+	if err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM paperboat.teams t JOIN paperboat.team_members m ON m.team_id=t.team_id AND m.account_id=$2 AND m.active
+ JOIN paperboat.users u ON u.id=m.account_id AND u.status='active' WHERE t.team_id=$1 AND t.deleted_at IS NULL AND NOT t.suspended),
+ paperboat.team_member_sso_ok($1,$2), paperboat.team_paid_entitled($1)`, team, actor).Scan(&member, &signedOn, &paid); err != nil {
+		return nil, err
+	}
+	switch {
+	case !member:
+		return workspace.ErrForbidden, nil
+	case !signedOn:
+		return workspace.ErrSSORequired, nil
+	case !paid:
+		return ErrTeamSubscriptionRequired, nil
+	}
+	return nil, nil
+}

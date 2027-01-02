@@ -1,0 +1,533 @@
+package usermachines
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"slices"
+	"strings"
+
+	"github.com/paperboat-oss/paperboat/server/internal/access"
+	"github.com/paperboat-oss/paperboat/server/internal/admission"
+	"github.com/paperboat-oss/paperboat/server/internal/auth"
+	"github.com/paperboat-oss/paperboat/server/internal/db"
+	"github.com/paperboat-oss/paperboat/server/internal/db/dbsqlc"
+	"github.com/paperboat-oss/paperboat/server/internal/machineaccess"
+	"github.com/paperboat-oss/paperboat/server/internal/mint"
+	"github.com/paperboat-oss/paperboat/server/internal/teaminbox"
+	"github.com/paperboat-oss/paperboat/server/internal/teams"
+	"github.com/paperboat-oss/paperboat/server/internal/workspace"
+	"github.com/paperboat-oss/paperboat/shared/terminalprotocol"
+)
+
+func (s *Service) fileTransferDescriptor(ctx context.Context, userID, sourceMachineID, destinationMachineID, cliClientSessionID, sessionID, requestID, manifestDigest string, intent TransferIntent) (FileTransferDescriptor, error) {
+	return s.issueFileTransferDescriptor(ctx, userID, sourceMachineID, destinationMachineID, cliClientSessionID, sessionID, requestID, manifestDigest, intent, fileTransferOperationID(ctx, sessionID, requestID))
+}
+
+// PrepareFileTransferDescriptor mints a descriptor for a send the
+// POST /v1/sends/prepare handler already resolved and inbox-approved. Its
+// checks, single Consume and single SDK audit are the descriptor route's:
+// callers must not duplicate them.
+func (s *Service) PrepareFileTransferDescriptor(ctx context.Context, userID, sourceMachineID, destinationMachineID, cliClientSessionID, sessionID, requestID, manifestDigest string, intent TransferIntent) (FileTransferDescriptor, error) {
+	return s.issueFileTransferDescriptor(ctx, userID, sourceMachineID, destinationMachineID, cliClientSessionID, sessionID, requestID, manifestDigest, intent, fileTransferOperationID(ctx, sessionID, requestID))
+}
+
+// fileTransferOperationID binds the SDK audit to the inbox request when the
+// descriptor serves one, else to the terminal session or a fresh operation.
+func fileTransferOperationID(ctx context.Context, sessionID, requestID string) string {
+	operationID := sessionID
+	if _, token := auth.SDKSessionFromContext(ctx); token {
+		operationID = newID("operation")
+	}
+	if requestID != "" {
+		operationID = requestID
+	}
+	return operationID
+}
+
+// issueFileTransferDescriptor is the single place that checks authority,
+// consumes an approved Team Inbox request and mints the credential, so the
+// descriptor route and the sends/prepare handler cannot Consume or audit
+// twice. The audit records the passed operationID exactly once.
+func (s *Service) issueFileTransferDescriptor(ctx context.Context, userID, sourceMachineID, destinationMachineID, cliClientSessionID, sessionID, requestID, manifestDigest string, intent TransferIntent, operationID string) (descriptor FileTransferDescriptor, returnErr error) {
+	defer func() {
+		auditErr := s.recordSDKAuthorization(ctx, userID, cliClientSessionID, destinationMachineID, operationID, "files", returnErr)
+		if auditErr != nil {
+			if returnErr == nil {
+				descriptor = FileTransferDescriptor{}
+			}
+			returnErr = errors.Join(returnErr, auditErr)
+		}
+	}()
+
+	if destinationMachineID == "" || cliClientSessionID == "" || s.controlSigner == nil {
+		return FileTransferDescriptor{}, ErrNotFound
+	}
+	if err := s.checkTransferIntent(intent); err != nil {
+		return FileTransferDescriptor{}, err
+	}
+	if err := s.descriptorSourceAllowed(ctx, userID, sourceMachineID, cliClientSessionID, destinationMachineID, "files"); err != nil {
+		return FileTransferDescriptor{}, err
+	}
+	_, tokenSource := auth.SDKSessionFromContext(ctx)
+	if tokenSource && (sessionID != "" || intent.Direction != "" && intent.Direction != "send") {
+		return FileTransferDescriptor{}, ErrInvalidTransferIntent
+	}
+	if sessionID != "" {
+		owned, err := s.db.Queries().UserOwnsTerminalSession(ctx, dbsqlc.UserOwnsTerminalSessionParams{SessionID: sessionID, UserID: userID})
+		if err != nil {
+			return FileTransferDescriptor{}, err
+		}
+		if !owned {
+			return FileTransferDescriptor{}, ErrTerminalSessionNotFound
+		}
+	}
+	destination, err := s.machineForCapability(ctx, s.db.Queries(), dbsqlc.GetUserMachineForCapabilityParams{ID: destinationMachineID, UserID: userID, Capability: "files"})
+	if errors.Is(err, sql.ErrNoRows) {
+		return FileTransferDescriptor{}, ErrNotFound
+	}
+	if err != nil {
+		return FileTransferDescriptor{}, err
+	}
+	// Gone for good answers before offline: a running send waits through machine_offline but stops at once on not found.
+	if destination.State == "revoked" || destination.State == "disconnected" || destination.State == "deleted" {
+		return FileTransferDescriptor{}, ErrNotFound
+	}
+	requiresReceive := sessionID == "" || sourceMachineID == destinationMachineID
+	if requiresReceive && !slices.Contains(destination.ConfiguredCapabilities, "file_receive") {
+		return FileTransferDescriptor{}, ErrMachineCapabilityUnavailable
+	}
+	if requiresReceive && (!destination.Online || !slices.Contains(destination.ObservedCapabilities, "file_receive")) {
+		return FileTransferDescriptor{}, ErrMachineOffline
+	}
+	if sourceMachineID == destinationMachineID && (destination.State != "online" || destination.SeatState != "occupied") {
+		return FileTransferDescriptor{}, ErrMachineOffline
+	}
+	var acceptedRequest *teaminbox.Request
+	// A team's machine takes files from whoever the team gives them (machineForCapability above); a person approves for their own.
+	if !destination.OwnerTeamID.Valid && destination.UserID != userID {
+		if s.teamInbox == nil || requestID == "" || manifestDigest == "" {
+			return FileTransferDescriptor{}, teaminbox.ErrPending
+		}
+		accepted, acceptErr := s.teamInbox.Consume(ctx, userID, requestID, manifestDigest)
+		if acceptErr != nil {
+			return FileTransferDescriptor{}, acceptErr
+		}
+		if accepted.SourceMachineID != sourceMachineID || accepted.DestinationMachineID != destinationMachineID {
+			return FileTransferDescriptor{}, teaminbox.ErrConflict
+		}
+		// The signed bound is the accepted request's total, not a number the sender picks later.
+		if accepted.TotalBytes != intent.DeclaredBytes {
+			return FileTransferDescriptor{}, ErrInvalidTransferIntent
+		}
+		acceptedRequest = &accepted
+	}
+	routeMachine, routeContext := destination, ctx
+	if sessionID != "" {
+		host, hostErr := s.db.Queries().GetUserMachineTerminalSessionHostForUser(ctx, dbsqlc.GetUserMachineTerminalSessionHostForUserParams{SessionID: sessionID, UserID: userID})
+		if hostErr == nil {
+			routeMachine = host
+			// The named workspace is the destination's; the terminal's host is authorized in the terminal's own.
+			if routeContext, err = s.terminalSessionContext(ctx, userID, sessionID); err != nil {
+				return FileTransferDescriptor{}, err
+			}
+		} else if !errors.Is(hostErr, sql.ErrNoRows) {
+			return FileTransferDescriptor{}, hostErr
+		}
+	}
+	if routeMachine.State == "revoked" || routeMachine.State == "disconnected" || routeMachine.State == "deleted" || sessionID != "" && !slices.Contains(routeMachine.ObservedCapabilities, "terminal_host") {
+		return FileTransferDescriptor{}, ErrProvisioningUnavailable
+	}
+	// Every send, a terminal-session upload too, streams peer to peer (or relayed) through the native runtime, so it
+	// needs no edge route and its endpoint only names the machine its credential is for (Taildrop model): the
+	// destination, or the session's host for a terminal-session upload.
+	endpoint := nativeFileTransferEndpoint("https://" + routeMachine.ID)
+	expiresAt := admission.Expiry(s.controlSigner, s.now())
+	jti := newID("token")
+	accessSessionID := newID("session")
+	credentialInput := mint.CredentialInput{
+		Issuer: s.issuer, Audience: "paperboat-machine", Subject: userID, JTI: jti,
+		IssuedAt: s.now().UTC(), ExpiresAt: expiresAt, CredentialClass: "file_transfer", Scopes: []string{"file:transfer"},
+		EnvironmentID: routeMachine.EnvironmentID, MachineID: routeMachine.ID, SourceMachineID: sourceMachineID,
+		UserID: userID, CLIClientSessionID: cliClientSessionID, SessionID: sessionID, OperationID: operationID, AssignmentID: accessSessionID,
+	}
+	if tokenSource {
+		credentialInput.TransferDirection = "send"
+	}
+	credentialInput.TransferMode, credentialInput.MaxBytes = intent.Mode, signedMaxBytes(intent)
+	if acceptedRequest != nil {
+		credentialInput.RequestID, credentialInput.IdempotencyKey, credentialInput.RequestHash = acceptedRequest.RequestID, acceptedRequest.BatchID, acceptedRequest.ManifestDigest
+		credentialInput.ApprovedFiles, credentialInput.ApprovedBytes = acceptedRequest.FileCount, acceptedRequest.TotalBytes
+	}
+	token, err := s.signProcessCredential(ctx, credentialInput)
+	if err != nil {
+		return FileTransferDescriptor{}, err
+	}
+	if err := s.createAccessSession(routeContext, dbsqlc.CreateUserMachineAccessSessionParams{
+		Capabilities: []string{"files"}, OperationID: operationID, ID: accessSessionID, UserMachineID: routeMachine.ID, UserID: userID, EnvironmentID: routeMachine.EnvironmentID,
+		CLIClientSessionID: cliClientSessionID, HelperFileSessionID: jti, ExpiresAt: expiresAt,
+	}); err != nil {
+		return FileTransferDescriptor{}, err
+	}
+	return FileTransferDescriptor{
+		Endpoint: endpoint, SourceMachineID: sourceMachineID,
+		DestinationMachineID: destination.ID, InitiatingUserID: userID, Policy: s.fileTransferPolicy,
+		Auth: terminalprotocol.Auth{Method: "bearer", Token: token, ExpiresAt: expiresAt, Scopes: []string{"file:transfer"}, AccessSessionID: accessSessionID},
+	}, nil
+}
+
+func machineConnectionState(connectable bool, state string) string {
+	if connectable {
+		return "ready"
+	}
+	switch state {
+	case "deleted":
+		return "deleted"
+	case "revoked", "disconnected":
+		return "revoked"
+	case "starting", "provisioning":
+		return "starting"
+	default:
+		return "offline"
+	}
+}
+
+func setCanonicalMachineIdentity(response *ConnectionDescriptor, row dbsqlc.UserMachine) {
+	response.MachineGeneration = row.InstallationGeneration
+	response.Schema = terminalprotocol.DescriptorSchemaV1
+	response.Capabilities = []string{terminalprotocol.CapabilityTerminal, terminalprotocol.CapabilityFileTransfer, terminalprotocol.CapabilityTunnel}
+	response.Environment = terminalprotocol.Environment{ID: row.EnvironmentID, Kind: terminalprotocol.EnvironmentMachine, ResourceID: row.ID, Alias: row.Alias, State: machineConnectionState(response.Connectable, row.State), Root: row.WorkspaceRoot}
+}
+
+// ConnectSharedTerminalSession issues only the exact current session role. It
+// deliberately bypasses machine capability grants: the session grant is the
+// complete authority of the person and confers no file, ENV, exec, or resharing
+// access. An API token's scope or a recipe's reach still limits the request.
+func (s *Service) ConnectSharedTerminalSession(ctx context.Context, userID, sourceMachineID, cliClientSessionID, sessionID string) (ConnectionDescriptor, error) {
+	if sourceMachineID == "" || cliClientSessionID == "" || sessionID == "" {
+		return ConnectionDescriptor{}, ErrNotFound
+	}
+	if allowed, err := s.sourceMachineAllowed(ctx, userID, sourceMachineID); err != nil {
+		return ConnectionDescriptor{}, err
+	} else if !allowed {
+		return ConnectionDescriptor{}, ErrNotFound
+	}
+	selected, team := machineaccess.WorkspaceTeam(ctx)
+	if selected && !team.Valid {
+		return ConnectionDescriptor{}, ErrTerminalSessionNotFound
+	}
+	decision, err := teams.NewService(s.db).ResolveTerminalSessionInTeam(ctx, userID, sessionID, team.String)
+	if err != nil {
+		if err == teams.ErrNotFound {
+			return ConnectionDescriptor{}, ErrTerminalSessionNotFound
+		}
+		return ConnectionDescriptor{}, err
+	}
+	row, err := s.db.Queries().GetUserMachineForSharedTerminalSession(ctx, dbsqlc.GetUserMachineForSharedTerminalSessionParams{SessionID: sessionID, UserID: userID})
+	if errors.Is(err, sql.ErrNoRows) {
+		return ConnectionDescriptor{}, ErrTerminalSessionNotFound
+	}
+	if err != nil {
+		return ConnectionDescriptor{}, err
+	}
+	if err := machineaccess.HeldToCredential(ctx, s.db.Queries(), row.ID, "terminal"); err != nil {
+		return ConnectionDescriptor{}, err
+	}
+	if !slices.Contains(row.ConfiguredCapabilities, "terminal_host") {
+		return ConnectionDescriptor{}, ErrMachineCapabilityUnavailable
+	}
+	expires := admission.Expiry(s.controlSigner, s.now())
+	response := ConnectionDescriptor{Issuer: s.issuer, ExpiresAt: expires, Status: "connector_connecting", Reason: "connector_offline", RetryAfterSeconds: 2}
+	setCanonicalMachineIdentity(&response, row)
+	if row.State == "revoked" || row.State == "disconnected" || row.State == "deleted" {
+		response.Status, response.Reason = "user_machine_revoked", "access_revoked"
+		return response, nil
+	}
+	if !row.Online || !slices.Contains(row.ObservedCapabilities, "terminal_host") {
+		response.Status, response.Reason = "machine_offline", "terminal_host_unavailable"
+		return response, nil
+	}
+	// No server-to-host round trip: the grant is signed for the process generation it was shared at
+	// (ExpectedGeneration), and the host refuses an attach at any other one. The host's own report ends a share whose
+	// process restarted (RecordTerminalStates), so this works with or without an edge.
+	if s.controlSigner == nil {
+		return ConnectionDescriptor{}, errors.New("user-machine credential issuer is unavailable")
+	}
+	if decision.TargetKind != "machine" {
+		return ConnectionDescriptor{}, ErrTerminalSessionNotFound
+	}
+	session, e := s.db.Queries().GetSharedUserMachineTerminalSession(ctx, dbsqlc.GetSharedUserMachineTerminalSessionParams{SessionID: sessionID, UserID: userID})
+	if exactNoRows(e) {
+		return ConnectionDescriptor{}, ErrTerminalSessionNotFound
+	}
+	if e != nil {
+		return ConnectionDescriptor{}, e
+	}
+	if session.DesiredState != "open" || terminalSessionRuntimeClosed(session.RuntimeState) {
+		return ConnectionDescriptor{}, ErrTerminalSessionNotFound
+	}
+	accessID, jti := newID("session"), newID("token")
+	scope := "terminal:view"
+	if decision.Role == "interactive" {
+		scope = "terminal:control"
+	}
+	token, err := s.signProcessCredential(ctx, mint.CredentialInput{Issuer: s.issuer, Audience: "paperboat-machine", Subject: userID, JTI: jti, IssuedAt: s.now().UTC(), ExpiresAt: expires, CredentialClass: "terminal_operation", Scopes: []string{scope}, EnvironmentID: row.EnvironmentID, MachineID: row.ID, SourceMachineID: sourceMachineID, UserID: userID, AccountID: userID, CLIClientSessionID: cliClientSessionID, SessionID: sessionID, AssignmentID: accessID, ExpectedGeneration: int64(decision.ProcessGeneration)})
+	if err != nil {
+		return ConnectionDescriptor{}, err
+	}
+	params := sharedTerminalAccessParams(decision, userID, cliClientSessionID, row.ID, row.EnvironmentID)
+	params.ID, params.HelperTerminalSessionID, params.ExpiresAt = accessID, jti, expires
+	if err = s.createSharedTerminalAccessSession(ctx, params, sourceMachineID, decision, true); err != nil {
+		return ConnectionDescriptor{}, err
+	}
+	response.Connectable, response.Status, response.Reason, response.RetryAfterSeconds = true, "ready", "ready", 0
+	setCanonicalMachineIdentity(&response, row)
+	// A session grant is the complete authority: it never advertises file or tunnel access,
+	// and the CLI refuses a shared descriptor that claims more than the terminal.
+	response.Capabilities = []string{terminalprotocol.CapabilityTerminal}
+	response.Terminal = &terminalprotocol.Terminal{Protocol: terminalprotocol.TerminalSubprotocol, SessionID: sessionID,
+		Auth: terminalprotocol.Auth{Method: "bearer", Token: token, ExpiresAt: expires, Scopes: []string{scope}, AccessSessionID: accessID}}
+	return response, nil
+}
+
+// createSharedTerminalAccessSession lets the client reach the machine of a session shared with its account. A client is pb
+// on sourceMachineID, or an app without one. audited is off for a list that only shows the session.
+func (s *Service) createSharedTerminalAccessSession(ctx context.Context, in dbsqlc.CreateUserMachineAccessSessionParams, sourceMachineID string, want teams.TerminalSessionDecision, audited bool) error {
+	err := s.db.InReadCommittedTx(ctx, func(ctx context.Context, tx *db.Tx) error {
+		if err := teams.LockReads(ctx, tx); err != nil {
+			return err
+		}
+		if err := lockAccessEndpointsTx(ctx, tx, in.UserID, in.CLIClientSessionID, sourceMachineID, in.UserMachineID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `SELECT id FROM user_machine_terminal_sessions WHERE id=$1 FOR SHARE`, want.SessionID); err != nil {
+			return err
+		}
+		var ready bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM cli_client_sessions cli JOIN user_machines target ON target.id=$4 WHERE cli.id=$3 AND cli.user_id=$1 AND cli.state='active' AND cli.revoked_at IS NULL
+ AND CASE WHEN $2='' THEN cli.device_type='app' ELSE EXISTS(SELECT 1 FROM user_machines m WHERE m.id=$2 AND `+actsFromSQL("$1")+`) END
+ AND target.state='online' AND target.online AND target.deleted_at IS NULL AND target.revoked_at IS NULL AND target.configured_capabilities @> ARRAY['terminal_host'] AND target.observed_capabilities @> ARRAY['terminal_host'])`, in.UserID, sourceMachineID, in.CLIClientSessionID, in.UserMachineID).Scan(&ready); err != nil {
+			return err
+		}
+		if !ready {
+			return ErrTerminalSessionNotFound
+		}
+		var team, role string
+		var tg, mg, bg, gg, pg uint64
+		err := tx.QueryRow(ctx, `SELECT d.team_id,d.role,d.team_generation,d.membership_generation,d.binding_generation,d.grant_generation,d.process_generation FROM (SELECT b.team_id,terminal_session_role($1,$2) role,t.generation team_generation,m.membership_generation,b.generation binding_generation,b.terminal_process_generation process_generation,CASE WHEN sg.account_id IS NOT NULL THEN sg.generation ELSE ag.generation END grant_generation FROM team_resource_bindings b JOIN teams t USING(team_id) JOIN team_members m ON m.team_id=b.team_id AND m.account_id=$1 LEFT JOIN team_terminal_session_grants sg ON sg.team_id=b.team_id AND sg.terminal_session_id=$2 AND sg.audience='selected_member' AND sg.account_id=$1 LEFT JOIN team_terminal_session_grants ag ON ag.team_id=b.team_id AND ag.terminal_session_id=$2 AND ag.audience='all_members' WHERE b.resource_kind='terminal_session' AND b.resource_id=$2 AND b.active AND m.active AND t.deleted_at IS NULL) d WHERE d.role IN ('viewer','interactive') ORDER BY d.team_id LIMIT 1`, in.UserID, want.SessionID).Scan(&team, &role, &tg, &mg, &bg, &gg, &pg)
+		if exactNoRows(err) {
+			return ErrTerminalSessionNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if team != want.TeamID || role != want.Role || tg != want.TeamGeneration || mg != want.MembershipGeneration || bg != want.BindingGeneration || gg != want.GrantGeneration || pg != want.ProcessGeneration {
+			return ErrTerminalSessionNotFound
+		}
+		in.CredentialKind = machineCredentialSigned
+		if err := tx.Queries().CreateUserMachineAccessSession(ctx, in); err != nil {
+			return err
+		}
+		if !audited {
+			return nil
+		}
+		if err := teams.SSOGuardTx(ctx, tx, want.TeamID, in.UserID); err != nil {
+			return err
+		}
+		return teams.AuditTx(ctx, tx, in.UserID, want.TeamID, "terminal.join_authorized", in.ID, map[string]any{"terminal_session_id": want.SessionID, "role": want.Role, "access_session_id": in.ID})
+	})
+	if err != nil {
+		return err
+	}
+	// Neither endpoint has the other in its signed peer network yet: wake both refreshes now instead of leaving the
+	// join to wait for the next periodic refresh.
+	return s.renewPeerNetwork(ctx, in.UserMachineID, sourceMachineID)
+}
+
+func (s *Service) Connect(ctx context.Context, userID, sourceMachineID, userMachineID, cliClientSessionID string) (ConnectionDescriptor, error) {
+	return s.ConnectTerminalSession(ctx, userID, sourceMachineID, userMachineID, cliClientSessionID, "")
+}
+
+func (s *Service) ConnectTerminalSession(ctx context.Context, userID, sourceMachineID, userMachineID, cliClientSessionID, terminalSessionID string) (ConnectionDescriptor, error) {
+	sourceMachineID, err := s.terminalSource(ctx, userID, sourceMachineID, cliClientSessionID)
+	if err != nil {
+		return ConnectionDescriptor{}, err
+	}
+	row, err := s.machineForCapability(ctx, s.db.Queries(), dbsqlc.GetUserMachineForCapabilityParams{ID: userMachineID, UserID: userID, Capability: "terminal"})
+	if errors.Is(err, sql.ErrNoRows) {
+		return ConnectionDescriptor{}, ErrNotFound
+	}
+	if err != nil {
+		return ConnectionDescriptor{}, err
+	}
+	if !slices.Contains(row.ConfiguredCapabilities, "terminal_host") {
+		return ConnectionDescriptor{}, ErrMachineCapabilityUnavailable
+	}
+	terminalSession, err := s.terminalSession(ctx, userID, userMachineID, terminalSessionID)
+	if err != nil {
+		return ConnectionDescriptor{}, err
+	}
+	expires := admission.Expiry(s.controlSigner, s.now())
+	response := ConnectionDescriptor{Issuer: s.issuer, ExpiresAt: expires, Status: "connector_connecting", Reason: "connector_offline", RetryAfterSeconds: 2}
+	setCanonicalMachineIdentity(&response, row)
+	if row.State == "revoked" || row.State == "disconnected" || row.State == "deleted" {
+		response.Status = "user_machine_revoked"
+		response.Reason = "access_revoked"
+		return response, nil
+	}
+	if !row.Online || !slices.Contains(row.ObservedCapabilities, "terminal_host") {
+		response.Status, response.Reason = "machine_offline", "terminal_host_unavailable"
+		return response, nil
+	}
+	if cliClientSessionID == "" || s.controlSigner == nil {
+		return ConnectionDescriptor{}, errors.New("user-machine credential issuer is unavailable")
+	}
+	// This descriptor is only for native clients (pb, the app): their streams run peer to peer or over a relay, so it
+	// needs no edge route. The attach starts the shell itself (create-or-get); a pending create is settled when the
+	// host reports the session (RecordTerminalStates), not here, so a client that never attaches leaves it for the worker.
+	input := access.CredentialInput{UserID: userID, MachineID: row.ID, EnvironmentID: row.EnvironmentID, SourceMachineID: sourceMachineID, CLIClientSessionID: cliClientSessionID, ExpiresAt: expires}
+	accessSessionID := newID("session")
+	input.AccessSessionID = accessSessionID
+	personal := row.UserID == userID && !row.OwnerTeamID.Valid
+	if scope, selected := workspace.FromContext(ctx); selected {
+		personal = personal && scope.TeamID == ""
+	}
+	// Files and private access ride along only where the policy gives them (a deny beats the owner too) and the
+	// request's API token or recipe covers them. On a team's machine only files: its private access is given port by port,
+	// in sessions of its own.
+	var filesAllowed, privateAllowed bool
+	if row.OwnerTeamID.Valid {
+		if err := s.db.Pool().QueryRow(ctx, `SELECT paperboat.team_machine_capability_allowed($1,$2,$3,'files')`, userID, row.OwnerTeamID.String, row.ID).Scan(&filesAllowed); err != nil {
+			return ConnectionDescriptor{}, err
+		}
+		if filesAllowed {
+			held, err := s.heldToCredential(ctx, row.ID, "files")
+			if err != nil {
+				return ConnectionDescriptor{}, err
+			}
+			filesAllowed = held
+		}
+	}
+	if personal {
+		if err := s.db.Pool().QueryRow(ctx, `SELECT paperboat.machine_capability_allowed($1,$2,'files'),paperboat.machine_capability_allowed($1,$2,'private_access')`, userID, row.ID).Scan(&filesAllowed, &privateAllowed); err != nil {
+			return ConnectionDescriptor{}, err
+		}
+		for capability, allowed := range map[string]*bool{"files": &filesAllowed, "private_access": &privateAllowed} {
+			held, err := s.heldToCredential(ctx, row.ID, capability)
+			if err != nil {
+				return ConnectionDescriptor{}, err
+			}
+			*allowed = *allowed && held
+		}
+	}
+	includeFiles := filesAllowed && slices.Contains(row.ConfiguredCapabilities, "file_receive") && slices.Contains(row.ObservedCapabilities, "file_receive")
+	credentials, err := s.issueUserMachineCredentials(ctx, input, terminalSession.ID, includeFiles)
+	if err != nil {
+		return ConnectionDescriptor{}, err
+	}
+	if len(compactSessionIDs(credentials.TerminalSessionID, credentials.FileSessionID)) == 0 {
+		return ConnectionDescriptor{}, errors.New("user-machine credential issuer returned no revocable sessions")
+	}
+	if credentials.TerminalAuth == nil || includeFiles && credentials.FileTransferAuth == nil {
+		return ConnectionDescriptor{}, errors.New("user-machine credential issuer returned incomplete authorization")
+	}
+	credentials.TerminalAuth.AccessSessionID = accessSessionID
+	if credentials.FileTransferAuth != nil {
+		credentials.FileTransferAuth.AccessSessionID = accessSessionID
+	}
+	capabilities := []string{"terminal"}
+	if includeFiles {
+		capabilities = append(capabilities, "files")
+	}
+	if privateAllowed {
+		capabilities = append(capabilities, "private_access")
+	}
+	if err := s.createAccessSession(ctx, dbsqlc.CreateUserMachineAccessSessionParams{
+		Capabilities: capabilities, OperationID: terminalSession.ID, ID: accessSessionID, UserMachineID: row.ID, UserID: userID, EnvironmentID: row.EnvironmentID,
+		CLIClientSessionID:      cliClientSessionID,
+		HelperTerminalSessionID: credentials.TerminalSessionID, HelperFileSessionID: credentials.FileSessionID,
+		ExpiresAt: expires,
+	}); err != nil {
+		return ConnectionDescriptor{}, err
+	}
+	response.Connectable, response.Status, response.Reason, response.RetryAfterSeconds = true, "ready", "ready", 0
+	setCanonicalMachineIdentity(&response, row)
+	response.Terminal = &terminalprotocol.Terminal{Protocol: terminalprotocol.TerminalSubprotocol, SessionID: terminalSession.ID, Auth: *credentials.TerminalAuth}
+	if credentials.FileTransferAuth != nil {
+		// Like a native send, the endpoint only names the destination machine (Taildrop model, FileTransferDescriptor).
+		response.FileTransfer = &terminalprotocol.FileTransfer{Endpoint: nativeFileTransferEndpoint("https://" + row.ID), SourceMachineID: sourceMachineID, DestinationMachineID: row.ID, InitiatingUserID: userID, Policy: s.fileTransferPolicy, Auth: *credentials.FileTransferAuth}
+	}
+	return response, nil
+}
+
+func (s *Service) issueUserMachineCredentials(ctx context.Context, input access.CredentialInput, terminalSessionID string, includeFiles bool) (access.CLICredentials, error) {
+	issuedAt := s.now().UTC()
+	terminalJTI := newID("token")
+	transferJTI := newID("token")
+	sign := func(class string, scopes []string, jti string) (string, error) {
+		return s.signProcessCredential(ctx, mint.CredentialInput{
+			Issuer: s.issuer, Audience: "paperboat-machine", Subject: input.UserID, JTI: jti,
+			IssuedAt: issuedAt, ExpiresAt: input.ExpiresAt, CredentialClass: class, Scopes: scopes,
+			EnvironmentID: input.EnvironmentID, MachineID: input.MachineID, SourceMachineID: input.SourceMachineID, UserID: input.UserID, CLIClientSessionID: input.CLIClientSessionID, SessionID: terminalSessionID, AssignmentID: input.AccessSessionID,
+		})
+	}
+	terminalToken, err := sign("terminal_operation", []string{"terminal:operate"}, terminalJTI)
+	if err != nil {
+		return access.CLICredentials{}, err
+	}
+	if !includeFiles {
+		return access.CLICredentials{TerminalAuth: &terminalprotocol.Auth{Method: "bearer", Token: terminalToken, ExpiresAt: input.ExpiresAt, Scopes: []string{"terminal:operate"}}, TerminalSessionID: terminalJTI}, nil
+	}
+	transferToken, err := sign("file_transfer", []string{"file:transfer"}, transferJTI)
+	if err != nil {
+		return access.CLICredentials{}, err
+	}
+	return access.CLICredentials{
+		TerminalAuth:      &terminalprotocol.Auth{Method: "bearer", Token: terminalToken, ExpiresAt: input.ExpiresAt, Scopes: []string{"terminal:operate"}},
+		FileTransferAuth:  &terminalprotocol.Auth{Method: "bearer", Token: transferToken, ExpiresAt: input.ExpiresAt, Scopes: []string{"file:transfer"}},
+		TerminalSessionID: terminalJTI, FileSessionID: transferJTI,
+	}, nil
+}
+
+func (s *Service) ConnectionReadiness(ctx context.Context, userID, userMachineID string) (ConnectionDescriptor, error) {
+	return s.ConnectionReadinessForTerminalSession(ctx, userID, userMachineID, "")
+}
+
+func (s *Service) ConnectionReadinessForTerminalSession(ctx context.Context, userID, userMachineID, terminalSessionID string) (ConnectionDescriptor, error) {
+	row, err := s.machineForCapability(ctx, s.db.Queries(), dbsqlc.GetUserMachineForCapabilityParams{ID: userMachineID, UserID: userID, Capability: "terminal"})
+	if errors.Is(err, sql.ErrNoRows) {
+		return ConnectionDescriptor{}, ErrNotFound
+	}
+	if err != nil {
+		return ConnectionDescriptor{}, err
+	}
+	if _, err := s.terminalSession(ctx, userID, userMachineID, terminalSessionID); err != nil {
+		return ConnectionDescriptor{}, err
+	}
+	response := ConnectionDescriptor{Issuer: s.issuer, ExpiresAt: s.now().UTC(), Status: "connector_connecting", Reason: "connector_offline", RetryAfterSeconds: 2}
+	setCanonicalMachineIdentity(&response, row)
+	if row.State == "revoked" || row.State == "disconnected" || row.State == "deleted" || row.SeatState != "occupied" {
+		response.Status = "user_machine_revoked"
+		response.Reason = "access_revoked"
+		return response, nil
+	}
+	// The same gate as the native descriptor (ConnectTerminalSession): the host, not an edge route.
+	if !row.Online || !slices.Contains(row.ObservedCapabilities, "terminal_host") {
+		response.Status, response.Reason = "machine_offline", "terminal_host_unavailable"
+		return response, nil
+	}
+	response.Connectable, response.Status, response.Reason, response.RetryAfterSeconds = true, "ready", "ready", 0
+	setCanonicalMachineIdentity(&response, row)
+	return response, nil
+}
+
+func (s *Service) terminalSession(ctx context.Context, userID, userMachineID, sessionID string) (dbsqlc.UserMachineTerminalSession, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return dbsqlc.UserMachineTerminalSession{}, ErrTerminalSessionNotFound
+	}
+	row, err := getTerminalSession(ctx, s.db.Queries(), dbsqlc.GetUserMachineTerminalSessionParams{ID: sessionID, UserMachineID: userMachineID, UserID: userID})
+	if errors.Is(err, sql.ErrNoRows) {
+		return dbsqlc.UserMachineTerminalSession{}, ErrTerminalSessionNotFound
+	}
+	return row, err
+}

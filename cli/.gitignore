@@ -1,0 +1,5 @@
+# `go build ./cmd/<name>` in cli/ writes the program here.
+/pb
+/pb-tray
+/browserterminal-wasm
+/environmentvault-wasm

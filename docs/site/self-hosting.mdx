@@ -1,0 +1,93 @@
+---
+title: "Run it yourself"
+description: "Run all of Paperboat, or only its relays and edges, on your own servers with pbh."
+---
+
+`pbh` installs and manages Paperboat on a Linux server. You can run:
+
+- **only a node** (a relay, a tunnel edge or both) for your Paperboat account: see [Nodes and regions](/self-hosting/nodes), or
+- **the whole of Paperboat** under your own domain: see [Install](/self-hosting/install).
+
+A server you run has no plan limits. The words used here are in [Words we use](/glossary).
+
+## What you need
+
+- Linux on amd64 or arm64: Ubuntu 22.04, 24.04 or 26.04, or Debian 12 or 13.
+- `sudo`, systemd and Docker (the installer adds Docker if it is missing).
+- A public IP address. A node on a private address (a home LAN, a container) is refused. See [Home network or existing proxy](/self-hosting/home-network).
+- For the whole of Paperboat: a domain, or a part of one, at a [DNS provider Paperboat can use](/self-hosting/dns-providers). Paperboat makes every DNS record itself.
+
+### Size of the server
+
+For the whole of Paperboat on one machine:
+
+| | Minimum | Recommended |
+|---|---|---|
+| CPU | 1 vCPU | 2 vCPU |
+| Memory | 2 GB | 4 GB |
+| Disk | 20 GB | 40 GB |
+| Files and errors | Your own S3 storage, no error tracker | Paperboat's own file storage and error tracker |
+
+You can also use your own PostgreSQL 17 or newer.
+
+### Open these ports
+
+For a machine that runs everything:
+
+| Port | Use |
+|---|---|
+| TCP 80, 443 | Web, certificates |
+| UDP 443 | HTTP/3 |
+| TCP 7272, 7274, 7277 | Connections, relay, adding machines |
+| UDP 7273, 7274, 7275 | Connections, relay |
+| TCP and UDP 10000–59999 | Public TCP and UDP tunnels |
+| ICMP | Recommended |
+
+`pbh` prints the list for your machine at the end of setup. Open the same ports in your provider's firewall.
+
+### Which machine needs which port
+
+| Machine runs | Inbound ports |
+|---|---|
+| Server, console, admin panel, file storage or error tracker | TCP 80 and 443 |
+| A node with a tunnel edge | TCP 80, 443, 7272, 7277 and 10000–59999. UDP 443, 7273 and 10000–59999. |
+| A node with only a relay | TCP 443 and 7277. UDP 443 and 7275. |
+| A node with both | The edge's ports, plus TCP 7274 and UDP 7274 and 7275. |
+| Only the watcher or the database | No public port. A database alone lets in only the server's address. |
+
+TCP 80 only sends visitors to HTTPS; a node works without it.
+
+## How the parts fit
+
+```mermaid
+flowchart LR
+  clients["pb, phone, browser"]
+  visitors["Visitors of your tunnels"]
+  subgraph main["Main server"]
+    proxy["HTTPS proxy<br/>80, 443"]
+    server["Server, console, admin panel<br/>behind the proxy"]
+    db[("Database")]
+    files["File storage, error tracker"]
+  end
+  subgraph node["Node"]
+    edge["Tunnel edge<br/>443, 7272, 7273, 10000-59999"]
+    relay["Relay<br/>443 or 7274, 7275"]
+  end
+  clients --> proxy
+  clients --> relay
+  clients --> edge
+  visitors --> edge
+  proxy --> server
+  server --> db
+  server --> files
+```
+
+The main server can also run a node. Then the edge holds port 443 and hands the server's names on to the proxy.
+
+## Next
+
+1. [Install on a fresh server](/self-hosting/install)
+2. [Mail, sign-in and storage](/self-hosting/admin-settings)
+3. [Back up](/self-hosting/backups)
+
+All commands: [pbh reference](/reference/pbh).

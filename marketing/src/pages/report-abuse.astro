@@ -1,0 +1,280 @@
+---
+import "../styles/front.css"
+import Page from "../layouts/Page.astro"
+import Top from "../components/front/Top.astro"
+import { supportEmail, apiBaseUrl } from "../site"
+import { breadcrumbSchema } from "../schema"
+
+// Closed list: the same reasons the server accepts (POST /v1/abuse-reports).
+const reasons = [
+  ["phishing", "Phishing or a fake sign-in page"],
+  ["malware", "Malware or a harmful download"],
+  ["spam", "Spam"],
+  ["illegal", "Illegal content"],
+  ["other", "Something else"],
+]
+---
+
+<Page
+  title="Report abuse | Paperboat"
+  description="Report phishing, malware, spam or illegal content on a Paperboat link. No account needed."
+  schema={[breadcrumbSchema(Astro.site, [["Report abuse", "/report-abuse/"]])]}
+>
+  <div class="front">
+    <Top title="Report abuse">
+      <p>
+        Tell us when a public Paperboat link is used for phishing, malware, spam or anything illegal. You don't need an
+        account.
+      </p>
+    </Top>
+    <section aria-label="Your report">
+      <div class="sheet split">
+        <div class="note">
+          <p>We look at every report. We keep it for 180 days and don't store your network address.</p>
+          <p>You can also write to <a href={`mailto:${supportEmail}`}>{supportEmail}</a>.</p>
+          <noscript><p>The form needs JavaScript. Please email the report instead.</p></noscript>
+        </div>
+        <form id="report" class="form" data-api={apiBaseUrl} novalidate>
+          <label class="field">
+            <span class="label">Link</span>
+            <input name="url" type="url" required maxlength="2048" placeholder="https://" autocomplete="off" />
+            <span class="hint">The address of the page, starting with http:// or https://.</span>
+          </label>
+          <fieldset class="field">
+            <legend class="label">What's wrong with it</legend>
+            <div class="reasons">
+              {reasons.map(([value, label], index) => <label class="reason">
+                <input type="radio" name="reason" value={value} checked={index === 0} />
+                <span>{label}</span>
+              </label>)}
+            </div>
+          </fieldset>
+          <label class="field">
+            <span class="label">Details <span class="optional">(optional)</span></span>
+            <textarea name="details" rows="4" maxlength="4000"></textarea>
+            <span class="hint">What you saw and what it asks people to do. No passwords or personal data.</span>
+          </label>
+          <p class="status" id="status" role="status" aria-live="polite" hidden></p>
+          <div class="send">
+            <button class="button button-primary" type="submit">Send report</button>
+          </div>
+        </form>
+      </div>
+    </section>
+  </div>
+</Page>
+
+<script>
+  const form = document.querySelector<HTMLFormElement>("#report")!
+  const status = document.querySelector<HTMLElement>("#status")!
+  const send = form.querySelector<HTMLButtonElement>('button[type="submit"]')!
+  const mailbox = document.querySelector<HTMLAnchorElement>('.note a[href^="mailto:"]')?.textContent
+  const email = mailbox ? ` Or email it to ${mailbox}.` : ""
+
+  const show = (message: string, state: "ok" | "error") => {
+    status.textContent = message
+    status.dataset.state = state
+    status.hidden = false
+  }
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault()
+    const data = new FormData(form)
+    const url = String(data.get("url") ?? "").trim()
+    if (!/^https?:\/\/\S+$/i.test(url))
+      return show("Enter the full address of the link, starting with http:// or https://.", "error")
+    send.disabled = true
+    show("Sending…", "ok")
+    try {
+      const response = await fetch(new URL("/v1/abuse-reports", form.dataset.api), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          url,
+          reason: data.get("reason"),
+          details: String(data.get("details") ?? "").trim() || undefined,
+        }),
+        signal: AbortSignal.timeout(20_000),
+      })
+      const body = await response.json().catch(() => ({}))
+      if (response.status === 202) {
+        form.reset()
+        return show(
+          `Thank you. Your report is recorded (reference ${body?.data?.id ?? "n/a"}). We review every report.`,
+          "ok",
+        )
+      }
+      if (response.status === 429) {
+        const wait = Number(response.headers.get("retry-after"))
+        return show(
+          `Too many reports from your network. Try again ${wait > 0 ? `in ${wait} second${wait === 1 ? "" : "s"}` : "in a minute"}.${email}`,
+          "error",
+        )
+      }
+      if (response.status === 400)
+        return show(
+          `${body?.error?.message ?? "The report was not accepted."} Check the form and send it again.`,
+          "error",
+        )
+      show(`The report could not be recorded. Try again.${email}`, "error")
+    } catch {
+      show(`The report could not be sent. Check your connection and try again.${email}`, "error")
+    } finally {
+      send.disabled = false
+    }
+  })
+</script>
+
+<style>
+  .split {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  }
+
+  .note {
+    display: grid;
+    gap: 1em;
+    align-content: start;
+    padding: clamp(32px, 4vw, 52px) var(--pad);
+    line-height: 1.55;
+  }
+
+  .note a {
+    color: var(--ink);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    overflow-wrap: anywhere;
+  }
+
+  .form {
+    display: grid;
+    gap: 26px;
+    padding: clamp(32px, 4vw, 52px) var(--pad);
+    border-left: 1px solid var(--line);
+  }
+
+  .form > * {
+    max-width: 680px;
+  }
+
+  .field {
+    display: grid;
+    gap: var(--s2);
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .label {
+    padding: 0;
+    font-size: var(--text-ui);
+    font-weight: 500;
+    color: var(--ink);
+  }
+
+  .optional,
+  .hint {
+    font-size: var(--text-small);
+    font-weight: 400;
+    color: var(--fog);
+  }
+
+  input[type="url"],
+  textarea {
+    width: 100%;
+    padding: 11px 14px;
+    border: 1px solid var(--edge);
+    border-radius: 9px;
+    background: var(--paper);
+    font: inherit;
+    font-size: var(--text-body);
+    color: var(--ink);
+    transition:
+      border-color 0.15s,
+      background 0.15s;
+  }
+
+  input[type="url"]:focus,
+  textarea:focus {
+    outline: none;
+    border-color: var(--cobalt);
+    background: var(--paper);
+    box-shadow: 0 0 0 3px rgb(29 82 235 / 0.12);
+  }
+
+  textarea {
+    resize: vertical;
+  }
+
+  .reasons {
+    display: grid;
+    gap: 8px;
+  }
+
+  @media (min-width: 560px) {
+    .reasons {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  .reason {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 14px;
+    border: 1px solid var(--edge);
+    border-radius: 9px;
+    background: var(--paper);
+    font-size: var(--text-ui);
+    color: var(--text);
+    cursor: pointer;
+    transition:
+      border-color 0.15s,
+      background 0.15s;
+  }
+
+  .reason:has(input:checked) {
+    border-color: var(--cobalt);
+    background: #f1f5ff;
+    color: var(--ink);
+  }
+
+  .reason:has(input:focus-visible) {
+    box-shadow: 0 0 0 3px rgb(29 82 235 / 0.18);
+  }
+
+  .reason input {
+    margin: 0;
+    accent-color: var(--cobalt);
+  }
+
+  .status {
+    padding: 10px 14px;
+    border-radius: 9px;
+    background: var(--surface);
+    font-size: var(--text-ui);
+  }
+
+  .status[data-state="error"] {
+    background: #fdecea;
+    color: #8a1c12;
+  }
+
+  .button:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+
+  @media (max-width: 960px) {
+    .split {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .form {
+      order: -1;
+      border-bottom: 1px solid var(--line);
+      border-left: 0;
+    }
+  }
+</style>

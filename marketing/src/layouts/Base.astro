@@ -1,0 +1,123 @@
+---
+import "../styles/global.css"
+import { consoleUrl, socials } from "../site"
+import AnalyticsNotice from "../components/AnalyticsNotice.astro"
+import figtree from "@fontsource-variable/figtree/files/figtree-latin-wght-normal.woff2?url"
+import geist from "@fontsource-variable/geist/files/geist-latin-wght-normal.woff2?url"
+import mono from "@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2?url"
+
+interface Props {
+  /** The whole title tag: unique per page, the search phrase first. */
+  title: string
+  description: string
+  /** Structured data for this page (schema.org objects), added to the site-wide Organization. */
+  schema?: Record<string, unknown>[]
+  /** Pages that are not ready to be found (legal drafts, the 404 page). */
+  noindex?: boolean
+  /** "article" for blog posts; every other page is a "website". */
+  ogType?: "website" | "article"
+  /** An image to fetch first (the page's largest picture, when CSS draws it). */
+  preloadImage?: string
+}
+const { title, description, schema = [], noindex = false, ogType = "website", preloadImage } = Astro.props
+const canonical = new URL(Astro.url.pathname, Astro.site).href
+// One share image per page, named after its path (made by tools/og.mjs).
+const ogName = (!noindex && Astro.url.pathname.replace(/^\/|\/$/g, "").replace(/\//g, "-")) || "home"
+const ogImage = new URL(`/og/${ogName}.png`, Astro.site).href
+const organization = {
+  "@context": "https://schema.org",
+  "@type": "Organization",
+  name: "Paperboat",
+  url: new URL("/", Astro.site).href,
+  // Google wants a raster logo of at least 112 px for the Organization.
+  logo: new URL("/apple-touch-icon.png", Astro.site).href,
+  sameAs: socials.flatMap((social) => (social.href ? [social.href] : [])),
+}
+// The site's name for search results, on the home page only (Google reads it there).
+const website = {
+  "@context": "https://schema.org",
+  "@type": "WebSite",
+  name: "Paperboat",
+  url: new URL("/", Astro.site).href,
+}
+const graph = [
+  organization,
+  ...(Astro.url.pathname === "/" ? [website] : []),
+  ...schema.map((item) => ({ "@context": "https://schema.org", ...item })),
+]
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    {noindex ? <meta name="robots" content="noindex" /> : <link rel="canonical" href={canonical} />}
+    {!noindex && <meta name="robots" content="max-image-preview:large" />}
+    <link rel="alternate" type="application/rss+xml" title="Paperboat blog" href="/blog/rss.xml" />
+    {preloadImage && <link rel="preload" href={preloadImage} as="image" fetchpriority="high" />}
+    <meta name="theme-color" content="#ffffff" />
+    <link rel="icon" href="/favicon.ico" sizes="48x48" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="preload" href={figtree} as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href={geist} as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href={mono} as="font" type="font/woff2" crossorigin />
+    <meta property="og:site_name" content="Paperboat" />
+    <meta property="og:type" content={ogType} />
+    <meta property="og:url" content={canonical} />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:image" content={ogImage} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    <meta name="twitter:image" content={ogImage} />
+    {graph.map((item) => (
+      <script type="application/ld+json" set:html={JSON.stringify(item)} />
+    ))}
+  </head>
+  <body data-console={new URL(consoleUrl).origin}>
+    <a class="skip" href="#main">Skip to content</a>
+    <AnalyticsNotice />
+    <slot />
+    <script>
+      import { startAnalytics } from "../analytics"
+      startAnalytics(document.body.dataset.console ?? "")
+      // Windows visitors see the Windows install command first.
+      if (/Windows/.test(navigator.userAgent))
+        document.querySelectorAll<HTMLInputElement>("[data-windows-tab]").forEach((input) => (input.checked = true))
+      // A command copies when its button is pressed; the button says so, also to a screen reader.
+      document.querySelectorAll<HTMLElement>("[data-copy]").forEach((el) => {
+        const status = el.querySelector("[data-copy-status]")
+        el.addEventListener("click", async () => {
+          try {
+            const text = el.dataset.copy ?? ""
+            // navigator.clipboard exists only on HTTPS or localhost; elsewhere use the older copy command.
+            if (navigator.clipboard) await navigator.clipboard.writeText(text)
+            else {
+              const area = Object.assign(document.createElement("textarea"), { value: text })
+              document.body.append(area)
+              area.select()
+              const ok = document.execCommand("copy")
+              area.remove()
+              if (!ok) throw new Error("copy refused")
+            }
+            el.dataset.copied = ""
+            if (status) status.textContent = "Copied"
+            setTimeout(() => {
+              delete el.dataset.copied
+              if (status) status.textContent = ""
+            }, 1600)
+          } catch {
+            // Clipboard blocked: the command stays selectable.
+          }
+        })
+      })
+    </script>
+  </body>
+</html>
