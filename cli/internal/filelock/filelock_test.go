@@ -35,3 +35,21 @@ func TestLockExcludesAndIsBoundedByTheContext(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Briefly excludes other processes, but a lock that stays held or cannot be made does not stop the caller.
+func TestBrieflyGoesOnWithoutTheLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.lock")
+	release := Briefly(path)
+	short, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := Lock(short, path); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Briefly did not hold the lock: %v", err)
+	}
+	started := time.Now()
+	Briefly(path)()
+	if waited := time.Since(started); waited < briefWait/2 || waited > 10*briefWait {
+		t.Fatalf("a held lock was waited for %v", waited)
+	}
+	release()
+	Briefly(filepath.Join(path, "no-directory", "state.lock"))()
+}

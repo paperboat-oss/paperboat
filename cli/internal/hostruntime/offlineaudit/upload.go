@@ -89,6 +89,7 @@ func (u *Uploader) Run(ctx context.Context) {
 		case <-u.Wake:
 			unreachable = 0
 		case <-wait:
+		case <-time.After(recheckInterval):
 		}
 		wait = nil
 		for !last.IsZero() {
@@ -131,6 +132,9 @@ func (u *Uploader) Run(ctx context.Context) {
 // Flush uploads the events queued when it starts, one batch at a time. Events recorded meanwhile wait
 // for the next flush, so Run's MinInterval holds while sessions keep recording.
 func (u *Uploader) Flush(ctx context.Context) error {
+	if err := u.Queue.Reload(); err != nil {
+		return err
+	}
 	u.dropUnacceptable()
 	for pending := u.Queue.Len(); pending > 0; {
 		batch := u.Queue.Oldest(min(pending, MaxBatch))
@@ -144,7 +148,7 @@ func (u *Uploader) Flush(ctx context.Context) error {
 		if err := u.send(ctx, body, n); err != nil {
 			return err
 		}
-		if err := u.Queue.Remove(n); err != nil {
+		if err := u.Queue.Remove(batch[:n]); err != nil {
 			return err
 		}
 		pending -= n
@@ -175,17 +179,14 @@ func batchBody(batch []Event) ([]byte, int, error) {
 // dropUnacceptable removes events the server can no longer accept (older than MaxAge), so one
 // stale event cannot block the rest; it says how many went.
 func (u *Uploader) dropUnacceptable() {
-	stale := 0
-	for _, event := range u.Queue.Oldest(MaxEvents) {
-		if u.Queue.now().Sub(event.OccurredAt) <= MaxAge {
-			break
-		}
+	events, stale := u.Queue.Oldest(MaxEvents), 0
+	for stale < len(events) && u.Queue.now().Sub(events[stale].OccurredAt) > MaxAge {
 		stale++
 	}
 	if stale == 0 {
 		return
 	}
-	if err := u.Queue.Remove(stale); err == nil {
+	if err := u.Queue.Remove(events[:stale]); err == nil {
 		diagnosticlog.TryWarn("offline session audit events older than 7 days could not be delivered and were removed", "count", stale)
 	}
 }

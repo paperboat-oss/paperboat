@@ -8,7 +8,22 @@ import (
 	"time"
 )
 
-const pollInterval = 25 * time.Millisecond
+const (
+	pollInterval = 25 * time.Millisecond
+	briefWait    = 2 * time.Second
+)
+
+// Briefly takes the lock for one read and rewrite of a state file that processes share, and returns the release function.
+// A lock it cannot have within briefWait costs only the protection against a write at the same moment: the caller goes on.
+func Briefly(path string) func() {
+	ctx, cancel := context.WithTimeout(context.Background(), briefWait)
+	defer cancel()
+	release, err := Lock(ctx, path)
+	if err != nil {
+		return func() {}
+	}
+	return func() { _ = release() }
+}
 
 // Lock takes the exclusive lock on path (creating it 0600) and returns the release function. It waits until ctx
 // ends: a held lock is never an unbounded wait.

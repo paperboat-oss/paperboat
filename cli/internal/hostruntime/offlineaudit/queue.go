@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/paperboat-oss/paperboat/cli/internal/atomicfile"
+	"github.com/paperboat-oss/paperboat/cli/internal/filelock"
 	wire "github.com/paperboat-oss/paperboat/shared/offlineaudit"
 	"github.com/paperboat-oss/paperboat/shared/recording"
 	"github.com/paperboat-oss/paperboat/shared/serverclock"
@@ -47,7 +48,8 @@ var ErrFull = errors.New("the offline audit backlog is full; the session needs P
 
 type Event = wire.Event
 
-// Queue is the one owner of the backlog file.
+// Queue is a process's view of the backlog file. During an update the old and the new worker both hold one, so every change
+// is made to what the file holds then, under its lock.
 type Queue struct {
 	path    string
 	now     func() time.Time
@@ -75,21 +77,51 @@ func open(path string, now func() time.Time) (*Queue, error) {
 	if now == nil {
 		now = serverclock.Now
 	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil { // the lock file's too
+		return nil, fmt.Errorf("create the offline audit directory: %w", err)
+	}
 	q := &Queue{path: path, now: now, changed: make(chan struct{}, 1)}
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return q, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("read the offline audit backlog: %w", err)
-	}
-	if err := json.Unmarshal(data, &q.events); err != nil || len(q.events) > MaxEvents {
-		return nil, fmt.Errorf("the offline audit backlog %s is unreadable; remove it to continue: %w", path, errors.Join(err, errors.New("invalid backlog")))
-	}
-	if len(q.events) > 0 {
-		q.changed <- struct{}{}
+	if err := q.reloadLocked(); err != nil { // no lock: a start waits for nobody
+		return nil, err
 	}
 	return q, nil
+}
+
+// Reload takes over what the file holds: another worker may have added events or removed uploaded ones.
+func (q *Queue) Reload() error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	defer filelock.Briefly(q.path + ".lock")()
+	return q.reloadLocked()
+}
+
+func (q *Queue) reloadLocked() error {
+	var events []Event
+	data, err := os.ReadFile(q.path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read the offline audit backlog: %w", err)
+	}
+	if err == nil {
+		if err := json.Unmarshal(data, &events); err != nil || len(events) > MaxEvents {
+			return fmt.Errorf("the offline audit backlog %s is unreadable; remove it to continue: %w", q.path, errors.Join(err, errors.New("invalid backlog")))
+		}
+	}
+	known := make(map[string]bool, len(q.events))
+	for _, event := range q.events {
+		known[event.EventID] = true
+	}
+	q.events = events
+	if slices.ContainsFunc(events, func(event Event) bool { return !known[event.EventID] }) {
+		q.signal()
+	}
+	return nil
+}
+
+func (q *Queue) signal() {
+	select {
+	case q.changed <- struct{}{}:
+	default:
+	}
 }
 
 // Record stores one decision before the caller acts on it. A started session that cannot be
@@ -98,6 +130,10 @@ func open(path string, now func() time.Time) (*Queue, error) {
 func (q *Queue) Record(event Event) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	defer filelock.Briefly(q.path + ".lock")()
+	if err := q.reloadLocked(); err != nil {
+		return err
+	}
 	now := q.now().UTC()
 	if len(q.events) >= MaxEvents || len(q.events) > 0 && now.Sub(q.events[0].OccurredAt) >= MaxAge {
 		return ErrFull
@@ -115,12 +151,12 @@ func (q *Queue) Record(event Event) error {
 		return fmt.Errorf("record the offline session for audit: %w", err)
 	}
 	q.events = next
-	select {
-	case q.changed <- struct{}{}:
-	default:
-	}
+	q.signal()
 	return nil
 }
+
+// recheckInterval is how soon events that another worker recorded at its very end are found without any other reason.
+const recheckInterval = 10 * time.Minute
 
 // Changed signals a new event (and, once, a non-empty backlog at open).
 func (q *Queue) Changed() <-chan struct{} { return q.changed }
@@ -132,12 +168,19 @@ func (q *Queue) Oldest(n int) []Event {
 	return append([]Event(nil), q.events[:min(n, len(q.events))]...)
 }
 
-// Remove drops the first n events once the server has stored them.
-func (q *Queue) Remove(n int) error {
+// Remove drops events once the server has stored them.
+func (q *Queue) Remove(events []Event) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	n = min(n, len(q.events))
-	next := append([]Event(nil), q.events[n:]...)
+	defer filelock.Briefly(q.path + ".lock")()
+	if err := q.reloadLocked(); err != nil {
+		return err
+	}
+	stored := make(map[string]bool, len(events))
+	for _, event := range events {
+		stored[event.EventID] = true
+	}
+	next := slices.DeleteFunc(slices.Clone(q.events), func(event Event) bool { return stored[event.EventID] })
 	if err := writeAtomic(q.path, next); err != nil {
 		return fmt.Errorf("remove uploaded offline audit events: %w", err)
 	}
@@ -175,9 +218,6 @@ func (q *Queue) Len() int {
 func writeAtomic(path string, events []Event) error {
 	data, err := json.Marshal(events)
 	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 	return atomicfile.Write(path, data, atomicfile.Options{Mode: 0o600, OwnerUID: -1, OwnerGID: -1})
