@@ -9,11 +9,13 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -112,14 +114,13 @@ func (c *readinessControl) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// freePort is a free loopback address. The kernel hands a port out again as soon as it is released, and the edge refuses two
-// listen addresses on one port number (LoadDeployment, "distinct ports"), so a port number is never handed out twice in this
-// process: the test failed on GitHub CI when two successive calls returned the same one.
+// freePort is a free loopback address. The edge refuses two listen addresses on one port number (LoadDeployment, "distinct
+// ports"), so a port number is never handed out twice in this process.
 func freePort(t *testing.T, network string) string {
 	t.Helper()
 	handedOutMu.Lock()
 	defer handedOutMu.Unlock()
-	return uniquePort(handedOut, func() string { return ephemeralAddress(t, network) })
+	return uniquePort(handedOut, func() string { return loopbackAddress(t, network) })
 }
 
 var (
@@ -149,7 +150,7 @@ func freePublicHTTPSPort(t *testing.T) string {
 	t.Helper()
 	handedOutMu.Lock()
 	defer handedOutMu.Unlock()
-	return uniqueDualPort(handedOut, func() string { return ephemeralAddress(t, "tcp") }, func(address string) bool {
+	return uniqueDualPort(handedOut, func() string { return loopbackAddress(t, "tcp") }, func(address string) bool {
 		conn, err := net.ListenPacket("udp", address)
 		if err != nil {
 			return false
@@ -169,22 +170,26 @@ func uniqueDualPort(seen map[string]bool, pick func() string, udpFree func(addre
 	}
 }
 
-func ephemeralAddress(t *testing.T, network string) string {
+// loopbackAddress is below the ports a system hands out by itself (from 32768 on Linux, 49152 elsewhere): another program's
+// connection could take one of those between this check and the edge's start.
+func loopbackAddress(t *testing.T, network string) string {
 	t.Helper()
-	if network == "udp" {
-		conn, err := net.ListenPacket("udp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
+	for range 100 {
+		address := net.JoinHostPort("127.0.0.1", strconv.Itoa(15000+rand.IntN(17000)))
+		var held io.Closer
+		var err error
+		if network == "udp" {
+			held, err = net.ListenPacket("udp", address)
+		} else {
+			held, err = net.Listen("tcp", address)
 		}
-		defer conn.Close()
-		return conn.LocalAddr().String()
+		if err == nil {
+			_ = held.Close()
+			return address
+		}
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	return listener.Addr().String()
+	t.Fatal("no free loopback port")
+	return ""
 }
 
 func TestUniquePortNeverHandsOutAPortNumberTwice(t *testing.T) {
