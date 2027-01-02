@@ -101,6 +101,7 @@ type AccessProxy struct {
 	port       net.Listener                    // what listener wraps
 	accept     func(net.Listener) net.Listener // wraps a listener for server
 	taken      *takenPort                      // nil: no hostd before this one holds the port
+	stopped    bool                            // guarded by mu: StopAccepting was called
 	second     net.Listener                    // guarded by mu: the recorded port, beside the one of its own (Windows)
 	server     *http.Server
 	source     AccessSource
@@ -525,6 +526,7 @@ func (p *AccessProxy) Wait() error {
 // StopAccepting gives the port up to the hostd that takes over; running streams go on until Close.
 func (p *AccessProxy) StopAccepting() error {
 	p.mu.Lock()
+	p.stopped = true
 	second := p.second
 	p.mu.Unlock()
 	err := p.listener.Close()

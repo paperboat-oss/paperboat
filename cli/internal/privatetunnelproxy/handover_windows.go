@@ -2,8 +2,6 @@ package privatetunnelproxy
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"log/slog"
 	"net"
@@ -23,16 +21,12 @@ var browsersMove = 30 * time.Second
 
 var errPortGivenUp = errors.New("the port is given up")
 
-// portPipe does not show the token: every user can list the pipes.
-func portPipe(token []byte) string {
-	name := sha256.Sum256(token)
-	return `\\.\pipe\paperboat-access-port-` + hex.EncodeToString(name[:])
-}
+func portPipe(offer string) string { return `\\.\pipe\paperboat-access-port-` + offer }
 
 // offerPort returns once the hostd that takes over has the browsers and the recorded port.
 func (p *AccessProxy) offerPort(ctx context.Context, addressFile string) error {
-	token := newOfferToken()
-	listener, err := hostdproto.ListenWorkloads(portPipe(token))
+	token, name := newOffer()
+	listener, err := hostdproto.ListenWorkloads(portPipe(name))
 	if err != nil {
 		return err
 	}
@@ -44,27 +38,30 @@ func (p *AccessProxy) offerPort(ctx context.Context, addressFile string) error {
 	defer end()
 	return hostdproto.ServeHandover(ctx, hostdproto.HandoverConfig{
 		Token: token, Listener: func() net.Listener { return listener },
-		StopAccepting: func(context.Context) error { return p.StopAccepting() },
-		Resume:        func(context.Context) error { return errPortGivenUp },
+		StopAccepting: func(context.Context) error {
+			if p.taken != nil { // the recorded port is on its way to this hostd: it is given up with the other
+				select {
+				case <-p.taken.done:
+				case <-time.After(5 * time.Second):
+				}
+			}
+			return p.StopAccepting()
+		},
+		Resume: func(context.Context) error { return errPortGivenUp },
 	})
 }
 
-// takePort is a listener on a port of its own once the hostd before this one offers the recorded one; nil while there is no offer.
-func takePort(ctx context.Context, addressFile string, known netip.AddrPort) (net.Listener, *takenPort) {
-	token := readOffer(addressFile)
-	if token == nil {
-		return nil, nil
-	}
-	handover, err := hostdproto.DialHandover(ctx, portPipe(token), token)
+// acceptOffer is a listener on a port of its own.
+func acceptOffer(ctx context.Context, _ string, _ netip.AddrPort, token []byte) (net.Listener, *hostdproto.Handover, error) {
+	handover, err := hostdproto.DialHandover(ctx, portPipe(offerName(token)), token)
 	if err != nil {
-		return nil, nil
+		return nil, nil, err
 	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
-		_ = handover.Close()
-		return nil, nil
+		return nil, nil, errors.Join(err, handover.Close())
 	}
-	return listener, &takenPort{handover: handover, addressFile: addressFile, known: known}
+	return listener, handover, nil
 }
 
 func (t *takenPort) finish(p *AccessProxy) {
@@ -87,6 +84,12 @@ func (t *takenPort) finish(p *AccessProxy) {
 			return
 		}
 		if time.Now().After(deadline) {
+			p.mu.Lock()
+			stopped := p.stopped
+			p.mu.Unlock()
+			if stopped { // the recorded address is the next hostd's now
+				return
+			}
 			slog.Warn("apps that use the local proxy's SOCKS5 address need the new one (pb exit status): another program took the port", "error", err)
 			if err := recordAddress(t.addressFile, p.port); err != nil {
 				slog.Warn("the local proxy's address is not known to pb", "error", err)
@@ -101,9 +104,10 @@ func (t *takenPort) finish(p *AccessProxy) {
 	}
 	second := p.accept(listener)
 	p.mu.Lock()
+	stopped := p.stopped
 	p.second = second
 	p.mu.Unlock()
-	if p.runContext.Err() != nil { // Close did not see it
+	if stopped { // StopAccepting did not see it
 		_ = second.Close()
 		return
 	}

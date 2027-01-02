@@ -8,6 +8,7 @@ import (
 	"github.com/paperboat-oss/paperboat/shared/safego"
 	"github.com/paperboat-oss/paperboat/shared/supportref"
 	"log/slog"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -131,7 +132,9 @@ func (s *AccessService) Start(ctx context.Context) error {
 	s.cancel = cancel
 	s.done = make(chan struct{})
 	s.pacURL = pacURL
-	if !discoveryFailed { // installed, or there is nothing to install
+	// Installed, or there is nothing to install. On Windows nothing of the hostd before this one is left in the setting after Recover:
+	// waiting for the server would only keep the recorded port from the apps that were given it.
+	if !discoveryFailed || runtime.GOOS == "windows" {
 		proxy.settled()
 	}
 	go s.monitor(runContext, proxy, s.done, discoveryFailed, recoverFirst)
