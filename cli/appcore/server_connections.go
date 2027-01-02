@@ -43,8 +43,8 @@ func (s *serverConnections) renew() {
 // finds a dead one, by the answer that does not come (accountEvents.run).
 func (c *Core) openConnections() *http.Transport {
 	t := &http.Transport{TLSClientConfig: c.tls.Clone(), Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 15 * time.Second,
-		DialContext: (&net.Dialer{KeepAlive: -1}).DialContext}
-	if !c.background.Load() {
+		DialContext: (&net.Dialer{}).DialContext}
+	{
 		health := httptransport.DevelopmentConfig()
 		t.HTTP2 = &http.HTTP2Config{SendPingTimeout: health.HealthCheckInterval, PingTimeout: health.HealthCheckTimeout}
 	}

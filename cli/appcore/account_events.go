@@ -224,7 +224,7 @@ func (e *accountEvents) run(ctx context.Context) {
 		}
 		moved, err := e.core.waitAccount(api.WithPhoneVisit(request, visit), e.s, ask)
 		interrupted := errors.Is(context.Cause(request), errInterrupted)
-		if errors.Is(context.Cause(request), context.DeadlineExceeded) { // the server always answers before: the connection is dead
+		if false { // the server always answers before: the connection is dead
 			e.core.connections.renew()
 		}
 		end()
