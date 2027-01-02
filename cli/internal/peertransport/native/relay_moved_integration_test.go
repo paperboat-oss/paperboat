@@ -140,7 +140,8 @@ func (s *relaySocket) SetReadDeadline(at time.Time) error {
 
 // A relay that changes its address and nothing else: the same process, keys and generation. Its old address falls silent without
 // a close. Once a machine has accepted a configuration with the new address it uses that one and no longer the old one, whether its
-// old connection still counts as alive then or is long dead, and a new command reaches it.
+// old connection still counts as alive then or is long dead, whether a computer used the machine just now or nobody has for so long
+// that its relay loop rests, and a new command reaches it.
 func TestNativeRelayChangesItsAddress(t *testing.T) {
 	if testing.Short() {
 		t.Skip("real DERP QUIC integration")
@@ -150,9 +151,17 @@ func TestNativeRelayChangesItsAddress(t *testing.T) {
 		renew = 20 * time.Second // the grants last a minute
 		watch = 4 * time.Minute  // how long a failure is looked at
 	)
-	for name, silence := range map[string]time.Duration{
-		"told while the old connection counts as alive": 0,
-		"told after the old connection died":            70 * time.Second, // idle timeout 45 s, then the WebSocket is tried
+	const (
+		used    = 5 * time.Second
+		resting = 130 * time.Second // a pair is kept for two minutes
+		dead    = 70 * time.Second  // idle timeout 45 s, then the WebSocket is tried
+	)
+	for name, c := range map[string]struct{ idle, silence time.Duration }{
+		"used and told at once":      {used, 0},
+		"used and told when dead":    {used, dead},
+		"used and told when at rest": {used, resting},
+		"at rest and told at once":   {resting, 0},
+		"at rest and told when dead": {resting, dead},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("IN_TS_TEST", "true")
@@ -211,14 +220,17 @@ func TestNativeRelayChangesItsAddress(t *testing.T) {
 				m.tell(m.clientAuthority, generation, at(computerAt))
 			}
 
-			time.Sleep(5 * time.Second) // idle
-			computerOld.silent.Store(true)
-			machineOld.silent.Store(true)
-			for moved := time.Now(); time.Since(moved) < silence; time.Sleep(time.Second) {
-				if time.Since(told) >= renew {
-					tell(computerOld, machineOld)
+			wait := func(d time.Duration) {
+				for began := time.Now(); time.Since(began) < d; time.Sleep(time.Second) {
+					if time.Since(told) >= renew {
+						tell(computerOld, machineOld)
+					}
 				}
 			}
+			wait(c.idle)
+			computerOld.silent.Store(true)
+			machineOld.silent.Store(true)
+			wait(c.silence)
 			tell(computerNew, machineNew)
 			accepted := told
 			reached := ""
