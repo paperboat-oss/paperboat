@@ -428,7 +428,7 @@ func (s *Service) Redeem(ctx context.Context, in RedeemRequest) (RedeemResult, e
 		var policyMembershipGeneration, policyBindingGeneration *int64
 		var txExp, handExp, authExp time.Time
 		var redeemed *time.Time
-		err := tx.QueryRow(ctx, `SELECT state_hash,handoff_hash,hostname,return_path,account_id,resource_kind,resource_id,resource_generation,route_id,viewer_policy_generation,owner_fingerprint,owner_account_id,access_mode,team_id,team_generation,membership_generation,binding_generation,grant_generation,trusted_session_id,trusted_session_version,trusted_session_expires_at,expires_at,handoff_expires_at,redeemed_at,viewer_policy_team_id,viewer_policy_membership_generation,viewer_policy_binding_generation FROM browser_access_transactions WHERE transaction_id=$1 FOR UPDATE`, in.TransactionID).Scan(&stateRaw, &handoffRaw, &storedHost, &returnPath, &account, &kind, &id, &gen, &routeID, &policyGeneration, &leaseOwner, &owner, &mode, &teamID, &tg, &mg, &bg, &gg, &sessionID, &sessionVersion, &authExp, &txExp, &handExp, &redeemed, &policyTeam, &policyMembershipGeneration, &policyBindingGeneration)
+		err := tx.QueryRow(ctx, `SELECT state_hash,handoff_hash,hostname,return_path,account_id,resource_kind,resource_id,resource_generation,route_id,viewer_policy_generation,owner_fingerprint,owner_account_id,access_mode,team_id,team_generation,membership_generation,binding_generation,grant_generation,trusted_session_id,trusted_session_version,trusted_session_expires_at,expires_at,handoff_expires_at,redeemed_at,viewer_policy_team_id,viewer_policy_membership_generation,viewer_policy_binding_generation FROM browser_access_transactions s WHERE transaction_id=$1`+notFromBeforeSuspension+` FOR UPDATE`, in.TransactionID).Scan(&stateRaw, &handoffRaw, &storedHost, &returnPath, &account, &kind, &id, &gen, &routeID, &policyGeneration, &leaseOwner, &owner, &mode, &teamID, &tg, &mg, &bg, &gg, &sessionID, &sessionVersion, &authExp, &txExp, &handExp, &redeemed, &policyTeam, &policyMembershipGeneration, &policyBindingGeneration)
 		if err != nil {
 			return mapMissing(err)
 		}
@@ -487,6 +487,10 @@ ORDER BY last_seen_at DESC, issued_at DESC, grant_id DESC OFFSET $3)`, account, 
 	return out, err
 }
 
+// notFromBeforeSuspension: a sign-in (s) from before its team was suspended stays ended when the suspension is lifted.
+const notFromBeforeSuspension = ` AND NOT EXISTS(SELECT 1 FROM teams t WHERE t.team_id=s.team_id AND t.suspended_generation>s.team_generation
+ OR t.team_id=s.viewer_policy_team_id AND t.suspended_generation>s.viewer_policy_team_generation)`
+
 func (s *Service) Authorize(ctx context.Context, in AuthorizeRequest) (Authorization, error) {
 	h := digest(in.Token)
 	return s.authorize(ctx, in.Host, in.ResourceKind, in.ResourceID, in.RouteID, `token_hash=$1`, h[:], false)
@@ -506,9 +510,7 @@ func (s *Service) authorize(ctx context.Context, host, kind, id, route, predicat
 	now := s.now()
 	var out Authorization
 	err = s.db.InTx(ctx, func(ctx context.Context, tx *db.Tx) error {
-		q := `SELECT grant_id,account_id,hostname,resource_kind,resource_id,resource_generation,route_id,viewer_policy_generation,owner_fingerprint,owner_account_id,access_mode,team_id,membership_generation,binding_generation,grant_generation,trusted_session_id,trusted_session_version,issued_at,expires_at,absolute_expires_at,trusted_session_expires_at,viewer_policy_team_id,viewer_policy_membership_generation,viewer_policy_binding_generation FROM browser_access_sessions WHERE ` + predicate + ` AND revoked_at IS NULL
- AND NOT EXISTS(SELECT 1 FROM teams t WHERE t.team_id=browser_access_sessions.team_id AND t.suspended_generation>browser_access_sessions.team_generation
-  OR t.team_id=viewer_policy_team_id AND t.suspended_generation>viewer_policy_team_generation) FOR UPDATE`
+		q := `SELECT grant_id,account_id,hostname,resource_kind,resource_id,resource_generation,route_id,viewer_policy_generation,owner_fingerprint,owner_account_id,access_mode,team_id,membership_generation,binding_generation,grant_generation,trusted_session_id,trusted_session_version,issued_at,expires_at,absolute_expires_at,trusted_session_expires_at,viewer_policy_team_id,viewer_policy_membership_generation,viewer_policy_binding_generation FROM browser_access_sessions s WHERE ` + predicate + ` AND revoked_at IS NULL` + notFromBeforeSuspension + ` FOR UPDATE`
 		var grant, account, storedHost, skind, sid, storedRoute, owner, mode, trustedSessionID string
 		var storedTeam *string
 		var storedPolicyTeam *string

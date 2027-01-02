@@ -341,6 +341,9 @@ func (s *Service) Issue(ctx context.Context, in IssueRequest) (IssueResult, erro
 	return out, nil
 }
 
+// notFromBeforeSuspension: a credential from before its team was suspended stays ended when the suspension is lifted.
+const notFromBeforeSuspension = ` AND NOT EXISTS(SELECT 1 FROM teams t WHERE t.team_id=inspector_credentials.team_id AND t.suspended_generation>inspector_credentials.team_generation)`
+
 // Authorize re-resolves current authority for a presented credential and
 // returns a 10-second decision. The daemon machine account must equal the
 // resource owner, keeping enforcement on owner infrastructure. Every drift
@@ -358,7 +361,7 @@ func (s *Service) Authorize(ctx context.Context, in AuthorizeRequest) (Decision,
 		var resourceGen, routeGen, targetGen int64
 		var tg, mg, bg, gg *int64
 		var expiry time.Time
-		if e := tx.QueryRow(ctx, `SELECT credential_id,account_id,resource_kind,resource_id,route_id,action,resource_generation,route_generation,target_generation,owner_account_id,team_id,team_generation,membership_generation,binding_generation,grant_generation,expires_at FROM inspector_credentials WHERE token_hash=$1 AND revoked_at IS NULL FOR UPDATE`, h[:]).Scan(&credential, &account, &skind, &sid, &sroute, &saction, &resourceGen, &routeGen, &targetGen, &owner, &team, &tg, &mg, &bg, &gg, &expiry); e != nil {
+		if e := tx.QueryRow(ctx, `SELECT credential_id,account_id,resource_kind,resource_id,route_id,action,resource_generation,route_generation,target_generation,owner_account_id,team_id,team_generation,membership_generation,binding_generation,grant_generation,expires_at FROM inspector_credentials WHERE token_hash=$1 AND revoked_at IS NULL`+notFromBeforeSuspension+` FOR UPDATE`, h[:]).Scan(&credential, &account, &skind, &sid, &sroute, &saction, &resourceGen, &routeGen, &targetGen, &owner, &team, &tg, &mg, &bg, &gg, &expiry); e != nil {
 			return mapMissing(e)
 		}
 		if skind != in.ResourceKind || sid != in.ResourceID || sroute != in.RouteID || saction != in.Action || !expiry.After(now) {
@@ -482,7 +485,7 @@ func (s *Service) ResolveBrowserCredential(ctx context.Context, account, credent
 		var resourceGen int64
 		var tg, mg, bg, gg *int64
 		var expiry time.Time
-		if e := tx.QueryRow(ctx, `SELECT resource_kind,resource_id,route_id,action,resource_generation,owner_account_id,team_id,team_generation,membership_generation,binding_generation,grant_generation,expires_at FROM inspector_credentials WHERE credential_id=$1 AND account_id=$2 AND revoked_at IS NULL`, credentialID, account).Scan(&kind, &id, &route, &action, &resourceGen, &owner, &team, &tg, &mg, &bg, &gg, &expiry); e != nil {
+		if e := tx.QueryRow(ctx, `SELECT resource_kind,resource_id,route_id,action,resource_generation,owner_account_id,team_id,team_generation,membership_generation,binding_generation,grant_generation,expires_at FROM inspector_credentials WHERE credential_id=$1 AND account_id=$2 AND revoked_at IS NULL`+notFromBeforeSuspension, credentialID, account).Scan(&kind, &id, &route, &action, &resourceGen, &owner, &team, &tg, &mg, &bg, &gg, &expiry); e != nil {
 			return mapMissing(e)
 		}
 		if !expiry.After(now) {

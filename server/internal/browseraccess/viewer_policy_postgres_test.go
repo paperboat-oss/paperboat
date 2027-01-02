@@ -231,6 +231,12 @@ func TestBrowserViewerPolicyPostgres(t *testing.T) {
 	if _, err = svc.Authorize(ctx, AuthorizeRequest{Token: issueBrowserToken(t, svc, ctx, teamViewer, sessionIDs[teamViewer], host, "/a/page", now), Host: host, ResourceKind: "tunnel", ResourceID: tunnel, RouteID: routeA}); err != nil {
 		t.Errorf("sign-in with the plan back: %v", err)
 	}
+	if begin, err = svc.Begin(ctx, BeginRequest{Host: host, ReturnPath: "/a/page"}); err != nil {
+		t.Fatal(err)
+	}
+	if signingIn, err = svc.Issue(ctx, IssueRequest{TransactionID: begin.TransactionID, Principal: auth.Session{ID: sessionIDs[teamViewer], UserID: teamViewer}}); err != nil || signingIn.Denied {
+		t.Fatalf("sign in: %+v, %v", signingIn, err)
+	}
 	exec(`UPDATE paperboat.teams SET suspended=true,suspended_at=$2,suspended_by=$3,generation=generation+1 WHERE team_id=$1`, team, now, owner)
 	if _, err = svc.Authorize(ctx, AuthorizeRequest{Token: reboundTeamToken, Host: host, ResourceKind: "tunnel", ResourceID: tunnel, RouteID: routeA}); !errors.Is(err, ErrNotAuthorized) {
 		t.Fatalf("suspended team retained browser access: %v", err)
@@ -238,6 +244,9 @@ func TestBrowserViewerPolicyPostgres(t *testing.T) {
 	exec(`UPDATE paperboat.teams SET suspended=false,suspended_at=NULL,suspended_by=NULL,generation=generation+1 WHERE team_id=$1`, team)
 	if _, err = svc.Authorize(ctx, AuthorizeRequest{Token: reboundTeamToken, Host: host, ResourceKind: "tunnel", ResourceID: tunnel, RouteID: routeA}); !errors.Is(err, ErrNotAuthorized) {
 		t.Fatalf("suspended-and-reactivated team revived an old browser session: %v", err)
+	}
+	if _, err = svc.Redeem(ctx, RedeemRequest{TransactionID: begin.TransactionID, State: begin.State, Handoff: signingIn.Handoff, Host: host, Origin: begin.LoginOrigin}); !errors.Is(err, ErrNotAuthorized) {
+		t.Errorf("sign-in from before the suspension: %v", err)
 	}
 	reactivatedTeamToken := issueBrowserToken(t, svc, ctx, teamViewer, sessionIDs[teamViewer], host, "/a/page", now)
 	if _, err = svc.Authorize(ctx, AuthorizeRequest{Token: reactivatedTeamToken, Host: host, ResourceKind: "tunnel", ResourceID: tunnel, RouteID: routeA}); err != nil {

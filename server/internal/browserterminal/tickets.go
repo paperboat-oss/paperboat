@@ -230,8 +230,9 @@ func ticketHash(value string) ([sha256.Size]byte, bool) {
 const cliSessionActive = `cli.state='active' AND cli.api_token_id IS NULL AND cli.recipe_id IS NULL AND account.status='active'`
 
 // ticketPrincipalActive holds while the ticket's principal may still use it: the account's browser
-// session and account, the guest's session and its terminal's current access code, or the share itself.
-const ticketPrincipalActive = `((ticket.cli_client_session_id IS NOT NULL AND EXISTS(
+// session and account, the guest's session and its terminal's current access code, or the share itself. A ticket from
+// before the team that the terminal is shared with was suspended stays ended when the suspension is lifted.
+const ticketPrincipalActive = `(((ticket.cli_client_session_id IS NOT NULL AND EXISTS(
    SELECT 1 FROM cli_client_sessions cli JOIN users account ON account.id=cli.user_id
    WHERE cli.id=ticket.cli_client_session_id AND cli.user_id=ticket.user_id AND ` + cliSessionActive + `))
    OR ((ticket.guest_session_id IS NULL AND EXISTS(
@@ -244,7 +245,9 @@ const ticketPrincipalActive = `((ticket.cli_client_session_id IS NOT NULL AND EX
     AND c.enabled AND c.generation=g.code_generation AND c.generation=ticket.policy_generation AND coalesce(terminal_policy_role('',g.terminal_session_id,NULL),g.role,c.role)=ticket.role))
    OR (ticket.user_id IS NULL AND ticket.guest_session_id IS NULL AND EXISTS(
     SELECT 1 FROM recording_shares share WHERE share.id=ticket.recording_share_id AND share.recording_id=ticket.recording_id
-    AND (share.expires_at IS NULL OR share.expires_at>now())))))`
+    AND (share.expires_at IS NULL OR share.expires_at>now())))))
+   AND NOT (ticket.team_generation>0 AND EXISTS(SELECT 1 FROM terminal_browser_access_policies p JOIN teams t ON t.team_id=p.team_id
+    WHERE p.terminal_session_id=ticket.terminal_session_id AND t.suspended_generation>ticket.team_generation)))`
 
 const ticketColumns = `coalesce(ticket.user_id,''),coalesce(ticket.browser_session_id,''),coalesce(ticket.terminal_session_id,''),coalesce(ticket.inspector_credential_id,''),ticket.origin,ticket.role,ticket.policy_generation,ticket.team_generation,ticket.membership_generation,ticket.binding_generation,ticket.browser_public_key_sha256,ticket.expires_at,coalesce(ticket.guest_session_id,''),coalesce(ticket.recording_id,''),coalesce(ticket.machine_id,''),coalesce(ticket.recording_share_id,''),coalesce(ticket.cli_client_session_id,'')`
 
