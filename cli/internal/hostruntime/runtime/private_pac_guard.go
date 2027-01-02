@@ -105,7 +105,7 @@ func (g guardPAC) refreshLoop(ctx context.Context, done chan struct{}) {
 			return
 		case <-gone:
 			timer.Stop()
-			gone, retries = nil, guardPACRetries
+			gone = nil
 			continue
 		case <-timer.C:
 		}
