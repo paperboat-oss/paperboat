@@ -82,7 +82,7 @@ sends the results to the [status page](../../status/README.md).
 | `skew.sh`, `api_compat.py` | the previous release against the new one |
 | `check_fleet_deployed.py` | every public version endpoint reports the new commit |
 | `release-version.sh`, `web-sourcemaps.sh` | the version format, the web apps' source maps |
-| `check-candidate-set.sh`, `create-github-release.sh`, `sign-checksums.sh`, `add-file-schemas.sh`, `upload-release-assets.sh`, `verify-release-assets.sh`, `origin-identity.sh`, `validate_endpoints.py` | steps of `release.yml` (and the TUF workflows) that more than one job runs |
+| `check-candidate-set.sh`, `create-github-release.sh`, `sign-checksums.sh`, `add-file-schemas.sh`, `upload-release-assets.sh`, `verify-release-assets.sh`, `origin_access.py`, `validate_endpoints.py` | steps of `release.yml` (and the TUF workflows) that more than one job runs |
 
 ## Licence
 

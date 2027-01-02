@@ -76,6 +76,32 @@ class TUFWorkflowSignerTest(unittest.TestCase):
                 metadata = runner / "tuf-candidate/metadata/root.json"
                 self.assertEqual(metadata.is_file(), status == 42)
 
+    def test_only_protected_jobs_join_the_tailnet_and_before_they_publish(self):
+        join, users = "./.github/actions/join-tailnet", set()
+        for file in sorted(ROOT.glob(".github/workflows/*.yml")):
+            workflow = yaml.safe_load(file.read_text())
+            self.assertNotIn("tailscale/github-action", file.read_text(), "join through the one action")
+            for name, job in workflow["jobs"].items():
+                steps = job.get("steps", [])
+                joins = [i for i, step in enumerate(steps) if step.get("uses") == join]
+                reach = [i for i, step in enumerate(steps) if re.search(r"root@\$RELEASE_HOST|\bgh release (?:create|edit|upload)|create-github-release", step.get("run", ""))]
+                if not joins:
+                    self.assertFalse([i for i in reach if "root@" in steps[i]["run"]], f"{file.name} {name}")
+                    self.assertNotIn("id-token", job.get("permissions", {}), f"{file.name} {name}")
+                    continue
+                users.add((file.name, name))
+                self.assertLess(joins[0], min(reach), f"{file.name} {name}")
+                self.assertEqual(job["environment"], "paperboat-tuf-published")
+                self.assertEqual(job["permissions"]["id-token"], "write")
+                triggers = workflow[True]  # YAML reads the key "on" as true
+                self.assertLessEqual(set(triggers), {"push", "workflow_dispatch", "schedule"}, file.name)
+                self.assertEqual(list(triggers.get("push", {"tags": 0})), ["tags"], file.name)
+        self.assertEqual(users, {("release.yml", "release-authority"), ("release.yml", "release-publication"), ("release.yml", "selfhost-release"),
+                                 ("tuf-refresh.yml", "refresh"), ("tuf-rollout.yml", "rollout")})
+        action = yaml.safe_load((ROOT / ".github/actions/join-tailnet/action.yml").read_text())["runs"]["steps"][0]
+        self.assertRegex(action["uses"], r"^tailscale/github-action@[0-9a-f]{40}$")
+        self.assertEqual(action["with"]["tags"], "tag:ci")
+
     def test_nothing_is_signed_before_an_anonymous_client_sees_the_release_public(self):
         publication = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
         names = [s.get("name") for s in publication["jobs"]["release-publication"]["steps"]]
