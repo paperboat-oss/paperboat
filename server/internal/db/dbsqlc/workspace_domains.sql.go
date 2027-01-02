@@ -23,7 +23,7 @@ SET ownership_state = $1,
     verified_at = CASE WHEN $1 = 'verified' THEN coalesce(verified_at, $4)
                        WHEN $1 = 'failed' AND purpose = 'private' THEN NULL ELSE verified_at END,
     updated_at = $4
-WHERE id = $7
+WHERE id = $7 AND dns_next_check_at = $8
 `
 
 type ApplyWorkspaceDomainDNSObservationParams struct {
@@ -34,9 +34,11 @@ type ApplyWorkspaceDomainDNSObservationParams struct {
 	NextCheckAt     time.Time
 	PrivateReady    bool
 	ID              string
+	CheckedFor      time.Time
 }
 
 // A private domain that failed for good is no longer given to the workspace's computers (workspace.Service.List).
+// checked_for is the time this check was due: another one means that somebody asked for a new check, or another worker did this one.
 func (q *Queries) ApplyWorkspaceDomainDNSObservation(ctx context.Context, arg ApplyWorkspaceDomainDNSObservationParams) error {
 	_, err := q.db.Exec(ctx, applyWorkspaceDomainDNSObservation,
 		arg.OwnershipState,
@@ -46,6 +48,7 @@ func (q *Queries) ApplyWorkspaceDomainDNSObservation(ctx context.Context, arg Ap
 		arg.NextCheckAt,
 		arg.PrivateReady,
 		arg.ID,
+		arg.CheckedFor,
 	)
 	return err
 }
