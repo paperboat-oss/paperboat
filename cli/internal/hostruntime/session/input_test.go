@@ -1,9 +1,11 @@
 package session
 
 import (
+	"context"
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	helperconfig "github.com/paperboat-oss/paperboat/cli/internal/hostruntime/config"
@@ -35,6 +37,19 @@ func (w *countingWriter) Write(p []byte) (int, error) {
 		return len(p), w.err
 	}
 	return w.n, w.err
+}
+
+// dyingContext is the request of a worker that is killed between the first look at it and the next.
+type dyingContext struct {
+	context.Context
+	looks atomic.Int32
+}
+
+func (c *dyingContext) Err() error {
+	if c.looks.Add(1) > 1 {
+		return context.Canceled
+	}
+	return nil
 }
 
 func TestInputDuplicateWritesExactlyOnce(t *testing.T) {

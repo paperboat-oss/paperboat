@@ -5,25 +5,11 @@ package session
 import (
 	"context"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/pty"
 )
-
-// dyingContext is the request of a worker that is killed between the first look at it and the next.
-type dyingContext struct {
-	context.Context
-	looks atomic.Int32
-}
-
-func (c *dyingContext) Err() error {
-	if c.looks.Add(1) > 1 {
-		return context.Canceled
-	}
-	return nil
-}
 
 func lostCallerTerminal(t *testing.T, script string) (*Manager, Snapshot, func() string) {
 	manager, root, shell := realManager(t)
