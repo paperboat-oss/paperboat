@@ -394,7 +394,12 @@ func (s *Service) observeTerminalState(ctx context.Context, item SharedTerminalS
 		return item, nil
 	}
 	var closedAt sql.NullTime
-	if err = s.db.SQL().QueryRowContext(ctx, `UPDATE user_machine_terminal_sessions SET runtime_state=$2,runtime_generation=CASE WHEN coalesce(runtime_generation,0)<=$4::bigint THEN nullif($4::bigint,0) ELSE runtime_generation END,closed_at=CASE WHEN $2 IN ('closed','exited','deleted') THEN coalesce(closed_at,now()) ELSE NULL END,closed_reason=`+terminalSnapshotClosedReasonSQL+`,last_runtime_sync_at=now(),last_runtime_sequence=$3,updated_at=now() WHERE id=$1 RETURNING closed_at,desired_state,coalesce(closed_reason,'')`, item.ID, snap.State, int64(snap.LatestSequence), int64(min(snap.Generation, math.MaxInt64))).Scan(&closedAt, &item.DesiredState, &item.ClosedReason); err != nil {
+	// A session that was closed already when the host was asked ($5) was only presumed gone: the host's answer stands.
+	err = s.db.SQL().QueryRowContext(ctx, `UPDATE user_machine_terminal_sessions SET runtime_state=$2,runtime_generation=CASE WHEN coalesce(runtime_generation,0)<=$3::bigint THEN nullif($3::bigint,0) ELSE runtime_generation END,closed_at=CASE WHEN $2 IN ('closed','exited','deleted') THEN coalesce(closed_at,now()) ELSE NULL END,closed_reason=`+terminalSnapshotClosedReasonSQL+`,last_runtime_sync_at=now(),last_runtime_sequence=$4,updated_at=now() WHERE id=$1 AND (runtime_state=$5 OR `+terminalNotEndedMeanwhileSQL+`) RETURNING closed_at,desired_state,coalesce(closed_reason,'')`, item.ID, snap.State, int64(min(snap.Generation, math.MaxInt64)), int64(snap.LatestSequence), item.RuntimeState).Scan(&closedAt, &item.DesiredState, &item.ClosedReason)
+	if errors.Is(err, sql.ErrNoRows) { // it ended while the host was asked: the end stands
+		err = s.db.SQL().QueryRowContext(ctx, `SELECT runtime_state,coalesce(runtime_generation,0),closed_at,desired_state,coalesce(closed_reason,'') FROM user_machine_terminal_sessions WHERE id=$1`, item.ID).Scan(&snap.State, &snap.Generation, &closedAt, &item.DesiredState, &item.ClosedReason)
+	}
+	if err != nil {
 		return item, err
 	}
 	item.ExpiresAt = terminalSessionExpiresAt(snap.State, closedAt)
