@@ -2,6 +2,8 @@ package tailnet
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -14,7 +16,7 @@ import (
 )
 
 // answeringRegionalEngine connects to the relays in answers and answers every control packet there as the peer, after the
-// delay given for the relay; no other relay connects.
+// delay given for the relay, unless it is relay_silent, which no peer is on; no other relay connects.
 type answeringRegionalEngine struct {
 	failingRegionalEngine
 	mu        sync.Mutex
@@ -24,11 +26,12 @@ type answeringRegionalEngine struct {
 	pauses    int
 	nodes     []RegionalNode
 	recovery  *regionalRecovery
-	peer      *regionalControl
-	peerKey   key.NodePublic
+	peers     map[key.NodePublic]*regionalControl
+	second    key.NodePublic
+	dialed    map[key.NodePublic]string // the peer that is dialed whenever this one is probed
 	clientKey key.NodePublic
-	routes    []tailcfg.DERPRegionID // what the peer's route was set to
-	unproven  bool
+	routes    []tailcfg.DERPRegionID       // what a peer's route was set to
+	guessed   map[key.NodePublic]time.Time // when each peer's provisional route was set
 }
 
 func (e *answeringRegionalEngine) answering(id tailcfg.DERPRegionID) (RegionalNode, time.Duration, bool) {
@@ -82,16 +85,22 @@ func (e *answeringRegionalEngine) PrepareRelay(ctx context.Context, id tailcfg.D
 	}
 }
 
-func (e *answeringRegionalEngine) SendRelayControl(_ key.NodePublic, id tailcfg.DERPRegionID, packet []byte) error {
+func (e *answeringRegionalEngine) SendRelayControl(peer key.NodePublic, id tailcfg.DERPRegionID, packet []byte) error {
+	e.mu.Lock()
+	dialed := e.dialed[peer]
+	e.mu.Unlock()
+	if dialed != "" {
+		time.AfterFunc(time.Millisecond, func() { e.recovery.authority.BindRegionalPeer(dialed) })
+	}
 	node, delay, ok := e.answering(id)
-	if !ok || e.lost(id) {
+	if !ok || node.NodeID == "relay_silent" || e.lost(id) {
 		return nil
 	}
-	reply, _ := e.peer.handle(e.clientKey, node, 1, packet, func() error { return nil }, "derp_quic")
+	reply, _ := e.peers[peer].handle(e.clientKey, node, 1, packet, func() error { return nil }, "derp_quic")
 	if len(reply) == 0 {
 		return nil
 	}
-	deliver := func() { e.recovery.inbox <- regionalInbound{id, e.peerKey, reply} }
+	deliver := func() { e.recovery.inbox <- regionalInbound{id, peer, reply} }
 	if delay == 0 {
 		deliver()
 	} else {
@@ -100,26 +109,47 @@ func (e *answeringRegionalEngine) SendRelayControl(_ key.NodePublic, id tailcfg.
 	return nil
 }
 
-func (e *answeringRegionalEngine) SetPeerRelayRegion(_ key.NodePublic, id tailcfg.DERPRegionID) error {
+func (e *answeringRegionalEngine) SetPeerRelayRegion(peer key.NodePublic, id tailcfg.DERPRegionID) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.routes, e.unproven = append(e.routes, id), false
+	e.routes = append(e.routes, id)
+	delete(e.guessed, peer)
 	return nil
 }
 
-func (e *answeringRegionalEngine) PeerRelayUnproven(key.NodePublic) bool {
+func (e *answeringRegionalEngine) SettleProvisionalRelays(peer key.NodePublic, id tailcfg.DERPRegionID, before time.Time) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.unproven
+	if !e.guessed[peer].IsZero() {
+		e.routes = append(e.routes, id)
+		delete(e.guessed, peer)
+	}
+	maps.DeleteFunc(e.guessed, func(_ key.NodePublic, at time.Time) bool { return at.Before(before) })
 }
 
-// startAnsweringRecovery runs the recovery loop of a machine paired with one peer over the relays ids, each in its own region.
+// guess gives every peer a provisional route, as dials do while no relay is confirmed.
+func (e *answeringRegionalEngine) guess() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for peer := range e.peers {
+		e.guessed[peer] = time.Now()
+	}
+}
+
+func (e *answeringRegionalEngine) guesses() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.guessed)
+}
+
+// startAnsweringRecovery runs the recovery loop of a machine paired with the first of two peers over the relays ids, each in its own region.
 func startAnsweringRecovery(t *testing.T, ids []string, answers map[string]time.Duration) (*regionalRecovery, *answeringRegionalEngine) {
 	t.Helper()
 	a, cfg, signer, _ := networkTestAuthority(t)
-	now, remote := time.Now().Unix(), key.NewNode()
+	now, remote, second := time.Now().Unix(), key.NewNode(), key.NewNode()
 	cfg.ExpiresAt, cfg.Peers[0].Scopes[0].ExpiresAt = now+600, now+600
 	cfg.Peers[0].Identity = networkTestBinding("machine", "machine_test", "fd7a:115c:a1e0::2", remote)
+	cfg.Peers = append(cfg.Peers, NetworkPeer{Identity: networkTestBinding("machine", "machine_second", "fd7a:115c:a1e0::3", second), Scopes: slices.Clone(cfg.Peers[0].Scopes)})
 	if err := a.Apply(t.Context(), networkToken(t, signer, cfg)); err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +161,8 @@ func startAnsweringRecovery(t *testing.T, ids []string, answers map[string]time.
 	}
 	a.regional = &RegionalCandidates{IssuedAt: now, ExpiresAt: now + 600, Nodes: nodes}
 	r := a.newRegionalRecoveryLocked()
-	e := &answeringRegionalEngine{answers: answers, nodes: nodes, recovery: r, peer: newRegionalControl(remote, time.Now), peerKey: remote.Public(), clientKey: a.private.Public()}
+	e := &answeringRegionalEngine{answers: answers, nodes: nodes, recovery: r, clientKey: a.private.Public(), guessed: map[key.NodePublic]time.Time{}, dialed: map[key.NodePublic]string{}, second: second.Public(),
+		peers: map[key.NodePublic]*regionalControl{remote.Public(): newRegionalControl(remote, time.Now), second.Public(): newRegionalControl(second, time.Now)}}
 	r.engine, r.peerID = e, cfg.Peers[0].Identity.EndpointID
 	a.relay.recovery = r
 	ctx, cancel := context.WithCancel(t.Context())
@@ -277,15 +308,42 @@ func TestAnUnprovenRouteIsSetBackToTheSelectedRelayOnce(t *testing.T) {
 			t.Fatalf("a healthy route was set again: %v", got)
 		}
 		e.set("relay_used", false)
-		e.mu.Lock()
-		e.unproven = true
-		e.mu.Unlock()
+		e.guess()
 		if got := routes(time.Minute); len(got) != 0 {
 			t.Fatalf("a route was set to a relay that does not answer: %v", got)
 		}
 		e.set("relay_used", true)
 		if got := routes(time.Minute); len(got) != 1 || got[0] != regionalID("relay_used") {
 			t.Fatalf("routes set after a provisional one: %v, want relay_used once", got)
+		}
+	})
+}
+
+// Terminals to different machines return at once after an outage: a dial of the second peer falls into every sweep of the first and the
+// other way round. The relay is confirmed and every guess ended all the same.
+func TestDialsDuringASweepDoNotKeepTheGuessesOfAnOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, e := startAnsweringRecovery(t, []string{"relay_silent", "relay_used"}, map[string]time.Duration{"relay_used": 10 * time.Millisecond})
+		time.Sleep(20 * time.Second)
+		e.set("relay_silent", true)
+		e.set("relay_used", false)
+		time.Sleep(time.Minute)
+		if got := r.statusNow(); got.NodeID != "" {
+			t.Fatalf("a relay is confirmed in the outage: %+v", got)
+		}
+		e.guess()
+		e.mu.Lock()
+		for peer := range e.peers {
+			e.dialed[peer] = "machine_second"
+			if peer == e.second {
+				e.dialed[peer] = "machine_test"
+			}
+		}
+		e.mu.Unlock()
+		e.set("relay_used", true)
+		time.Sleep(10 * time.Second)
+		if got := r.statusNow(); got.NodeID != "relay_used" || e.guesses() != 0 {
+			t.Fatalf("10 s after the relay is back the status is %+v and %d peers are still on their guess", got, e.guesses())
 		}
 	})
 }

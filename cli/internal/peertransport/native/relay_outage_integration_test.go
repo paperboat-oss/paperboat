@@ -3,34 +3,26 @@ package native_test
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"net"
 	"testing"
 	"time"
 
+	"github.com/paperboat-oss/paperboat/cli/internal/peertransport/native"
 	"github.com/paperboat-oss/paperboat/cli/internal/peertransport/tailnet"
 	"github.com/paperboat-oss/paperboat/shared/derpquic"
 
 	"tailscale.com/envknob"
+	"tailscale.com/tailcfg"
 )
 
-// A command during an outage of the relay both machines use is sent to another relay the computer has, which the machine is not on.
-// Once the relay is back the next command must go there again, after every outage, and not to the other one for as long as a reply
-// route lasts. When the machine is on the other relay too, a command gets through there during the outage.
-func TestNativeCommandDuringARelayOutageDoesNotKeepTheWrongRelay(t *testing.T) {
-	t.Run("the machine is on one relay", func(t *testing.T) { testCommandDuringRelayOutage(t, "home-relay") })
-	t.Run("the machine is on both", func(t *testing.T) { testCommandDuringRelayOutage(t, "home-relay", "other-relay") })
-}
-
-func testCommandDuringRelayOutage(t *testing.T, machineRelays ...string) {
-	if testing.Short() {
-		t.Skip("real DERP QUIC integration")
-	}
-	t.Setenv("IN_TS_TEST", "true")
-	envknob.SetenvForTest(t, "TS_DEBUG_ALWAYS_USE_DERP", "true")
-	pub, signer, _ := ed25519.GenerateKey(nil)
-	roots := x509.NewCertPool()
-	sockets, relays := map[string]*droppingPacketConn{}, map[string]*derpquic.Server{}
+// outageRelays starts two relays that are not linked with each other. A socket can be made to lose everything; nodes lists relays as the server does.
+func outageRelays(t *testing.T, pub ed25519.PublicKey) (roots *x509.CertPool, sockets map[string]*droppingPacketConn, relays map[string]*derpquic.Server, nodes func(ids ...string) []tailnet.RegionalNode) {
+	t.Helper()
+	roots = x509.NewCertPool()
+	sockets, relays = map[string]*droppingPacketConn{}, map[string]*derpquic.Server{}
 	for _, id := range []string{"other-relay", "home-relay"} {
 		relayTLS, _ := testTLS(t, "localhost")
 		leaf, err := x509.ParseCertificate(relayTLS.Certificates[0].Certificate[0])
@@ -53,7 +45,7 @@ func testCommandDuringRelayOutage(t *testing.T, machineRelays ...string) {
 		go func() { served <- relay.Serve(ctx, socket, relayTLS) }()
 		t.Cleanup(func() { stop(); _ = relay.Close(); _ = udp.Close(); <-served; relay.Wait() })
 	}
-	nodes := func(ids ...string) (nodes []tailnet.RegionalNode) {
+	return roots, sockets, relays, func(ids ...string) (nodes []tailnet.RegionalNode) {
 		now := time.Now().UTC().Truncate(time.Second)
 		for _, id := range ids {
 			nodes = append(nodes, tailnet.RegionalNode{NodeID: id, NodeGeneration: 1, ProcessEpoch: "epoch", Region: "test", FailureDomain: id, Roles: []string{"relay"}, Transports: []string{"derp_quic"},
@@ -61,6 +53,24 @@ func testCommandDuringRelayOutage(t *testing.T, machineRelays ...string) {
 		}
 		return nodes
 	}
+}
+
+// A command during an outage of the relay both machines use is sent to another relay the computer has, which the machine is not on.
+// Once the relay is back the next command must go there again, after every outage, and not to the other one for as long as a reply
+// route lasts. When the machine is on the other relay too, a command gets through there during the outage.
+func TestNativeCommandDuringARelayOutageDoesNotKeepTheWrongRelay(t *testing.T) {
+	t.Run("the machine is on one relay", func(t *testing.T) { testCommandDuringRelayOutage(t, "home-relay") })
+	t.Run("the machine is on both", func(t *testing.T) { testCommandDuringRelayOutage(t, "home-relay", "other-relay") })
+}
+
+func testCommandDuringRelayOutage(t *testing.T, machineRelays ...string) {
+	if testing.Short() {
+		t.Skip("real DERP QUIC integration")
+	}
+	t.Setenv("IN_TS_TEST", "true")
+	envknob.SetenvForTest(t, "TS_DEBUG_ALWAYS_USE_DERP", "true")
+	pub, signer, _ := ed25519.GenerateKey(nil)
+	roots, sockets, relays, nodes := outageRelays(t, pub)
 	m := newUpdatedMachine(t, pub, signer, roots, nodes("other-relay", "home-relay"))
 	m.home, m.endpoints = "home-relay", []string{"192.0.2.10:41641"} // an address that never answers
 	machine, _ := m.serve(1, nodes(machineRelays...))
@@ -125,5 +135,132 @@ func testCommandDuringRelayOutage(t *testing.T, machineRelays ...string) {
 				m.clientAuthority.RegionalStatus().NodeID, relays["other-relay"].Snapshot().DroppedBy[derpquic.DroppedUnauthorized]-astray, err)
 		}
 		t.Logf("outage %d: a command reached the machine %s after its relay was back", outage+1, time.Since(back).Round(100*time.Millisecond))
+	}
+}
+
+// Terminals to five machines return at once after an outage of their only relay. Their commands went to the other relay meanwhile; each
+// gets through within seconds all the same.
+func TestNativeTerminalsToFiveMachinesReturnAtOnceAfterARelayOutage(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real DERP QUIC integration")
+	}
+	t.Setenv("IN_TS_TEST", "true")
+	envknob.SetenvForTest(t, "TS_DEBUG_ALWAYS_USE_DERP", "true")
+	pub, signer, _ := ed25519.GenerateKey(nil)
+	roots, sockets, _, nodes := outageRelays(t, pub)
+	type endpoint struct {
+		binding   tailnet.NetworkBinding
+		tls       *tls.Config
+		authority *tailnet.Authority
+		disco     string
+	}
+	start := func(name, role, address string) (e endpoint) {
+		t.Helper()
+		var fingerprint string
+		e.tls, fingerprint = testTLS(t, name)
+		e.binding = tailnet.NetworkBinding{AccountID: "fleet", EndpointID: name, Role: role, EndpointGeneration: 1, QUICCertificateFingerprint: fingerprint, VirtualAddress: address}
+		if role == "machine" {
+			e.binding.MachineID, e.binding.MachineGeneration = name, 1
+		}
+		e.authority = testAuthority(t, e.binding, testKeys{"native_test": pub})
+		e.binding.WireGuardPublicKey, e.binding.KeyGeneration = prepareBinding(t, e.authority)
+		var err error
+		if e.disco, err = e.authority.DiscoveryPublicKey(); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	client := start("fleet-client", "cli", "fd7a:115c:a1e0::90")
+	var machines []endpoint
+	for i := range 5 {
+		machines = append(machines, start(fmt.Sprintf("fleet-machine-%d", i), "machine", fmt.Sprintf("fd7a:115c:a1e0::a%d", i)))
+	}
+	generation := uint64(0)
+	renew := func() { // the grants last a minute
+		t.Helper()
+		generation++
+		now := time.Now().UTC().Truncate(time.Second).Unix()
+		all := testConfiguration(now, generation, client.binding, machines[0].binding, "dial")
+		all.Peers = nil
+		for _, m := range machines {
+			c := testConfiguration(now, generation, m.binding, client.binding, "accept")
+			applyTestConfiguration(t, m.authority, signer, c)
+			applyRegionalAuthority(t, m.authority, signer, c, m.tls, m.disco, nodes("home-relay"))
+			peers := testPeers(m.binding, "dial", now+300)
+			peers[0].HomeRelay, peers[0].Endpoints = "home-relay", []string{"192.0.2.10:41641"} // an address that never answers
+			all.Peers = append(all.Peers, peers...)
+		}
+		applyTestConfiguration(t, client.authority, signer, all)
+		applyRegionalAuthority(t, client.authority, signer, all, client.tls, client.disco, nodes("other-relay", "home-relay"))
+	}
+	renew()
+	owner := func(e endpoint) (*native.Owner, *tailcfg.DERPRegion) {
+		t.Helper()
+		regions, err := e.authority.ConfigureRegionalRelays(regionalTLS(e.tls, roots))
+		if err != nil {
+			t.Fatal(err)
+		}
+		owner, err := native.NewOwner(native.Config{Authority: e.authority, TLS: e.tls})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = owner.Close() })
+		return owner, regions[0]
+	}
+	clientOwner, _ := owner(client)
+	var terminals []*updatedMachine
+	for _, m := range machines {
+		machineOwner, region := owner(m)
+		startRelayEchoServer(t, machineOwner, m.authority, region)
+		terminals = append(terminals, &updatedMachine{t: t, machine: m.binding, clientAuthority: client.authority, clientOwner: clientOwner})
+	}
+	// returned is when a command reached each machine, tried again and again from now on.
+	returned := func(within time.Duration) chan error {
+		results := make(chan error, len(terminals))
+		for i, m := range terminals {
+			go func() {
+				time.Sleep(time.Duration(i) * 300 * time.Millisecond)
+				for began := time.Now(); ; {
+					stream, err := m.open(5 * time.Second)
+					if err == nil {
+						err = m.answers(stream, 5*time.Second)
+						_ = stream.Close()
+					}
+					if err == nil || time.Since(began) > within {
+						results <- err
+						return
+					}
+				}
+			}()
+		}
+		return results
+	}
+	results := returned(20 * time.Second)
+	for range terminals {
+		if err := <-results; err != nil {
+			t.Fatalf("before the outage: %v", err)
+		}
+	}
+	sockets["home-relay"].drop.Store(true)
+	for began := time.Now(); client.authority.RegionalStatus().NodeID != ""; time.Sleep(50 * time.Millisecond) {
+		if time.Since(began) > 30*time.Second {
+			t.Fatal("the computer still counts on the relay that is away")
+		}
+	}
+	results = returned(40 * time.Second)
+	time.Sleep(4 * time.Second)
+	if len(results) != 0 {
+		t.Fatal("a command reached a machine without its relay")
+	}
+	renew()
+	sockets["home-relay"].drop.Store(false)
+	back := time.Now()
+	for i := range terminals {
+		err := <-results
+		took := time.Since(back).Round(100 * time.Millisecond)
+		if err != nil || took > 10*time.Second {
+			t.Fatalf("machine %d of 5 was reached %s after its relay was back (%v), want within 10s", i+1, took, err)
+		}
+		t.Logf("machine %d of 5 was reached %s after its relay was back", i+1, took)
 	}
 }
