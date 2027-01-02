@@ -29,10 +29,16 @@ func linkTyping(t *testing.T, kept *typing, generation, last uint64) *typingLink
 
 func (l *typingLink) say(text string) {
 	l.t.Helper()
-	over := make(chan struct{})
-	close(over) // as the page: never waits
 	if n, err := l.sendInput(over, []byte(text)); n != len(text) || err != nil {
 		l.t.Fatalf("typed %q: %d, %v", text, n, err)
+	}
+}
+
+// answer is the machine's; the connection goes on after it or not.
+func (l *typingLink) answer(sequence uint64, status string, goesOn bool) {
+	l.t.Helper()
+	if err := l.takeAnswer(sequence, status); (err == nil) != goesOn {
+		l.t.Fatalf("after %q the connection ends with %v", status, err)
 	}
 }
 
@@ -63,8 +69,8 @@ func TestTypingGoesAgainUntilItIsAnswered(t *testing.T) {
 	second.sends("1:a", "2:b")
 	third := linkTyping(t, kept, 1, 1) // lost again before an answer; the first had arrived
 	third.sends("1:a", "2:b")
-	third.takeAnswer(1, "accepted")
-	third.takeAnswer(2, "accepted")
+	third.answer(1, "accepted", true)
+	third.answer(2, "accepted", true)
 	linkTyping(t, kept, 1, 2).sends()
 	if told := slices.Concat(first.told, second.told, third.told); len(told) != 0 || kept.takeLost() != "" {
 		t.Fatalf("typing that arrived is called lost: %q", told)
@@ -138,12 +144,40 @@ func TestTypingThatWasNotTakenIsToldAtOnceAndOnTheNextScreen(t *testing.T) {
 	link := linkTyping(t, kept, 1, 0)
 	link.say("a")
 	link.sends("1:a")
-	link.takeAnswer(1, "rejected")
+	link.answer(1, "rejected", true)
 	if !slices.Equal(link.told, []string{typingRefused}) {
 		t.Fatalf("told %q", link.told)
 	}
 	linkTyping(t, kept, 1, 0).sends()
 	if first, second := kept.takeLost(), kept.takeLost(); first != typingRefused || second != "" {
 		t.Fatalf("told %q, then %q", first, second)
+	}
+}
+
+// Of a paste only a part was written: the rest is given up and told, and what is typed next goes over the next connection.
+func TestTypingGoesOnAfterAHalfWrittenRecord(t *testing.T) {
+	kept := &typing{}
+	first := linkTyping(t, kept, 1, 0)
+	first.say("paste")
+	first.sends("1:paste")
+	first.say("rest")
+	first.sends("2:rest")
+	second := linkTyping(t, kept, 1, 1) // lost before the answer: both go again
+	second.sends("1:paste", "2:rest")
+	first.answer(1, "uncertain", false) // heard too late to matter
+	if len(first.told) != 0 {
+		t.Fatalf("the old connection told %q", first.told)
+	}
+	second.answer(1, "uncertain", false)
+	if !slices.Equal(second.told, []string{typingUnconfirmed}) {
+		t.Fatalf("told %q", second.told)
+	}
+	second.say("x")
+	second.sends()
+	third := linkTyping(t, kept, 1, 1)
+	third.say("y")
+	third.sends("2:x", "3:y")
+	if lost := kept.takeLost(); lost != typingUnconfirmed {
+		t.Fatalf("the next screen tells %q", lost)
 	}
 }

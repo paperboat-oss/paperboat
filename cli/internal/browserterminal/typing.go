@@ -88,6 +88,9 @@ func (t *typing) attached(generation, last uint64, link inputqueue.Sender) *inpu
 	return queue
 }
 
+// over is a wait that has ended: a page's call never waits for room.
+var over = func() chan struct{} { c := make(chan struct{}); close(c); return c }()
+
 // add takes data in and wakes the connection that sends; with none it waits for the next one. A full queue waits for
 // room until done.
 func (t *typing) add(done <-chan struct{}, data []byte) (int, error) {
@@ -115,9 +118,13 @@ func (t *typing) add(done <-chan struct{}, data []byte) (int, error) {
 	return len(data), nil
 }
 
-// answered settles one record of queue and returns what its person is told now.
-func (t *typing) answered(queue *inputqueue.Queue, sequence uint64, status string) (lost string) {
-	queue.Complete(sequence)
+// answered settles one record of link's queue and returns what its person is told now.
+func (t *typing) answered(queue *inputqueue.Queue, link inputqueue.Sender, sequence uint64, status string) (lost string) {
+	if status != "uncertain" {
+		queue.Complete(sequence)
+	} else if !queue.GiveUp(sequence, link) {
+		return ""
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if queue != t.queue {
@@ -160,16 +167,21 @@ func (connection *client) SendPending() (uint64, error) {
 	return 0, nil
 }
 
-// takeAnswer is the machine's answer to one record.
-func (connection *client) takeAnswer(sequence uint64, status string) {
+// takeAnswer is the machine's answer to one record. It fails when only a part of it was written: the machine takes
+// nothing more over this connection, and the next one goes on.
+func (connection *client) takeAnswer(sequence uint64, status string) error {
 	if connection.queue == nil || sequence == 0 {
-		return
+		return nil
 	}
 	connection.answeredInput.Store(sequence)
-	if lost := connection.typing.answered(connection.queue, sequence, status); lost != "" {
+	if lost := connection.typing.answered(connection.queue, connection, sequence, status); lost != "" {
 		connection.emit("typing", map[string]any{"lost": lost})
 	}
+	if status == "uncertain" {
+		return &terminalConnectError{state: "reconnecting", code: "connection_lost", message: "The machine took only a part of what was typed. Reconnecting."}
+	}
 	_, _ = connection.SendPending()
+	return nil
 }
 
 // writeTyped sends what was typed and this connection has not sent, unless a newer one does.

@@ -166,3 +166,46 @@ func TestRefusedTypingIsSaid(t *testing.T) {
 		t.Fatalf("refused typing went again: %q", all)
 	}
 }
+
+// The program stopped reading in the middle of a paste: its person is told, and types on over the next connection,
+// whether the machine's answer arrived or was lost with the connection.
+func TestTypingGoesOnAfterAHalfWrittenPaste(t *testing.T) {
+	const told = "What you typed while disconnected may not have arrived."
+	p := newTypist(t)
+	half := func(word string) {
+		t.Helper()
+		p.m.half.Store(true)
+		p.say(word)
+		waitFor(t, p.ctx, "a part of the paste to be written", func() bool { return !p.m.half.Load() })
+	}
+	ended := func() {
+		t.Helper()
+		p.shows(told)
+		if _, err := p.terminal.Wait(); !errors.Is(err, tunnel.ErrTransportLost) {
+			t.Fatalf("the connection ended with %v", err)
+		}
+	}
+	goesOn := func(word string) {
+		t.Helper()
+		if _, err := p.terminal.Write([]byte("\r")); err != nil { // typed before the next connection: ends the cut line
+			t.Fatal(err)
+		}
+		p.dial()
+		p.shows(told) // also on the screen drawn anew
+		p.say(word)
+		p.shows("said-" + word)
+	}
+	half("heard")
+	ended()
+	goesOn("after")
+
+	p.edge.mute.Store(true)
+	half("unheard")
+	time.Sleep(200 * time.Millisecond)
+	p.again()
+	ended()
+	goesOn("again")
+	if all := p.seen.all.String(); strings.Contains(all, "said-heard") || strings.Contains(all, "said-unheard") {
+		t.Fatalf("a cut paste was typed whole: %q", all)
+	}
+}

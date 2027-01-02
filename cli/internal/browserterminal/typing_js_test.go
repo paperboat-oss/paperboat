@@ -17,7 +17,7 @@ func TestPageTypingOutlivesItsConnection(t *testing.T) {
 	if endedTyping("connection_1") != nil || endedTyping("connection_2") != kept {
 		t.Fatal("the typing is not that of its newest connection")
 	}
-	if _, err := kept.add(noWait, []byte("a")); err != nil {
+	if _, err := kept.add(over, []byte("a")); err != nil {
 		t.Fatal(err)
 	}
 	for i := range 2 * typingLimit {

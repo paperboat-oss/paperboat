@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -189,5 +190,42 @@ func TestInputJournalKeepsARecentWindowForLongSessions(t *testing.T) {
 	j.SetGeneration(2)
 	if len(j.decisions) != 0 || len(j.last) != 0 {
 		t.Fatalf("old generation kept: decisions=%d cursors=%d", len(j.decisions), len(j.last))
+	}
+}
+
+// Only a part of a record was written: what its link sends after it is refused, and so is what an older link still
+// delivers later. A newer link that starts after it goes on.
+func TestHalfWrittenInputEndsOnlyTheLinksThatMetIt(t *testing.T) {
+	j := NewBoundedInputJournal(1, helperconfig.DefaultResources.MaxInputDecisions)
+	write := func(lease, sequence uint64, data string, writer InputWriter) (InputDecision, error) {
+		return j.Write(InputKey{ClientID: "cli", AttachmentID: "att", InputOwner: "acct/typing", Generation: 1, Lease: lease, InputSequence: sequence}, []byte(data), writer)
+	}
+	half, program := &countingWriter{n: 1, err: io.ErrUnexpectedEOF}, &countingWriter{n: -1}
+	refused := func(lease, sequence uint64, data string) {
+		t.Helper()
+		if _, err := write(lease, sequence, data, program); !errors.Is(err, ErrInputUncertain) {
+			t.Fatalf("%q over link %d: %v, want it refused", data, lease, err)
+		}
+	}
+	taken := func(lease, sequence uint64, data string) {
+		t.Helper()
+		if decision, err := write(lease, sequence, data, program); err != nil || decision.Status != InputAccepted {
+			t.Fatalf("%q over link %d: %#v, %v", data, lease, decision, err)
+		}
+	}
+	if decision, err := write(1, 1, "paste", half); err != nil || decision.Status != InputUncertain {
+		t.Fatalf("decision=%#v err=%v", decision, err)
+	}
+	refused(1, 2, "rest")
+	if decision, err := write(2, 1, "paste", program); err != nil || decision.Status != InputUncertain {
+		t.Fatalf("the repeat: %#v, %v", decision, err)
+	}
+	refused(2, 2, "rest")
+	taken(3, 2, "x")
+	refused(2, 3, "late")
+	taken(3, 3, "y")
+	taken(4, 4, "z")
+	if program.calls != 3 || half.calls != 1 {
+		t.Fatalf("%d and %d writes, want 3 and 1", program.calls, half.calls)
 	}
 }

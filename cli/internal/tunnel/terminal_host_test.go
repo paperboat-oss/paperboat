@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/process"
 	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/protocol"
 	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/pty"
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/pty/ptytest"
 	hostruntime "github.com/paperboat-oss/paperboat/cli/internal/hostruntime/runtime"
 	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/server"
 	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/session"
@@ -223,14 +225,20 @@ func terminalReadUntil(t *testing.T, connection io.ReadCloser, marker []byte) {
 	}
 }
 
-func terminalReplayHost(t *testing.T) (*server.Server, server.Authorizer, *session.Manager, resolver.TerminalTarget) {
+func terminalReplayHost(t *testing.T, half ...*atomic.Bool) (*server.Server, server.Authorizer, *session.Manager, resolver.TerminalTarget) {
 	t.Helper()
 	root := shorttemp.Dir(t)
 	adapter, err := pty.NewShellAdapter(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sessions, err := session.NewManager(session.ManagerConfig{Launch: func(command pty.Command) (session.PTYProcess, error) { return adapter.Start(command) }, MaxSessions: 2})
+	sessions, err := session.NewManager(session.ManagerConfig{Launch: func(command pty.Command) (session.PTYProcess, error) {
+		process, err := adapter.Start(command)
+		if err != nil || len(half) == 0 {
+			return process, err
+		}
+		return ptytest.Half{Process: process, Next: half[0]}, nil
+	}, MaxSessions: 2})
 	if err != nil {
 		t.Fatal(err)
 	}

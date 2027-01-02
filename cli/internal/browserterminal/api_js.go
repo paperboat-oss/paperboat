@@ -94,9 +94,6 @@ func apiConnect(_ js.Value, args []js.Value) any {
 	return js.ValueOf(map[string]any{"id": id})
 }
 
-// noWait is over already: a page's call never waits for room.
-var noWait = func() chan struct{} { c := make(chan struct{}); close(c); return c }()
-
 func apiSendInput(_ js.Value, args []js.Value) any {
 	if len(args) != 2 {
 		return errorObject("invalid_request", "Terminal input is invalid.")
@@ -106,9 +103,9 @@ func apiSendInput(_ js.Value, args []js.Value) any {
 		return errorObject("input_limit", "Terminal input is too large.")
 	}
 	if connection := getConnection(args[0].String()); connection != nil {
-		_, err = connection.sendInput(noWait, data)
+		_, err = connection.sendInput(over, data)
 	} else if ended := endedTyping(args[0].String()); ended != nil {
-		_, err = ended.add(noWait, data)
+		_, err = ended.add(over, data)
 	} else {
 		return errorObject("connection_closed", "The encrypted terminal connection is closed.")
 	}

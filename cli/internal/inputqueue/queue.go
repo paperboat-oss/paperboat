@@ -146,6 +146,21 @@ func (q *Queue) Complete(sequence uint64) {
 	q.freedLocked()
 }
 
+// GiveUp drops what waits: the host wrote only a part of sequence, so what was typed after it must not follow. What is
+// typed from now on is numbered after it and goes over the next link; link must end. It reports false, and drops nothing,
+// when a newer link sends the queue already: that one is told the same.
+func (q *Queue) GiveUp(sequence uint64, link Sender) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.owner != link {
+		return false
+	}
+	clear(q.pending)
+	q.owner, q.next, q.taken = nil, sequence, sequence
+	q.freedLocked()
+	return true
+}
+
 // Owner is the link that must send input queued now, or fallback before any link reconciled. A link replaced by a newer
 // one still takes keys already on their way to it; left to the old link they were never sent and the terminal went deaf.
 func (q *Queue) Owner(fallback Sender) Sender {

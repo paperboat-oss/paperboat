@@ -718,10 +718,17 @@ func (c *helperTerminalConn) handleEvent(frame helperFrame) bool {
 			c.finish(1, errors.Join(ErrTransportLost, errors.New("invalid helper terminal input result")))
 			return true
 		}
-		c.inputQueue.Complete(event.Sequence)
 		if event.Status != "accepted" {
 			diagnosticlog.TryInfo("terminal input not accepted", "sequence", event.Sequence, "status", event.Status, "code", event.ErrorCode)
 		}
+		if event.Status == "uncertain" { // only a part was written: the host takes nothing more over this link, the next one goes on
+			if c.inputQueue.GiveUp(event.Sequence, c) && c.target.LaunchWarningSink != nil {
+				c.target.LaunchWarningSink([]string{resolver.TerminalInputUnconfirmed})
+			}
+			c.finish(1, errors.Join(ErrTransportLost, errors.New("the host wrote only a part of the terminal input")))
+			return true
+		}
+		c.inputQueue.Complete(event.Sequence)
 		c.resolveHold(event.Sequence, event.InterruptThrough, event.Status == "accepted" && event.InterruptDiscarded)
 		return false
 	}

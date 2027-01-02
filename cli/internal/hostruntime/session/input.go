@@ -74,7 +74,16 @@ type InputJournal struct {
 	current   uint64
 	max       int
 	decisions map[InputKey]InputDecision
-	last      map[inputCursor]uint64
+	last      map[inputCursor]*inputState
+}
+
+// inputState is what the journal knows of one cursor's input.
+type inputState struct {
+	last    uint64
+	writing bool // last is being written: nothing follows it yet
+	// blocked refuses input of links with a lower lease: they met a record of which only a part was written, and what
+	// they send after it must not follow that part. A newer link starts after it.
+	blocked uint64
 }
 
 type inputCursor struct {
@@ -93,7 +102,7 @@ func (key InputKey) cursor() inputCursor {
 }
 
 func NewBoundedInputJournal(generation uint64, max int) *InputJournal {
-	return &InputJournal{current: generation, max: max, decisions: make(map[InputKey]InputDecision), last: make(map[inputCursor]uint64)}
+	return &InputJournal{current: generation, max: max, decisions: make(map[InputKey]InputDecision), last: make(map[inputCursor]*inputState)}
 }
 
 // SetGeneration moves the journal to a new process generation. Input of an older generation is refused
@@ -139,10 +148,16 @@ func (j *InputJournal) writeHeld(key InputKey, data []byte, writer InputWriter, 
 	if key.ClientID == "" || key.AttachmentID == "" || key.Generation == 0 || (key.InputSequence == 0 && key.InputID == "") || writer == nil {
 		return InputDecision{}, ErrInvalidInput
 	}
+	lease := key.Lease
 	key, legacy := normalizeInputKey(key)
 	hash := sha256.Sum256(data)
+	cursor := key.cursor()
 	j.mu.Lock()
+	state := j.last[cursor]
 	if previous, ok := j.decisions[key]; ok {
+		if state != nil && previous.hash == hash && previous.Status == InputUncertain {
+			state.blocked = max(state.blocked, lease+1)
+		}
 		j.mu.Unlock()
 		if previous.hash != hash {
 			return InputDecision{}, ErrInputConflict
@@ -161,20 +176,16 @@ func (j *InputJournal) writeHeld(key InputKey, data []byte, writer InputWriter, 
 		j.mu.Unlock()
 		return InputDecision{}, &StaleGenerationError{CurrentGeneration: current}
 	}
-	cursor := key.cursor()
-	last := j.last[cursor]
-	if key.InputSequence != 0 {
-		if last != 0 {
-			before := key
-			before.InputSequence = last
-			if previous, ok := j.decisions[before]; ok && previous.Status == InputUncertain {
-				j.mu.Unlock()
-				return InputDecision{}, ErrInputUncertain
-			}
-			if key.InputSequence != last+1 {
-				j.mu.Unlock()
-				return InputDecision{}, ErrInputSequence
-			}
+	var before inputState
+	if state != nil && key.InputSequence != 0 {
+		before = *state
+		if state.writing || lease < state.blocked {
+			j.mu.Unlock()
+			return InputDecision{}, ErrInputUncertain
+		}
+		if key.InputSequence != state.last+1 {
+			j.mu.Unlock()
+			return InputDecision{}, ErrInputSequence
 		}
 	}
 	if err := held(); err != nil {
@@ -188,7 +199,11 @@ func (j *InputJournal) writeHeld(key InputKey, data []byte, writer InputWriter, 
 	decision := InputDecision{Status: InputUncertain, InputSequence: key.InputSequence, hash: hash}
 	j.decisions[key] = decision
 	if key.InputSequence != 0 {
-		j.last[cursor] = key.InputSequence
+		if state == nil {
+			state = &inputState{}
+			j.last[cursor] = state
+		}
+		state.last, state.writing = key.InputSequence, true
 		j.forgetBeforeWindowLocked(key)
 	}
 	j.mu.Unlock()
@@ -196,7 +211,7 @@ func (j *InputJournal) writeHeld(key InputKey, data []byte, writer InputWriter, 
 	if n == 0 && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 		// The caller was gone before the first byte and hears no answer. Nothing was decided: what it sends again on its
 		// next link is written then.
-		j.release(key, cursor, last)
+		j.release(key, before)
 		return InputDecision{}, err
 	}
 	decision.BytesWritten = n
@@ -224,22 +239,29 @@ func (j *InputJournal) writeHeld(key InputKey, data []byte, writer InputWriter, 
 	if current, exists := j.decisions[key]; exists && current.hash == hash {
 		j.decisions[key] = decision
 	}
+	if key.InputSequence != 0 {
+		state.writing = false
+		if decision.Status == InputUncertain {
+			state.blocked = max(state.blocked, lease+1)
+		}
+	}
 	j.mu.Unlock()
 	return publicDecision(decision), nil
 }
 
-// release takes back the reservation of key, whose cursor was at last before it.
-func (j *InputJournal) release(key InputKey, cursor inputCursor, last uint64) {
+// release takes back the reservation of key, whose cursor was at before.
+func (j *InputJournal) release(key InputKey, before inputState) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	delete(j.decisions, key)
-	if key.InputSequence == 0 || j.last[cursor] != key.InputSequence {
+	state := j.last[key.cursor()]
+	if key.InputSequence == 0 || state == nil || state.last != key.InputSequence {
 		return
 	}
-	if last == 0 {
-		delete(j.last, cursor)
+	if before.last == 0 {
+		delete(j.last, key.cursor())
 	} else {
-		j.last[cursor] = last
+		state.last, state.writing = before.last, false
 	}
 }
 
@@ -260,7 +282,18 @@ func (j *InputJournal) Query(key InputKey) (InputDecision, error) {
 func (j *InputJournal) LastSequence(key InputKey) uint64 {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	return j.last[key.cursor()]
+	if state := j.last[key.cursor()]; state != nil {
+		return state.last
+	}
+	return 0
+}
+
+// refuses reports whether key's link met a half-written record: nothing it sends is taken any more.
+func (j *InputJournal) refuses(key InputKey) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	state := j.last[key.cursor()]
+	return state != nil && key.Lease < state.blocked
 }
 
 func normalizeInputKey(key InputKey) (InputKey, bool) {

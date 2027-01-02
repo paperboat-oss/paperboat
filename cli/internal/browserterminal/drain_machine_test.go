@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,6 +40,7 @@ import (
 	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/process"
 	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/protocol"
 	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/pty"
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/pty/ptytest"
 	hostruntime "github.com/paperboat-oss/paperboat/cli/internal/hostruntime/runtime"
 	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/runtimeattachment"
 	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/server"
@@ -171,6 +173,7 @@ func TestBrowserTerminalDrainMachine(t *testing.T) {
 const drainGapBound = 750 * time.Millisecond
 
 type drainMachine struct {
+	half        atomic.Bool // the program stops reading in the middle of the next input
 	root, dir   string
 	shell       string
 	environment []string
@@ -247,7 +250,13 @@ func newDrainMachine(t *testing.T, ctx context.Context, dir string, edge drainEd
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.sessions, err = session.NewManager(session.ManagerConfig{Launch: func(command pty.Command) (session.PTYProcess, error) { return adapter.Start(command) }, MaxSessions: 64, MaxAttachments: 16})
+	m.sessions, err = session.NewManager(session.ManagerConfig{Launch: func(command pty.Command) (session.PTYProcess, error) {
+		process, err := adapter.Start(command)
+		if err != nil {
+			return nil, err
+		}
+		return ptytest.Half{Process: process, Next: &m.half}, nil
+	}, MaxSessions: 64, MaxAttachments: 16})
 	if err != nil {
 		t.Fatal(err)
 	}

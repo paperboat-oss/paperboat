@@ -90,3 +90,32 @@ func TestTerminalInputQueueMoveWaitRequiresEveryDecision(t *testing.T) {
 		t.Fatal("acknowledged input blocked the move", err)
 	}
 }
+
+type testSender struct{ name string }
+
+func (*testSender) SendPending() (uint64, error) { return 0, nil }
+
+// After a half-written record the queue starts anew behind it, but only the link that sends may say so: an older one
+// hears it late, when a newer one has the queue.
+func TestTerminalInputQueueIsGivenUpByTheLinkThatSends(t *testing.T) {
+	queue, old, link := New(8), &testSender{"old"}, &testSender{"new"}
+	for _, data := range []string{"one", "half", "rest"} {
+		if _, err := queue.Enqueue([]byte(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queue.Reconcile(0, old)
+	queue.Reconcile(1, link)
+	if queue.GiveUp(2, old) || len(queue.After(1)) != 2 {
+		t.Fatal("an older link gave the queue up")
+	}
+	if !queue.GiveUp(2, link) || len(queue.After(0)) != 0 || queue.Owner(nil) != nil {
+		t.Fatal("the queue was not given up")
+	}
+	if sequence, err := queue.Enqueue([]byte("next")); err != nil || sequence != 3 {
+		t.Fatalf("what is typed next has number %d, %v", sequence, err)
+	}
+	if _, resend, unconfirmed := queue.Reconcile(2, old); len(resend) != 1 || len(unconfirmed) != 0 {
+		t.Fatalf("resend %v, unconfirmed %v", resend, unconfirmed)
+	}
+}

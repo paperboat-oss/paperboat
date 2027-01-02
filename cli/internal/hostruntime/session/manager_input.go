@@ -75,6 +75,9 @@ func (m *Manager) WriteContext(ctx context.Context, sessionID string, key InputK
 	if err != nil {
 		return decision, err
 	}
+	if now := session.interrupt.Load(); decision.Status == InputUncertain && now != nil && sameInputCursor(*now, key) {
+		session.interrupt.CompareAndSwap(now, nil) // its number goes to other typing: this link's is not taken any more
+	}
 	if byPerson && decision.Status != InputUncertain && decision.BytesWritten > 0 {
 		session.sizes.noteInput(key.AttachmentID, time.Now().UTC())
 	}
@@ -106,7 +109,7 @@ func (m *Manager) Interrupt(sessionID string, key InputKey, data byte) bool {
 		return false
 	}
 	// Sent again on a newer link, it is answered by its own write, not delivered a second time.
-	if _, err := session.inputs.Query(key); err == nil {
+	if _, err := session.inputs.Query(key); err == nil || session.inputs.refuses(key) {
 		return false
 	}
 	if last := session.interrupt.Load(); last != nil && sameInputCursor(*last, key) && last.InputSequence == key.InputSequence {

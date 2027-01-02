@@ -571,7 +571,9 @@ func (connection *client) readTerminalStream(stream io.Reader) error {
 			}
 			_ = json.Unmarshal(frame.Payload, &event)
 			if event.Event == "terminal_input_result" {
-				connection.takeAnswer(event.Input, event.Status)
+				if err := connection.takeAnswer(event.Input, event.Status); err != nil {
+					return err
+				}
 			}
 			if event.Event == wire.EventStreamEnd && connection.config.Mode == connectionModeRecording && connection.page.replayContinues() {
 				continue
