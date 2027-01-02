@@ -168,6 +168,31 @@ func TestRunSurfacesInputWriteFailure(t *testing.T) {
 	}
 }
 
+// endingSink is a link that ends as the key is typed: the key was not sent, and how the link ended is known a moment later.
+type endingSink struct{ ended func() }
+
+func (s endingSink) Write([]byte) (int, error) {
+	time.AfterFunc(100*time.Millisecond, s.ended)
+	return 0, tunnel.ErrInputNotSent
+}
+func (endingSink) Close() error { return nil }
+
+// A key typed just as the remote shell exits does not hide its exit code.
+func TestRunPrefersTheExitOverAKeyThatWasNotSent(t *testing.T) {
+	inR, inW, _ := os.Pipe()
+	outR, outW, _ := os.Pipe()
+	oldIn, oldOut := os.Stdin, os.Stdout
+	os.Stdin, os.Stdout = inR, outW
+	defer func() { os.Stdin, os.Stdout = oldIn, oldOut; _ = inR.Close(); _ = outR.Close(); _ = outW.Close() }()
+	_, _ = inW.Write([]byte("x"))
+	_ = inW.Close()
+	c := &testConn{Reader: bytes.NewBuffer(nil), wait: make(chan struct{}), code: 7}
+	code, err := Run(context.Background(), c, endingSink{func() { _ = c.Close() }})
+	if code != 7 || err != nil || !c.closed.Load() {
+		t.Fatalf("code=%d err=%v closed=%v, want the remote's 7", code, err, c.closed.Load())
+	}
+}
+
 func TestPushSizeUsesReservedRemoteViewport(t *testing.T) {
 	conn := &resizeConn{}
 	pushSize(conn, func() (uint16, uint16) { return 120, 39 })

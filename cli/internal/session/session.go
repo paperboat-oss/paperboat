@@ -24,6 +24,9 @@ import (
 
 const terminalOutputBufferBytes = 128 * 1024
 
+// endWait is how long a key that was not sent waits for how the remote ended; a link tells it within 3 s.
+const endWait = 5 * time.Second
+
 // keyboardReset turns off the keyboard modes a program asked for, on the current screen; the last part undoes the
 // underline that some terminals make of the one before it.
 const keyboardReset = "\x1b[=0u\x1b[>4m\x1b[0m"
@@ -264,48 +267,52 @@ func Run(ctx context.Context, conn tunnel.Conn, stdinSink io.WriteCloser, opts .
 		sinkErrors = source.Errors()
 	}
 
+	end := func() {
+		stopInput()
+		_ = conn.Close()
+		<-outputDone
+		<-inputDone
+	}
+	inputFailed := func(err error) (int, error) {
+		// A key typed just as the remote ends is not sent, and how it ended is known a moment later: that is the result.
+		if errors.Is(err, tunnel.ErrInputNotSent) {
+			select {
+			case r := <-done:
+				end()
+				return r.code, r.err
+			case <-time.After(endWait):
+			case <-ctx.Done():
+			}
+		}
+		end()
+		<-done
+		return 1, err
+	}
+
 	select {
 	case <-ctx.Done():
 		// External cancellation (e.g. parent signalled): tear down and report.
 		// A remote exit that is already in is the true result; a user's Ctrl-C returns at once.
 		select {
 		case r := <-done:
-			stopInput()
-			_ = conn.Close()
-			<-outputDone
-			<-inputDone
+			end()
 			return r.code, r.err
 		default:
 		}
-		stopInput()
-		_ = conn.Close()
-		<-outputDone
-		<-inputDone
+		end()
 		<-done
 		return 130, nil
 	case r := <-done:
-		stopInput()
-		_ = conn.Close()
-		<-outputDone
-		<-inputDone
+		end()
 		return r.code, r.err
 	case streamError := <-streamErr:
-		stopInput()
-		_ = conn.Close()
-		<-outputDone
-		<-inputDone
-		<-done
+		code, err := inputFailed(streamError)
 		if errors.Is(streamError, errViewerDetached) {
 			return 0, nil
 		}
-		return 1, streamError
+		return code, err
 	case sinkError := <-sinkErrors:
-		stopInput()
-		_ = conn.Close()
-		<-outputDone
-		<-inputDone
-		<-done
-		return 1, fmt.Errorf("send terminal input: %w", sinkError)
+		return inputFailed(fmt.Errorf("send terminal input: %w", sinkError))
 	}
 }
 
