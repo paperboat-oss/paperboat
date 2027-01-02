@@ -406,8 +406,11 @@ func (s ProfileStore) saveLocked(p Profile, cred Credential) error {
 	return s.writeActiveProfile(s.profilePath(p.Issuer), append(b, '\n'))
 }
 
-func (s ProfileStore) Delete(issuer string) error {
-	_, err := s.Remove(issuer)
+func (s ProfileStore) Delete(issuer string) error { return s.DeleteSession(issuer, "") }
+
+// DeleteSession is Delete for the sign-in with that session only; any other is ErrProfileChanged and stays.
+func (s ProfileStore) DeleteSession(issuer, sessionID string) error {
+	_, err := s.remove(issuer, sessionID)
 	if errors.Is(err, ErrNoCredentials) {
 		return nil
 	}
@@ -416,7 +419,9 @@ func (s ProfileStore) Delete(issuer string) error {
 
 // Remove atomically reads and deletes a profile and its secrets. The returned
 // refresh credential lets logout revoke remotely after local cleanup succeeds.
-func (s ProfileStore) Remove(issuer string) (Credential, error) {
+func (s ProfileStore) Remove(issuer string) (Credential, error) { return s.remove(issuer, "") }
+
+func (s ProfileStore) remove(issuer, sessionID string) (Credential, error) {
 	issuer, err := NormalizeIssuer(issuer)
 	if err != nil {
 		return Credential{}, err
@@ -426,10 +431,10 @@ func (s ProfileStore) Remove(issuer string) (Credential, error) {
 		return Credential{}, err
 	}
 	lock := newSharedLock(path + ".lock")
-	return s.removeCredential(issuer, lock)
+	return s.removeCredential(issuer, sessionID, lock)
 }
 
-func (s ProfileStore) removeCredential(issuer string, lock credentialLock) (credential Credential, resultErr error) {
+func (s ProfileStore) removeCredential(issuer, sessionID string, lock credentialLock) (credential Credential, resultErr error) {
 	if issuer == "" || lock == nil {
 		return Credential{}, ErrCredentialStoreUnavailable
 	}
@@ -448,6 +453,9 @@ func (s ProfileStore) removeCredential(issuer string, lock credentialLock) (cred
 	}
 	if err != nil {
 		return Credential{}, err
+	}
+	if sessionID != "" && p.CLIClientSessionID != sessionID {
+		return Credential{}, ErrProfileChanged
 	}
 	cred, credentialErr := s.credentialForProfile(p)
 	var errs []error

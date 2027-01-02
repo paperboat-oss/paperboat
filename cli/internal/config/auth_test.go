@@ -450,7 +450,7 @@ func TestCredentialOperationsWithholdTokensWhenUnlockFails(t *testing.T) {
 
 	t.Run("remove", func(t *testing.T) {
 		store, issuer := newStore(t, time.Now().Add(time.Hour))
-		credential, err := store.removeCredential(issuer, failingCredentialLock{unlock: want})
+		credential, err := store.removeCredential(issuer, "", failingCredentialLock{unlock: want})
 		if !errors.Is(err, want) || credential != (Credential{}) {
 			t.Fatalf("credential=%+v error=%v", credential, err)
 		}

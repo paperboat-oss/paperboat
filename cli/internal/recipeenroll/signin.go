@@ -89,7 +89,7 @@ func (s *SignIn) Undo(ctx context.Context, httpClient *http.Client) error {
 		if err = s.store.QueueRevocation(s.issuer, s.session, s.credential.RefreshToken, s.accountID); err != nil {
 			return fmt.Errorf("queue the recipe session's revocation: %w", err)
 		}
-		if err = s.store.Delete(s.issuer); err != nil {
+		if err = s.store.DeleteSession(s.issuer, s.session); err != nil {
 			err = fmt.Errorf("remove the recipe sign-in: %w", err)
 		}
 	}
