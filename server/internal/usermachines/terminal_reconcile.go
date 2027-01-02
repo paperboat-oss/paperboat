@@ -40,9 +40,13 @@ const (
 	terminalClosedUnreachable = "unreachable_timeout" // the host did not confirm it for terminalUnreachableAfter
 )
 
+// terminalPresumedGoneSQL is an end the host never reported: the server concluded it.
+const terminalPresumedGoneSQL = `coalesce(closed_reason IN ('` + terminalClosedHostGone + `','` + terminalClosedUnreachable + `'),false)`
+
 // terminalSnapshotClosedReasonSQL is the closed_reason a host snapshot ($2 = its state) leaves: a session already
-// closed keeps its reason, a live state clears it. Used where $2 is the snapshot state.
-const terminalSnapshotClosedReasonSQL = `CASE WHEN $2 IN ('closed','exited','deleted') THEN coalesce(closed_reason,CASE WHEN $2='exited' THEN 'exited' ELSE 'host_closed' END) ELSE NULL END`
+// closed keeps its reason, unless it was only presumed gone: then the host's word replaces it. A live state clears it.
+// Used where $2 is the snapshot state.
+const terminalSnapshotClosedReasonSQL = `CASE WHEN $2 IN ('closed','exited','deleted') THEN coalesce(CASE WHEN NOT ` + terminalPresumedGoneSQL + ` THEN closed_reason END,CASE WHEN $2='exited' THEN 'exited' ELSE 'host_closed' END) ELSE NULL END`
 
 // terminalSnapshotGenerationSQL is the process a live look leaves ($3 = its generation): an older process's late report
 // then ends nothing.

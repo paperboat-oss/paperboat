@@ -35,9 +35,9 @@ func TestPostgresTerminalEndedDuringALiveLookStaysEnded(t *testing.T) {
 	if err := store.SQL().QueryRowContext(ctx, `SELECT environment_id FROM paperboat.user_machines WHERE id=$1`, machine).Scan(&environment); err != nil {
 		t.Fatal(err)
 	}
-	exited := func(id string) func() {
+	ended := func(id, state string) func() {
 		return func() {
-			if _, err := service.RecordTerminalStates(ctx, environment, machine, true, []TerminalStateObservation{{ID: id, State: "exited", Generation: 1}}); err != nil {
+			if _, err := service.RecordTerminalStates(ctx, environment, machine, true, []TerminalStateObservation{{ID: id, State: state, Generation: 1}}); err != nil {
 				t.Error(err)
 			}
 		}
@@ -68,24 +68,29 @@ func TestPostgresTerminalEndedDuringALiveLookStaysEnded(t *testing.T) {
 		name       string
 		ask        func(string) string
 		generation uint64
-		gone       bool // presumed gone before the look, and nothing happens during it
+		gone       bool   // presumed gone before the look
+		during     string // what the host reports during it
 		want       string
 	}{
-		{"page, ended", look, 1, false, "exited"},
-		{"page, started again", look, 2, false, "running"},
-		{"page, presumed gone", look, 1, true, "running"},
-		{"sweep, ended", sweep, 1, false, "exited"},
-		{"sweep, started again", sweep, 2, false, "running"},
-		{"adoption, ended", adopt, 1, false, "exited"},
+		{"page, ended", look, 1, false, "exited", "exited"},
+		{"page, started again", look, 2, false, "exited", "running"},
+		{"page, presumed gone", look, 1, true, "", "running"},
+		{"page, presumed gone, ended", look, 1, true, "closed", "closed"},
+		{"sweep, ended", sweep, 1, false, "exited", "exited"},
+		{"sweep, started again", sweep, 2, false, "exited", "running"},
+		{"adoption, ended", adopt, 1, false, "exited", "exited"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			id := "terminal_offline_" + strings.ReplaceAll(uuid.NewString(), "-", "_")
 			if test.name != "adoption, ended" { // that one makes the row itself
 				insertOrphanSession(t, store, id, owner, machine, id[len(id)-12:], 24*time.Hour)
 			}
-			host := slowHost{session: id, generation: test.generation, meanwhile: exited(id)}
+			host := slowHost{session: id, generation: test.generation, meanwhile: func() {}}
+			if test.during != "" {
+				host.meanwhile = ended(id, test.during)
+			}
 			if test.gone {
-				host.meanwhile = func() {}
+				ended(id, "running")() // its process is known
 				if err := service.markTerminalSessionAbsent(ctx, id); err != nil {
 					t.Fatal(err)
 				}
@@ -93,17 +98,17 @@ func TestPostgresTerminalEndedDuringALiveLookStaysEnded(t *testing.T) {
 			service.controlRuntime = host
 			shown := test.ask(id)
 			if test.generation == 2 {
-				exited(id)() // the older process's report comes once more
+				ended(id, "exited")() // the older process's report comes once more
 			}
 			var state string
 			var closedAt sql.NullTime
 			if err := store.SQL().QueryRowContext(ctx, `SELECT runtime_state,closed_at FROM paperboat.user_machine_terminal_sessions WHERE id=$1`, id).Scan(&state, &closedAt); err != nil {
 				t.Fatal(err)
 			}
-			if state != test.want || closedAt.Valid != (test.want == "exited") {
+			if state != test.want || closedAt.Valid != (test.want != "running") {
 				t.Errorf("state = %s closed_at=%v, want %s", state, closedAt, test.want)
 			}
-			if wantShown := map[string]string{"exited": "closed", "running": "running"}[test.want]; shown != "" && shown != wantShown {
+			if wantShown := map[string]string{"exited": "closed", "closed": "closed", "running": "running"}[test.want]; shown != "" && shown != wantShown {
 				t.Errorf("shown as %s, want %s", shown, wantShown)
 			}
 		})
