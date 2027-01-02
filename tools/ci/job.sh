@@ -70,10 +70,10 @@ install_node() { # the official Node.js release for the dev server tests (splitd
   local v=22.11.0
   curl -fsSL "https://nodejs.org/dist/v$v/node-v$v-linux-x64.tar.xz" | tar -xJ -C /tmp && export PATH=/tmp/node-v$v-linux-x64/bin:$PATH
 }
-start_postgres() { # NAME PORT DB [postgres args...]: an empty PostgreSQL in a container, ready
+start_postgres() { # NAME PORT DB [postgres args...]: an empty PostgreSQL in a container, ready. While the image sets up, its server answers on the socket only.
   local name=$1 port=$2 db=$3; shift 3
   docker run -d --name "$name" -p "$port:5432" -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB="$db" postgres:17 "$@" >/dev/null
-  for _ in $(seq 60); do docker exec "$name" pg_isready -U postgres -d "$db" -q 2>/dev/null && return 0; sleep 1; done
+  for _ in $(seq 60); do docker exec "$name" pg_isready -h 127.0.0.1 -U postgres -d "$db" -q 2>/dev/null && return 0; sleep 1; done
   docker logs "$name"; return 1
 }
 start_pocket_id() { # a real sign-in provider for TestPocketID, with a certificate of its own; needs start_postgres's docker
