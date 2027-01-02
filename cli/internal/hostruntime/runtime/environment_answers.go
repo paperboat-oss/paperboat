@@ -159,9 +159,7 @@ func (s *layerEnvironmentService) keepAnswer(binding envinject.LaunchContext, as
 		return
 	}
 	defer filelock.Briefly(s.answersFile() + ".lock")()
-	if !s.markAnswer(answerMark{Context: binding, Asked: asked, Refused: refused}) && refused {
-		return
-	}
+	s.markAnswer(answerMark{Context: binding, Asked: asked, Refused: refused})
 	if s.retired {
 		s.withdrawAnswer(binding)
 	} else {
@@ -172,9 +170,6 @@ func (s *layerEnvironmentService) keepAnswer(binding envinject.LaunchContext, as
 // withdrawAnswer takes the answer for binding out of the file and leaves the others. The caller holds saveMu and the
 // file lock.
 func (s *layerEnvironmentService) withdrawAnswer(binding envinject.LaunchContext) {
-	if !envinject.MayHoldAnswer(s.answersFile(), binding) {
-		return
-	}
 	keys, err := productionEnvironmentKeySourceForState(s.stateRoot, s.registration)
 	var left []envinject.Answer
 	if err == nil {
