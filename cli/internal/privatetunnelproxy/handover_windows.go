@@ -2,6 +2,7 @@ package privatetunnelproxy
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"log/slog"
@@ -22,19 +23,27 @@ var browsersMove = 30 * time.Second
 
 var errPortGivenUp = errors.New("the port is given up")
 
-func portPipe(addressFile string) string {
-	return `\\.\pipe\paperboat-access-port-` + hex.EncodeToString(portToken(addressFile))
+// portPipe does not show the token: every user can list the pipes.
+func portPipe(token []byte) string {
+	name := sha256.Sum256(token)
+	return `\\.\pipe\paperboat-access-port-` + hex.EncodeToString(name[:])
 }
 
 // offerPort returns once the hostd that takes over has the browsers and the recorded port.
 func (p *AccessProxy) offerPort(ctx context.Context, addressFile string) error {
-	listener, err := hostdproto.ListenWorkloads(portPipe(addressFile))
+	token := newOfferToken()
+	listener, err := hostdproto.ListenWorkloads(portPipe(token))
 	if err != nil {
 		return err
 	}
 	defer listener.Close()
+	end, err := announceOffer(addressFile, token)
+	if err != nil {
+		return err
+	}
+	defer end()
 	return hostdproto.ServeHandover(ctx, hostdproto.HandoverConfig{
-		Token: portToken(addressFile), Listener: func() net.Listener { return listener },
+		Token: token, Listener: func() net.Listener { return listener },
 		StopAccepting: func(context.Context) error { return p.StopAccepting() },
 		Resume:        func(context.Context) error { return errPortGivenUp },
 	})
@@ -42,7 +51,11 @@ func (p *AccessProxy) offerPort(ctx context.Context, addressFile string) error {
 
 // takePort is a listener on a port of its own once the hostd before this one offers the recorded one; nil while there is no offer.
 func takePort(ctx context.Context, addressFile string, known netip.AddrPort) (net.Listener, *takenPort) {
-	handover, err := hostdproto.DialHandover(ctx, portPipe(addressFile), portToken(addressFile))
+	token := readOffer(addressFile)
+	if token == nil {
+		return nil, nil
+	}
+	handover, err := hostdproto.DialHandover(ctx, portPipe(token), token)
 	if err != nil {
 		return nil, nil
 	}

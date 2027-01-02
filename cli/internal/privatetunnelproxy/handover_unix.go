@@ -47,15 +47,25 @@ func (p *AccessProxy) offerPort(ctx context.Context, addressFile string) error {
 		return err
 	}
 	defer listener.Close()
+	token := newOfferToken()
+	end, err := announceOffer(addressFile, token)
+	if err != nil {
+		return err
+	}
+	defer end()
 	return hostdproto.ServeHandover(ctx, listener.(*net.UnixListener), hostdproto.HandoverConfig{
-		UID: os.Geteuid(), Token: portToken(addressFile), Start: []*os.File{file}, Commit: []*os.File{file},
+		UID: os.Geteuid(), Token: token, Start: []*os.File{file}, Commit: []*os.File{file},
 		Started: func() { _ = p.StopAccepting() },
 	})
 }
 
 // takePort is the listener the hostd before this one offers; nil while there is no offer.
 func takePort(ctx context.Context, addressFile string, known netip.AddrPort) (net.Listener, *takenPort) {
-	handover, files, err := hostdproto.DialHandover(ctx, portSocket(addressFile), os.Geteuid(), portToken(addressFile), 1)
+	token := readOffer(addressFile)
+	if token == nil {
+		return nil, nil
+	}
+	handover, files, err := hostdproto.DialHandover(ctx, portSocket(addressFile), os.Geteuid(), token, 1)
 	if err != nil {
 		return nil, nil
 	}

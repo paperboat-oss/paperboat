@@ -2,7 +2,7 @@ package privatetunnelproxy
 
 import (
 	"context"
-	"crypto/sha256"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -111,10 +111,37 @@ type takenPort struct {
 	once        sync.Once
 }
 
-// portToken marks the connection as one about this proxy's port. Who may connect is decided by the socket's or pipe's owner.
-func portToken(addressFile string) []byte {
-	token := sha256.Sum256([]byte("private access port\x00" + addressFile))
-	return token[:]
+func offerPath(addressFile string) string { return filepath.Join(filepath.Dir(addressFile), "port-offer") }
+
+// newOfferToken is what the two hostds show each other for one offer. It also names the pipe on Windows, where any user who could
+// guess the name could make the pipe first.
+func newOfferToken() []byte {
+	token := make([]byte, 32)
+	_, _ = rand.Read(token) // never fails (crypto/rand)
+	return token
+}
+
+// announceOffer lets this user's next hostd find the offer, until the returned end.
+func announceOffer(addressFile string, token []byte) (end func(), err error) {
+	path := offerPath(addressFile)
+	if err := atomicfile.Write(path, token, atomicfile.Options{Mode: 0o600, OwnerUID: -1, OwnerGID: -1, Volatile: true}); err != nil {
+		return nil, fmt.Errorf("offer the local proxy's port: %w", err)
+	}
+	return func() { _ = os.Remove(path) }, nil
+}
+
+// readOffer is the token of the offer, nil without one.
+func readOffer(addressFile string) []byte {
+	file, err := os.Open(offerPath(addressFile))
+	if err != nil {
+		return nil
+	}
+	defer file.Close()
+	token, err := io.ReadAll(io.LimitReader(file, 33))
+	if err != nil || len(token) != 32 {
+		return nil
+	}
+	return token
 }
 
 // settled lets the hostd before this one go: browsers have this proxy now.
