@@ -25,4 +25,4 @@ replace tailscale.com => github.com/paperboat-oss/tailscale v1.103.0-pre.0.20270
 
 replace github.com/paperboat-oss/paperboat/shared => ../shared
 
-replace github.com/quic-go/quic-go => github.com/paperboat-oss/quic-go v0.67.0-paperboat.2
+replace github.com/quic-go/quic-go => github.com/paperboat-oss/quic-go v0.67.0-paperboat.3

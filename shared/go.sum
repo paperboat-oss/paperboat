@@ -758,8 +758,8 @@ github.com/oracle/oci-go-sdk/v65 v65.109.2 h1:epzga51qucVjF+8ci2oYYq+mi3cE0DACGm
 github.com/oracle/oci-go-sdk/v65 v65.109.2/go.mod h1:8ZzvzuEG/cFLFZhxg/Mg1w19KqyXBKO3c17QIc5PkGs=
 github.com/ovh/go-ovh v1.10.0 h1:TlH3Y7FRxgnPeYJHPbNSCESU8GkX2Sxo2ifaiS+IwH8=
 github.com/ovh/go-ovh v1.10.0/go.mod h1:cTVDnl94z4tl8pP1uZ/8jlVxntjSIf09bNcQ5TJSC7c=
-github.com/paperboat-oss/quic-go v0.67.0-paperboat.2 h1:c1mTIZGNEtvvzVPvJhP1bvYLHjMv77Hej4xLF4Ihuh8=
-github.com/paperboat-oss/quic-go v0.67.0-paperboat.2/go.mod h1:EsGfq90HtWYx4/Spn8YTmFdqUXf0XeyR9nsm+Yz4/LU=
+github.com/paperboat-oss/quic-go v0.67.0-paperboat.3 h1:nvlXPoOR8XtQsi2kg5feTFtrqJxpkqqiov/RppKOpG0=
+github.com/paperboat-oss/quic-go v0.67.0-paperboat.3/go.mod h1:EsGfq90HtWYx4/Spn8YTmFdqUXf0XeyR9nsm+Yz4/LU=
 github.com/paperboat-oss/tailscale v1.103.0-pre.0.20270101204740-e87c482c0cff h1:7U7oPVAEuoUa1WEvKS35c0qVrbKb1AyXGJV1ryo+SEQ=
 github.com/paperboat-oss/tailscale v1.103.0-pre.0.20270101204740-e87c482c0cff/go.mod h1:kbwGX4RbjCtUo5O6zWRcPXN7JQFIkaQgTKUM3aotB8Q=
 github.com/pascaldekloe/goe v0.0.0-20180627143212-57f6aae5913c/go.mod h1:lzWF7FIEvWOWxwDKqyGYQf6ZUaNfKdP144TG7ZOy1lc=
