@@ -1,0 +1,9 @@
+{
+  "$schema": "https://turborepo.com/schema.json",
+  "envMode": "loose",
+  "tasks": {
+    "dev": { "cache": false, "persistent": true },
+    "lint": { "cache": false },
+    "check": { "cache": false, "dependsOn": ["^check"] }
+  }
+}

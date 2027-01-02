@@ -1,0 +1,143 @@
+---
+/**
+ * A page about a feature or a use case: the title beside what it does, the feature itself in a colour field, then the page's own sections.
+ * Every page ends with what holds (limits, systems, plans), questions, and where to go next.
+ */
+import "../styles/front.css"
+import "../styles/console-ui.css"
+import Page from "./Page.astro"
+import Ask from "../components/front/Ask.astro"
+import Cells from "../components/front/Cells.astro"
+import Facts from "../components/front/Facts.astro"
+import NightEnd from "../components/NightEnd.astro"
+import { compares } from "../compare-data"
+import { feature, useCases } from "../features"
+import { breadcrumbSchema, faqSchema, type Question } from "../schema"
+import { consoleUrl, docsUrl, linkTarget } from "../site"
+interface Props {
+  /** Which part of the site it belongs to. */
+  kind?: "features" | "use-cases"
+  slug: string
+  /** The title tag. */
+  title: string
+  description: string
+  /** The h1. */
+  headline: string
+  lead: string
+  /** The page of the docs about it. */
+  docs: string
+  /** The colour field behind the feature. */
+  scene?: string
+  /** The feature stands beside the title, not under it: for a small one. */
+  beside?: boolean
+  facts?: readonly (readonly string[])[]
+  faq: Question[]
+  related: string[]
+  compare?: string
+  /** Where the blue button leads, for a page that does not start in the console. */
+  start?: readonly [label: string, href: string]
+}
+const {
+  kind = "features",
+  slug,
+  title,
+  description,
+  headline,
+  lead,
+  docs,
+  scene,
+  beside = false,
+  facts,
+  faq,
+  related,
+  compare,
+  start = ["Get started for free", consoleUrl],
+} = Astro.props
+const name = kind === "features" ? feature(slug).name : useCases.find((each) => each.slug === slug)!.name
+const versus = compares.find((each) => each.slug === compare)
+const next = [
+  ...related.map(feature).map((each) => [each.name, each.line, `/features/${each.slug}/`] as const),
+  ...(versus ? [[`Paperboat vs ${versus.label}`, versus.tagline, `/compare/${versus.slug}/`] as const] : []),
+]
+const schema = [
+  breadcrumbSchema(Astro.site, [
+    kind === "features" ? ["Features", "/features/"] : ["Use cases", "/use-cases/"],
+    [name, `/${kind}/${slug}/`],
+  ]),
+  faqSchema(faq),
+]
+const docsPage = new URL(docs, docsUrl).href
+---
+
+<Page title={title} description={description} schema={schema}>
+  <div class="front">
+    <section class="top">
+      <div class:list={["sheet", { beside }]}>
+        <div class="page-head">
+          <div>
+            <h1>{headline}</h1>
+            <p class="lead" set:html={lead} />
+          </div>
+          <div class="page-actions">
+            <a class="button button-primary" href={start[1]} {...linkTarget(start[1])}>{start[0]}</a>
+            {start[1] !== docsPage && <a class="line-button" href={docsPage} {...linkTarget(docsPage)}>
+              Read the docs
+            </a>}
+          </div>
+        </div>
+        {scene && <div class:list={["scene whole wide", `g-${scene}`]}><slot name="visual" /></div>}
+        <slot name="first" />
+      </div>
+    </section>
+
+    <slot />
+
+    {facts && <section aria-labelledby="facts-title">
+      <div class="sheet known">
+        <h2 id="facts-title">Good to know</h2>
+        <Facts rows={facts} label={`${name}: limits and systems`} />
+      </div>
+    </section>}
+
+    <Ask items={faq} />
+
+    <section aria-labelledby="next-title">
+      <div class="sheet">
+        <h2 class="visually-hidden" id="next-title">Related</h2>
+        <div class="next"><Cells items={next} /></div>
+      </div>
+    </section>
+  </div>
+  <NightEnd />
+</Page>
+
+<style>
+  .known {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  }
+
+  .known h2 {
+    padding: clamp(40px, 5vw, 64px) var(--pad);
+  }
+
+  .known > :global(.ledger) {
+    border-top: 0;
+    border-left: 1px solid var(--line);
+  }
+
+  @media (max-width: 960px) {
+    .known {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .known > :global(.ledger) {
+      border-top: 1px solid var(--line);
+      border-left: 0;
+    }
+  }
+
+  .next > :global(.cells) {
+    border-top: 0;
+  }
+</style>

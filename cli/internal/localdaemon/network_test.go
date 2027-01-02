@@ -1,0 +1,22 @@
+package localdaemon
+
+import (
+	"os"
+	"testing"
+
+	"github.com/paperboat-oss/paperboat/cli/internal/localtestroot"
+)
+
+func TestMain(m *testing.M) {
+	// Keep local test servers independent of the developer's system proxy settings.
+	if err := os.Setenv("NO_PROXY", "127.0.0.1,localhost,::1"); err != nil {
+		panic(err)
+	}
+	cleanup, err := localtestroot.Isolate()
+	if err != nil {
+		panic(err)
+	}
+	code := m.Run()
+	cleanup()
+	os.Exit(code)
+}

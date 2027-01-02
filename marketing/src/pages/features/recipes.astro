@@ -1,0 +1,105 @@
+---
+import Feature from "../../layouts/Feature.astro"
+import Shot from "../../components/front/Shot.astro"
+import Part from "../../components/front/Part.astro"
+import Cells from "../../components/front/Cells.astro"
+import Listing from "../../components/front/Listing.astro"
+import Split from "../../components/front/Split.astro"
+import { installerBase, plans, schemaUrl } from "../../site"
+
+const file = `{
+  "tags": ["ci"],
+  "max_machines": 50,
+  "remove_after_offline": "30m",
+  "env": { "vaults": ["ci-env"] },
+  "config": { "repository": "dotfiles" },
+  "reach": [
+    { "dst": ["tag:staging"], "allow": ["exec"] },
+  ],
+}`
+const install = `# PB_RECIPE is the recipe's token, a secret in your CI or cloud
+curl -fsSL ${installerBase} | PB_RECIPE="$PB_RECIPE" sh
+
+# in Docker
+docker run -e PB_RECIPE my-image
+
+# on a machine that has pb already
+pb pair "$PB_RECIPE"`
+const uses = [
+  ["CI runners", "They join, run the job with its secrets, and are gone half an hour after they stop."],
+  ["A machine for each agent", "It reaches only what the recipe names, and is removed with the recipe."],
+  ["A box for each branch", "A fresh machine opens its tunnel by itself, and the reviewer gets the link."],
+  ["Forty servers", "The same access, secrets and settings on each, without signing in on one of them."],
+] as const
+const keys = [
+  ["What they may reach", "Without <code>reach</code>, a new machine can open nothing on your others."],
+  ["Which secrets they read", "Only the <a href='/features/env/'>ENV vaults</a> you list."],
+  ["What they put online", "Tunnels, services, or an exit node, from the first minute."],
+  ["When they go", "After being offline for a while, or at a set age."],
+] as const
+const facts = [
+  ["Machines", `${plans[0].machines} on Free, ${plans[1].machines} on Pro, ${plans[2].machines} on Team.`],
+  ["The token", "Works for 90 days, or up to a year. Shown once."],
+  ["Needs", "<code>root</code>, or <code>sudo</code> without a password."],
+  ["Own commands", "Not in a recipe. Your startup script runs those."],
+  ["Who can make one", "You. In a team, its owner and admins."],
+]
+const faq = [
+  {
+    q: "What if a token leaks?",
+    a: "Run <code>pb recipe rotate</code>: the old token stops at once and your machines keep running. Then change the secrets in its vaults that matter.",
+  },
+  {
+    q: "Can I change a recipe later?",
+    a: "Yes. The token stays the same, and machines that are online take the change.",
+  },
+  {
+    q: "Can Paperboat read the secrets a recipe uses?",
+    a: "No. The token is made on your computer, and our server stores only a fingerprint of it. The vaults open only with the token.",
+  },
+  {
+    q: "Does the install ask anything?",
+    a: "Never. If something is missing it stops at once and says what.",
+  },
+  {
+    q: "Can an AI agent write the file?",
+    a: `Yes, from its <a href="${schemaUrl("recipe")}" target="_blank" rel="noopener">schema</a>, which names every key and limit.`,
+  },
+]
+---
+
+<Feature
+  slug="recipes"
+  title="Set up many machines in one command | Paperboat"
+  description="Set up one machine or hundreds with one command: access, secrets, config and tunnels, reachable from the start."
+  headline="Set up a hundred machines like one"
+  lead="Write once what a machine may reach, which secrets it reads and when it goes. Every machine you start with the token joins that way."
+  docs="/recipes"
+  scene="sage"
+  facts={facts}
+  faq={faq}
+  related={["env", "teams", "config-sync"]}
+  compare="tailscale"
+>
+  <Shot
+    slot="visual"
+    name="recipe-dark"
+    alt="The recipe ci-runner in the console: its file, when its token ends, and the machines that joined with it"
+  />
+  <Cells slot="first" items={uses} />
+
+  <Part id="file-title" title="One short file" link={["Open the schema", schemaUrl("recipe")]}>
+    <Split items={keys} scene="fuji">
+      <Listing name="ci-runner.jsonc" code={file} />
+    </Split>
+  </Part>
+
+  <Part
+    id="install-title"
+    title="One line in your startup script"
+    lead="It asks nothing, and running it twice does no harm."
+    dark
+  >
+    <div class="scene whole wide g-ridge"><Listing name="startup.sh" code={install} /></div>
+  </Part>
+</Feature>

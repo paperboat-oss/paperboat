@@ -1,0 +1,106 @@
+---
+/**
+ * A legal page: title, last-updated date, a table of contents beside the text, and the text in sections
+ * (`<section id>` with an `h2`, written by the page). Pages stay out of search while a company fact is missing.
+ */
+import Page from "./Page.astro"
+import "../styles/front.css"
+import Top from "../components/front/Top.astro"
+import Reading from "../components/front/Reading.astro"
+import { legalDraft, legalPage, legalPages } from "../legal-data"
+import { breadcrumbSchema } from "../schema"
+
+interface Props {
+  slug: string
+  description: string
+  /** [id, label] of each section, in order. */
+  sections: [string, string][]
+}
+const { slug, description, sections } = Astro.props
+const page = legalPage(slug)
+const date = new Date(`${page.updated}T00:00:00Z`).toLocaleDateString("en-GB", {
+  day: "numeric",
+  month: "long",
+  year: "numeric",
+  timeZone: "UTC",
+})
+---
+
+<Page
+  title={`${page.title} | Paperboat`}
+  description={description}
+  noindex={legalDraft}
+  schema={[breadcrumbSchema(Astro.site, [[page.title, `/legal/${slug}/`]])]}
+>
+  <div class="front">
+    <Top title={page.title}>
+      <slot name="intro" />
+      <p class="updated">Last updated <time datetime={page.updated}>{date}</time></p>
+    </Top>
+
+    <Reading sections={sections}>
+      <p slot="aside" class="others">
+        Other policies:
+        {legalPages
+          .filter((other) => other.slug !== slug)
+          .map((other, i) => (
+            <>{i > 0 && ", "}<a href={`/legal/${other.slug}/`}>{other.short}</a></>
+          ))}
+      </p>
+      <slot />
+    </Reading>
+  </div>
+</Page>
+
+<style>
+  .updated {
+    font-size: var(--text-ui);
+  }
+
+  .others {
+    margin-top: var(--s4);
+    font-size: var(--text-small);
+  }
+
+  .others a {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+
+  .front :global(.prose ol) {
+    display: grid;
+    gap: var(--s2);
+    padding-left: 1.4em;
+    list-style: decimal;
+  }
+
+  .front :global(table) {
+    min-width: 560px;
+  }
+
+  .front :global(.stacked tbody th) {
+    width: 20%;
+  }
+
+  /* A stacked table fits the phone. */
+  @media (max-width: 639px) {
+    .front :global(table.stacked) {
+      min-width: 0;
+    }
+  }
+
+  .front :global(blockquote) {
+    display: grid;
+    gap: var(--s2);
+    padding: var(--s3) var(--s4);
+    border-left: 2px solid var(--line);
+    color: var(--ink);
+  }
+
+  .front :global(mark.todo) {
+    padding: 0 0.25em;
+    border-radius: 3px;
+    background: #fff3b0;
+    color: var(--ink);
+  }
+</style>

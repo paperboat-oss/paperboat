@@ -1,0 +1,183 @@
+package hostinstall
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"reflect"
+	"slices"
+	"strings"
+	"syscall"
+)
+
+// ErrNoPendingInstallation is a rollback that found no installation journal: the install already committed (a bound
+// install commits inside install-supplied), so there is nothing to undo.
+var ErrNoPendingInstallation = errors.New("the installation already committed, so there is nothing to roll back")
+
+// InstallRecordUnreadableError is an uninstall or a reinstall refused before it changed anything: the install record
+// exists but could not be read or trusted. It names the login user whose processes and home files uninstall must clean
+// up, and the login user and server a reinstall keeps. Fix is the one shell command that clears the cause (its paths
+// quoted); it removes the record unless KeepsRecord.
+type InstallRecordUnreadableError struct {
+	Path        string
+	Err         error // not unwrapped: the step is reading, and the remedy is Fix
+	Fix         string
+	KeepsRecord bool   // Fix repairs the record's folder in place
+	sudo        string // "sudo " outside user mode
+	install     bool   // refused by pb install, not pb uninstall
+}
+
+func (e *InstallRecordUnreadableError) Error() string {
+	if e.install {
+		text := fmt.Sprintf("the install record %s cannot be read (%v), so pb install changed nothing: it keeps the login "+
+			"user and the server this machine was installed with. Run `%s`, then `%spb install", e.Path, e.Err, e.Fix, e.sudo)
+		if !e.KeepsRecord {
+			return text + " --server <this machine's server>` again"
+		}
+		return text + "` again"
+	}
+	text := fmt.Sprintf("the install record %s cannot be read (%v), so uninstall removed nothing. To uninstall, run "+
+		"`%s`, then `%spb uninstall` again", e.Path, e.Err, e.Fix, e.sudo)
+	if !e.KeepsRecord {
+		text += "; files Paperboat made in the login user's home then stay"
+	}
+	return text
+}
+
+// HomeCleanupError is an uninstall that could not take Paperboat's part out of the login user's home; returned alone,
+// everything else is removed. The install record is gone, so a second uninstall cannot finish it: ByHand says what to do.
+type HomeCleanupError struct {
+	ByHand string
+	Err    error
+}
+
+func (e *HomeCleanupError) Error() string {
+	return "cleaning the login user's home: " + e.Err.Error() + "; by hand: " + e.ByHand
+}
+func (e *HomeCleanupError) Unwrap() error { return e.Err }
+
+// installFailure keeps diagnostics available to the existing final caller while
+// excluding paths, process output, identities and parser input from presentation.
+type installFailure struct {
+	message string
+	causes  []error
+}
+
+func (e *installFailure) Error() string   { return e.message }
+func (e *installFailure) Unwrap() []error { return e.causes }
+func hostInstallFailure(message string, causes ...error) error {
+	retained := make([]error, 0, len(causes))
+	for _, cause := range causes {
+		if cause != nil {
+			retained = append(retained, cause)
+		}
+	}
+	if len(retained) == 0 {
+		return nil
+	}
+	return &installFailure{message: message, causes: retained}
+}
+
+// FailureMessage returns the curated installation failure message. It never
+// contains paths, process output or identities, so callers may present it.
+func FailureMessage(err error) (string, bool) {
+	var failure *installFailure
+	if !errors.As(err, &failure) || failure.message == "" {
+		return "", false
+	}
+	// Cleanup wrappers keep the original failure as their first cause; report
+	// the innermost curated message, which names the step that failed.
+	for len(failure.causes) > 0 {
+		var inner *installFailure
+		if !errors.As(failure.causes[0], &inner) || inner.message == "" {
+			break
+		}
+		failure = inner
+	}
+	return failure.message, true
+}
+
+// MaxFailureDetail bounds FailureDetail.
+const MaxFailureDetail = 1024
+
+// FailureDetail names every failed step of an error tree and its cause as one line, for a status file
+// or log. Only text written in this program or by the operating system is kept: any other error may
+// hold private text, so it stands as what it wraps, or its type.
+var knownFailureCauses = []error{fs.ErrPermission, fs.ErrNotExist, fs.ErrExist, context.DeadlineExceeded, context.Canceled, ErrInvalidRequest, ErrNotPrivileged}
+
+func FailureDetail(err error) (detail string) {
+	// A broken Error or Unwrap must not interrupt the cleanup that reports it.
+	defer func() {
+		if recover() != nil {
+			detail = ""
+		}
+	}()
+	budget := 64
+	detail = strings.Join(strings.Fields(failureDetail(err, 0, &budget)), " ")
+	if len(detail) > MaxFailureDetail {
+		detail = strings.ToValidUTF8(detail[:MaxFailureDetail], "")
+	}
+	return detail
+}
+
+func failureDetail(err error, depth int, budget *int) string {
+	if err == nil || depth > 32 || *budget <= 0 {
+		return ""
+	}
+	*budget--
+	var children []error
+	switch wrapped := err.(type) {
+	case interface{ Unwrap() []error }:
+		children = wrapped.Unwrap()
+	case interface{ Unwrap() error }:
+		children = []error{wrapped.Unwrap()}
+	}
+	var parts []string
+	for _, child := range children {
+		if part := failureDetail(child, depth+1, budget); part != "" && !slices.Contains(parts, part) {
+			parts = append(parts, part)
+		}
+	}
+	below := strings.Join(parts, "; ")
+	prefix := ""
+	switch typed := err.(type) {
+	case *installFailure:
+		prefix = typed.message
+	case *fs.PathError:
+		prefix = typed.Op
+	case *os.LinkError:
+		prefix = typed.Op
+	case *os.SyscallError:
+		prefix = typed.Syscall
+	case interface{ FailureDetail() string }:
+		// An external command (systemctl, launchctl, sc.exe): its tool, exit code and bounded, sanitized reason.
+		return typed.FailureDetail()
+	case interface{ Unwrap() []error }:
+		return below
+	case syscall.Errno:
+		return typed.Error()
+	default:
+		if slices.Contains(knownFailureCauses, err) {
+			return err.Error()
+		}
+		if below == "" {
+			return reflect.TypeOf(err).String()
+		}
+		return below
+	}
+	if below == "" {
+		return prefix
+	}
+	return prefix + ": " + below
+}
+
+// SuppliedExecutableError names why a binary offered to `pb install` is
+// refused and what to do about it. It is an invalid-request failure.
+type SuppliedExecutableError struct{ Path, Reason, Fix string }
+
+func (e *SuppliedExecutableError) Error() string {
+	return "the executable " + e.Path + " " + e.Reason + "; " + e.Fix + ", then run `pb install` again"
+}
+func (e *SuppliedExecutableError) Is(target error) bool { return target == ErrInvalidRequest }

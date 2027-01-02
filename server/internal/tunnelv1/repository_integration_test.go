@@ -1,0 +1,1175 @@
+package tunnelv1
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/paperboat-oss/paperboat/server/internal/config"
+	"github.com/paperboat-oss/paperboat/server/internal/db"
+	"github.com/paperboat-oss/paperboat/server/internal/testutil"
+	"github.com/paperboat-oss/paperboat/server/internal/workspacedomain"
+)
+
+// TestSQLRepositoryExpiryResetOnPostgres is intentionally opt-in. It covers
+// the PostgreSQL row-lock/query path that cannot be proven by the service
+// fakes: expiry marks only the summary, and a later extension or explicit null
+// clears that summary without changing the durable endpoint identity.
+func TestSQLRepositoryExpiryResetOnPostgres(t *testing.T) {
+	dsn := os.Getenv("PAPERBOAT_TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("set PAPERBOAT_TEST_DATABASE_DSN to run tunnel repository integration tests")
+	}
+	if err := db.ValidateIsolatedTestDSN(dsn, os.Getenv("PAPERBOAT_DATABASE_DSN")); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	database, err := db.Open(config.Database{Driver: "postgres", DSN: dsn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	database.SetEncryptionKey("test-encryption-key")
+	if err := db.Migrate(ctx, database); err != nil {
+		t.Fatal(err)
+	}
+	repository, err := NewRepository(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	accountID := "usr_tunnel_" + suffix
+	if _, err := database.SQL().ExecContext(ctx, `
+INSERT INTO paperboat.users (id, workos_subject, primary_email, status)
+VALUES ($1, $2, $3, 'active')`, accountID, "workos_"+suffix, "tunnel-"+suffix+"@example.test"); err != nil {
+		t.Fatal(err)
+	}
+	hostID := "mch_tunnel_" + suffix
+	if _, err := database.SQL().ExecContext(ctx, `
+INSERT INTO paperboat.user_machines (id, user_id, environment_id, platform, architecture, workspace_root,
+   state, seat_state, public_identity_key, configured_capabilities) VALUES ($1, $2, $3, 'linux', 'amd64', '/workspace', 'online', 'occupied', $4, ARRAY['tunnel_host']::text[])`, hostID, accountID, "env_"+suffix, strings.Repeat("A", 43)); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = database.SQL().ExecContext(ctx, `DELETE FROM paperboat.users WHERE id=$1`, accountID) }()
+	defer grantProPlan(t, database, accountID)()
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	expiresAt := now.Add(time.Minute)
+	hash := sha256.Sum256([]byte("create:" + suffix))
+	endpointID := testutil.EndpointID("repository:" + suffix)
+	created, err := repository.Create(ctx, CreateRecord{
+		OperationID: "op_create_" + suffix, TunnelID: "tun_" + suffix,
+		StableEndpointID: endpointID, StableEndpoint: "https://" + testutil.EndpointLabel(endpointID) + ".tunnels.example.test",
+		AccountID: accountID, Name: "demo-" + suffix, AccessMode: AccessPublic,
+		Origin:    OriginRequest{Scheme: "http", Address: "127.0.0.1:3000"},
+		ExpiresAt: sql.NullTime{Time: expiresAt, Valid: true}, IdempotencyKey: "create:" + suffix,
+		RequestHash: hash, ActorID: accountID, AuditActorID: hostID, ActorType: "host", HostID: hostID,
+		RequestID: "req_create_" + suffix, CorrelationID: "corr_create_" + suffix,
+		SourceMachineID: hostID, AuditEventID: "aud_create_" + suffix,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.Operation.State != "running" || created.Tunnel.Generation != 1 {
+		t.Fatalf("create result = %#v", created)
+	}
+	tcpHash := sha256.Sum256([]byte("create-tcp:" + suffix))
+	tcpEndpointID := testutil.EndpointID("repository-tcp:" + suffix)
+	tcpTunnel, err := repository.Create(ctx, CreateRecord{
+		OperationID: "op_create_tcp_" + suffix, TunnelID: "tun_tcp_" + suffix,
+		StableEndpointID: tcpEndpointID, StableEndpoint: "https://" + testutil.EndpointLabel(tcpEndpointID) + ".tunnels.example.test",
+		AccountID: accountID, Name: "tcp-" + suffix, AccessMode: AccessPrivate,
+		Origin: OriginRequest{Scheme: "tcp", Address: "127.0.0.1:5432"}, IdempotencyKey: "create-tcp:" + suffix,
+		RequestHash: tcpHash, ActorID: accountID, AuditActorID: hostID, ActorType: "host", HostID: hostID,
+		RequestID: "req_create_tcp_" + suffix, CorrelationID: "corr_create_tcp_" + suffix,
+		SourceMachineID: hostID, AuditEventID: "aud_create_tcp_" + suffix,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	public := AccessPublic
+	publicHash := sha256.Sum256([]byte("public-tcp:" + suffix))
+	if _, err := repository.Patch(ctx, PatchRecord{
+		OperationID: "op_public_tcp_" + suffix, AuditEventID: "aud_public_tcp_" + suffix,
+		TunnelID: tcpTunnel.Tunnel.ID, AccountID: accountID, AccessMode: &public,
+		ExpectedGeneration: tcpTunnel.Tunnel.Generation, IdempotencyKey: "public-tcp:" + suffix,
+		RequestHash: publicHash, ActorID: accountID, AuditActorID: hostID, ActorType: "host",
+		RequestID: "req_public_tcp_" + suffix, CorrelationID: "corr_public_tcp_" + suffix,
+		SourceMachineID: hostID, Now: now,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("public TCP patch error = %v, want ErrInvalidInput", err)
+	}
+	publicTCPEndpointID := testutil.EndpointID("repository-public-tcp:" + suffix)
+	publicTCPHash := sha256.Sum256([]byte("create-public-tcp:" + suffix))
+	publicTCP, err := repository.Create(ctx, CreateRecord{
+		OperationID: "op_create_public_tcp_" + suffix, TunnelID: "tun_public_tcp_" + suffix,
+		StableEndpointID: publicTCPEndpointID, StableEndpoint: "https://" + testutil.EndpointLabel(publicTCPEndpointID) + ".tunnels.example.test",
+		AccountID: accountID, Name: "public-tcp-" + suffix, AccessMode: AccessPublic,
+		Origin: OriginRequest{Scheme: "tcp", Address: "127.0.0.1:5432"}, IdempotencyKey: "create-public-tcp:" + suffix,
+		RequestHash: publicTCPHash, ActorID: accountID, AuditActorID: hostID, ActorType: "host", HostID: hostID,
+		RequestID: "req_create_public_tcp_" + suffix, CorrelationID: "corr_create_public_tcp_" + suffix,
+		SourceMachineID: hostID, AuditEventID: "aud_create_public_tcp_" + suffix,
+		PublicTCPPortMin: 24567, PublicTCPPortMax: 24567, NewID: func(prefix string) (string, error) { return "listener_public_tcp_" + suffix, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listenerID string
+	var publicPort int
+	if err := database.SQL().QueryRowContext(ctx, `SELECT public_tcp_listener_id,public_tcp_port FROM paperboat.tunnel_routes WHERE tunnel_id=$1`, publicTCP.Tunnel.ID).Scan(&listenerID, &publicPort); err != nil {
+		t.Fatal(err)
+	}
+	if listenerID != "listener_public_tcp_"+suffix || publicPort != 24567 {
+		t.Fatalf("public TCP reservation = %q/%d", listenerID, publicPort)
+	}
+	generation := publicTCP.Tunnel.Generation
+	for index, state := range []string{DesiredPaused, DesiredActive, DesiredDeleted} {
+		hash := sha256.Sum256([]byte(state + suffix))
+		result, transitionErr := repository.Transition(ctx, StateRecord{OperationID: fmt.Sprintf("op_tcp_state_%d_%s", index, suffix), AuditEventID: fmt.Sprintf("aud_tcp_state_%d_%s", index, suffix), TunnelID: publicTCP.Tunnel.ID, AccountID: accountID, DesiredState: state, ExpectedGeneration: generation, IdempotencyKey: fmt.Sprintf("tcp-state-%d:%s", index, suffix), RequestHash: hash, ActorID: accountID, AuditActorID: hostID, ActorType: "host", RequestID: fmt.Sprintf("req_tcp_state_%d_%s", index, suffix), CorrelationID: "corr_tcp_state_" + suffix, SourceMachineID: hostID})
+		if transitionErr != nil {
+			t.Fatal(transitionErr)
+		}
+		generation = result.Tunnel.Generation
+		if state != DesiredDeleted {
+			var stablePort int
+			if err := database.SQL().QueryRowContext(ctx, `SELECT public_tcp_port FROM paperboat.tunnel_routes WHERE tunnel_id=$1`, publicTCP.Tunnel.ID).Scan(&stablePort); err != nil || stablePort != publicPort {
+				t.Fatalf("stable port after %s = %d, %v", state, stablePort, err)
+			}
+		}
+	}
+	reuseEndpointID := testutil.EndpointID("repository-public-tcp-reuse:" + suffix)
+	reuseHash := sha256.Sum256([]byte("reuse-public-tcp:" + suffix))
+	reused, err := repository.Create(ctx, CreateRecord{OperationID: "op_reuse_public_tcp_" + suffix, TunnelID: "tun_reuse_public_tcp_" + suffix, StableEndpointID: reuseEndpointID, StableEndpoint: "https://" + testutil.EndpointLabel(reuseEndpointID) + ".tunnels.example.test", AccountID: accountID, Name: "udp-reuse-" + suffix, AccessMode: AccessPublic, Origin: OriginRequest{Scheme: "udp", Address: "127.0.0.1:19132"}, IdempotencyKey: "reuse-public-tcp:" + suffix, RequestHash: reuseHash, ActorID: accountID, AuditActorID: hostID, ActorType: "host", HostID: hostID, RequestID: "req_reuse_tcp_" + suffix, CorrelationID: "corr_reuse_tcp_" + suffix, SourceMachineID: hostID, AuditEventID: "aud_reuse_tcp_" + suffix, PublicTCPPortMin: 24567, PublicTCPPortMax: 24567, NewID: func(prefix string) (string, error) { return "listener_reused_" + suffix, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reusedListener string
+	if err := database.SQL().QueryRowContext(ctx, `SELECT public_tcp_listener_id,public_tcp_port FROM paperboat.tunnel_routes WHERE tunnel_id=$1`, reused.Tunnel.ID).Scan(&reusedListener, &publicPort); err != nil {
+		t.Fatal(err)
+	}
+	if publicPort != 24567 || reusedListener == listenerID {
+		t.Fatalf("reused reservation = %q/%d", reusedListener, publicPort)
+	}
+	// A tunnel of public ports only is shown at host:port, to its creator and in every later read; the others keep their link.
+	read, err := repository.Get(ctx, accountID, reused.Tunnel.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, got := range map[string][2]string{
+		"created public TCP": {publicTCP.Tunnel.StableEndpoint, testutil.EndpointLabel(publicTCPEndpointID) + ".tunnels.example.test:24567"},
+		"created public UDP": {reused.Tunnel.StableEndpoint, testutil.EndpointLabel(reuseEndpointID) + ".tunnels.example.test:24567"},
+		"read public UDP":    {read.StableEndpoint, testutil.EndpointLabel(reuseEndpointID) + ".tunnels.example.test:24567"},
+		"private TCP":        {tcpTunnel.Tunnel.StableEndpoint, "https://" + testutil.EndpointLabel(tcpEndpointID) + ".tunnels.example.test"},
+	} {
+		if got[0] != got[1] {
+			t.Errorf("%s: address %q, want %q", name, got[0], got[1])
+		}
+	}
+	var auditActorType, auditActorID, auditHostname string
+	var auditActorUserID sql.NullString
+	if err := database.SQL().QueryRowContext(ctx, `
+SELECT actor_type, actor_id, actor_user_id, coalesce(metadata->>'hostname','')
+FROM paperboat.audit_events
+WHERE id=$1`, "aud_create_"+suffix).Scan(&auditActorType, &auditActorID, &auditActorUserID, &auditHostname); err != nil {
+		t.Fatal(err)
+	}
+	if auditActorType != "host" || auditActorID != hostID || auditActorUserID.Valid {
+		t.Fatalf("host audit identity = type=%q id=%q user_id=%#v", auditActorType, auditActorID, auditActorUserID)
+	}
+	if want := strings.TrimPrefix(created.Tunnel.StableEndpoint, "https://"); auditHostname != want {
+		t.Fatalf("tunnel.created hostname = %q, want %q", auditHostname, want)
+	}
+	for _, tc := range []struct {
+		id, event, want string
+	}{
+		{"aud_create_public_tcp_" + suffix, "tunnel.created", publicTCP.Tunnel.StableEndpoint},
+		{"aud_tcp_state_2_" + suffix, "tunnel.deleted", publicTCP.Tunnel.StableEndpoint},
+		{"aud_reuse_tcp_" + suffix, "tunnel.created", reused.Tunnel.StableEndpoint},
+	} {
+		var gotEvent, gotHost string
+		if err := database.SQL().QueryRowContext(ctx, `SELECT event_type, coalesce(metadata->>'hostname','') FROM paperboat.audit_events WHERE id=$1`, tc.id).Scan(&gotEvent, &gotHost); err != nil {
+			t.Fatalf("%s: %v", tc.id, err)
+		}
+		if gotEvent != tc.event || gotHost != tc.want {
+			t.Fatalf("%s: got (%q, %q), want (%q, %q)", tc.id, gotEvent, gotHost, tc.event, tc.want)
+		}
+	}
+	var configGeneration int64
+	var configState string
+	var configSnapshot []byte
+	if err := database.SQL().QueryRowContext(ctx, `
+SELECT generation, activation_state, snapshot
+FROM paperboat.tunnel_config_generations
+WHERE tunnel_id=$1`, created.Tunnel.ID).Scan(&configGeneration, &configState, &configSnapshot); err != nil {
+		t.Fatal(err)
+	}
+	if configGeneration != 1 || configState != "pending" || len(configSnapshot) == 0 {
+		t.Fatalf("initial config generation = generation=%d state=%q snapshot=%s", configGeneration, configState, configSnapshot)
+	}
+	stableEndpoint := created.Tunnel.StableEndpoint
+
+	var idCounter atomic.Uint64
+	newID := func(prefix string) (string, error) {
+		return fmt.Sprintf("%s_expiry_%s_%d", prefix, suffix, idCounter.Add(1)), nil
+	}
+	expired, err := repository.ReconcileExpired(ctx, ExpiryRecord{
+		Now: expiresAt.Add(time.Second), Limit: 10, ActorID: "expiry-worker-" + suffix,
+		ActorType: "system", RequestID: "req_expire_1_" + suffix,
+		CorrelationID: "corr_expire_1_" + suffix, NewID: newID,
+	})
+	if err != nil || len(expired) == 0 {
+		t.Fatalf("expiry result = %#v, err=%v", expired, err)
+	}
+	var expiredTunnel *MutationRecord
+	for index := range expired {
+		if expired[index].Tunnel.ID == created.Tunnel.ID {
+			expiredTunnel = &expired[index]
+			break
+		}
+	}
+	if expiredTunnel == nil {
+		t.Fatalf("expiry sweep did not include %s: %#v", created.Tunnel.ID, expired)
+	}
+	if expiredTunnel.Tunnel.SummaryCode != "expired" || expiredTunnel.Tunnel.DesiredState != DesiredActive || expiredTunnel.Tunnel.StableEndpoint != stableEndpoint {
+		t.Fatalf("expiry changed durable state/identity: %#v", expiredTunnel.Tunnel)
+	}
+	var expiredHost string
+	if err := database.SQL().QueryRowContext(ctx, `SELECT coalesce(metadata->>'hostname','') FROM paperboat.audit_events WHERE resource_id=$1 AND event_type='tunnel.expired' ORDER BY created_at LIMIT 1`, created.Tunnel.ID).Scan(&expiredHost); err != nil {
+		t.Fatal(err)
+	}
+	if want := strings.TrimPrefix(stableEndpoint, "https://"); expiredHost != want {
+		t.Fatalf("tunnel.expired hostname = %q, want %q", expiredHost, want)
+	}
+
+	extended := expiresAt.Add(3 * time.Hour)
+	extendedHash := sha256.Sum256([]byte("extend:" + suffix))
+	_, err = repository.Patch(ctx, PatchRecord{
+		OperationID: "op_extend_" + suffix, AuditEventID: "aud_extend_" + suffix,
+		TunnelID: created.Tunnel.ID, AccountID: accountID, ExpiresAt: &extended, ExpirySet: true,
+		ExpectedGeneration: 1, IdempotencyKey: "extend:" + suffix, RequestHash: extendedHash,
+		ActorID: accountID, AuditActorID: hostID, ActorType: "host", RequestID: "req_extend_" + suffix,
+		CorrelationID: "corr_extend_" + suffix, SourceMachineID: hostID,
+		Now: expiresAt.Add(time.Second),
+	})
+	if !errors.Is(err, ErrEnded) {
+		t.Fatalf("extending an ended tunnel = %v, want ErrEnded", err)
+	}
+}
+
+func TestSQLTranslationKeepsMixedDatabaseFailuresOperational(t *testing.T) {
+	noRows := fmt.Errorf("lookup: %w", pgx.ErrNoRows)
+	translatedNoRows := translate(noRows)
+	if !errors.Is(translatedNoRows, ErrNotFound) {
+		t.Fatalf("sole wrapped no-row error = %v, want ErrNotFound", translatedNoRows)
+	}
+
+	constraint := &pgconn.PgError{Code: "23505", ConstraintName: "tunnels_standing_stable_endpoint"}
+	translatedConstraint := translate(fmt.Errorf("insert: %w", constraint))
+	if !errors.Is(translatedConstraint, ErrEndpointConflict) {
+		t.Fatalf("sole wrapped constraint error = %v, want ErrEndpointConflict", translatedConstraint)
+	}
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want error
+	}{
+		{name: "no-row plus cleanup", err: errors.Join(pgx.ErrNoRows, syscall.EIO), want: pgx.ErrNoRows},
+		{name: "constraint plus cleanup", err: errors.Join(constraint, syscall.EIO), want: constraint},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			translated := translate(tc.err)
+			if !errors.Is(translated, tc.want) || !errors.Is(translated, syscall.EIO) {
+				t.Fatalf("mixed database error = %v, original causes were not both preserved", translated)
+			}
+			if errors.Is(translated, ErrNotFound) || errors.Is(translated, ErrEndpointConflict) || errors.Is(translated, ErrInvalidInput) {
+				t.Fatalf("mixed database error was translated to an expected result: %v", translated)
+			}
+		})
+	}
+}
+
+type tunnelPostgresFixture struct {
+	database   *db.DB
+	repository *SQLRepository
+	suffix     string
+	now        time.Time
+	accounts   []string
+}
+
+func TestSQLRepositoryDeletionWithdrawsCertificatesOnPostgres(t *testing.T) {
+	for _, wholeTunnel := range []bool{false, true} {
+		t.Run(fmt.Sprintf("whole_tunnel_%t", wholeTunnel), func(t *testing.T) {
+			f := newTunnelPostgresFixture(t)
+			ctx := context.Background()
+			account, host := f.accounts[0], "mch_tunnel_primary_"+f.suffix
+			tunnel := f.createTunnel(t, account, host, "tun_delete_"+f.suffix, "delete-test")
+			node := "node_delete_" + f.suffix
+			if _, err := f.database.SQL().ExecContext(ctx, `INSERT INTO paperboat.control_tunnel_nodes(id,edge_pool,protocol_version,process_epoch) VALUES($1,'test','1.0','epoch_delete')`, node); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_, _ = f.database.SQL().ExecContext(ctx, `DELETE FROM paperboat.tunnel_certificate_edge_distributions WHERE edge_node_id=$1`, node)
+				_, _ = f.database.SQL().ExecContext(ctx, `DELETE FROM paperboat.control_tunnel_nodes WHERE id=$1`, node)
+			})
+			var routeID string
+			if err := f.database.SQL().QueryRowContext(ctx, `SELECT id FROM paperboat.tunnel_routes WHERE tunnel_id=$1`, tunnel.Tunnel.ID).Scan(&routeID); err != nil {
+				t.Fatal(err)
+			}
+			domains := make([]DomainRecord, 2)
+			for i := range domains {
+				id := fmt.Sprintf("dom_delete_%d_%s", i, f.suffix)
+				testutil.VerifiedWorkspaceDomain(t, f.database.SQL(), account, "", fmt.Sprintf("delete-%d-%s.example.test", i, f.suffix))
+				input := DomainRecord{OperationID: "op_" + id, AuditEventID: "aud_" + id, AccountID: account, TunnelID: tunnel.Tunnel.ID,
+					DomainID: id, RouteID: routeID, Hostname: fmt.Sprintf("*.delete-%d-%s.example.test", i, f.suffix), MatchType: "one_label_wildcard",
+					CertificateStrategy: "managed", ChallengeReference: "dns-challenge://" + id, DNSTarget: "target.example.test",
+					IdempotencyKey: id, RequestHash: sha256.Sum256([]byte(id)), ActorID: account, AuditActorID: host, ActorType: "host",
+					RequestID: "req_" + id, CorrelationID: "corr_" + id, SourceMachineID: host, Now: f.now}
+				created, err := f.repository.CreateResourceDomain(ctx, input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				input.ExpectedGeneration = created.Domain.Generation
+				domains[i] = input
+				for j, state := range []string{"active", "staged", "superseded"} {
+					certID := fmt.Sprintf("cert_delete_%d_%d_%s", i, j, f.suffix)
+					leaf := fmt.Sprintf("leaf-%d.delete-%d-%s.example.test", j, i, f.suffix)
+					var leafName any = leaf
+					if j == 0 {
+						leafName = nil
+					}
+					if _, err := f.database.SQL().ExecContext(ctx, `INSERT INTO paperboat.tunnel_certificate_records
+ (id,domain_id,account_id,tunnel_id,route_id,hostname,leaf_hostname,domain_generation,certificate_generation,strategy,state,
+ certificate_reference,master_key_reference,certificate_ciphertext,private_key_ciphertext,fingerprint,issuer,not_before,expires_at,renewal_at)
+ VALUES($1,$2,$3,$4,$5,$6,$7,1,$8,'on_demand_leaf',$9,$1,'master/test',decode(repeat('aa',32),'hex'),decode(repeat('bb',32),'hex'),decode(repeat('cc',32),'hex'),'test',$10,$11,$12)`,
+						certID, id, account, tunnel.Tunnel.ID, routeID, leaf, leafName, j+1, state, f.now.Add(-time.Hour), f.now.Add(48*time.Hour), f.now.Add(24*time.Hour)); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := f.database.SQL().ExecContext(ctx, `INSERT INTO paperboat.tunnel_certificate_edge_distributions(certificate_id,edge_node_id,edge_process_epoch,edge_assignment_generation,state,observed_certificate_generation) VALUES($1,$2,'epoch_delete',1,'active',$3)`, certID, node, j+1); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			deleteDomain := domains[0]
+			deleteDomain.OperationID, deleteDomain.AuditEventID = "op_delete_"+f.suffix, "aud_delete_"+f.suffix
+			deleteDomain.IdempotencyKey = "delete:" + f.suffix
+			deleteDomain.RequestHash = sha256.Sum256([]byte(deleteDomain.IdempotencyKey))
+			state := StateRecord{OperationID: "op_delete_tunnel_" + f.suffix, AuditEventID: "aud_delete_tunnel_" + f.suffix,
+				AccountID: account, TunnelID: tunnel.Tunnel.ID, DesiredState: DesiredDeleted, ExpectedGeneration: tunnel.Tunnel.Generation,
+				IdempotencyKey: "delete-tunnel:" + f.suffix, RequestHash: sha256.Sum256([]byte("delete-tunnel:" + f.suffix)), ActorID: account,
+				AuditActorID: host, ActorType: "host", RequestID: "req_delete_" + f.suffix, CorrelationID: "corr_delete_" + f.suffix, SourceMachineID: host}
+			// A stale generation must roll back domain and certificate withdrawal.
+			if wholeTunnel {
+				bad := state
+				bad.ExpectedGeneration++
+				if _, err := f.repository.Transition(ctx, bad); !errors.Is(err, ErrGenerationConflict) {
+					t.Fatalf("stale delete: %v", err)
+				}
+			} else {
+				bad := deleteDomain
+				bad.ExpectedGeneration++
+				if _, err := f.repository.DeleteResourceDomain(ctx, bad); !errors.Is(err, ErrGenerationConflict) {
+					t.Fatalf("stale delete: %v", err)
+				}
+			}
+			var revoked int
+			if err := f.database.SQL().QueryRowContext(ctx, `SELECT count(*) FROM paperboat.tunnel_certificate_records WHERE tunnel_id=$1 AND state='revoked'`, tunnel.Tunnel.ID).Scan(&revoked); err != nil || revoked != 0 {
+				t.Fatalf("stale delete withdrew certificates: %d %v", revoked, err)
+			}
+			if wholeTunnel {
+				if _, err := f.repository.Transition(ctx, state); err != nil {
+					t.Fatal(err)
+				}
+				if replay, err := f.repository.Transition(ctx, state); err != nil || !replay.Replayed {
+					t.Fatalf("delete replay: %+v %v", replay, err)
+				}
+			} else {
+				if _, err := f.repository.DeleteResourceDomain(ctx, deleteDomain); err != nil {
+					t.Fatal(err)
+				}
+				if replay, err := f.repository.DeleteResourceDomain(ctx, deleteDomain); err != nil || !replay.Replayed {
+					t.Fatalf("delete replay: %+v %v", replay, err)
+				}
+			}
+			for i, domain := range domains {
+				withdrawn := wholeTunnel || i == 0
+				var deleted bool
+				var conflict, certificate string
+				var quarantine sql.NullTime
+				if err := f.database.SQL().QueryRowContext(ctx, `SELECT deleted_at IS NOT NULL,conflict_state,certificate_state,quarantine_until FROM paperboat.tunnel_domains WHERE id=$1`, domain.DomainID).Scan(&deleted, &conflict, &certificate, &quarantine); err != nil {
+					t.Fatal(err)
+				}
+				if withdrawn && (!deleted || conflict != "quarantined" || certificate != "revoked" || !quarantine.Valid) {
+					t.Fatalf("domain not terminal: %t %s %s %+v", deleted, conflict, certificate, quarantine)
+				}
+				if !withdrawn && (deleted || quarantine.Valid) {
+					t.Fatal("sibling domain changed")
+				}
+				var terminal, pending, intact int
+				if err := f.database.SQL().QueryRowContext(ctx, `SELECT count(*) FILTER(WHERE state='revoked' AND revoked_at IS NOT NULL),count(*) FILTER(WHERE failure_code='ca_revocation_pending'),count(*) FILTER(WHERE certificate_ciphertext=decode(repeat('aa',32),'hex') AND private_key_ciphertext=decode(repeat('bb',32),'hex')) FROM paperboat.tunnel_certificate_records WHERE domain_id=$1`, domain.DomainID).Scan(&terminal, &pending, &intact); err != nil {
+					t.Fatal(err)
+				}
+				if intact != 3 || withdrawn && (terminal != 3 || pending != 3) || !withdrawn && (terminal != 0 || pending != 0) {
+					t.Fatalf("certificate withdrawal terminal=%d pending=%d intact=%d", terminal, pending, intact)
+				}
+				var cleanup int
+				if err := f.database.SQL().QueryRowContext(ctx, `SELECT count(*) FROM paperboat.tunnel_certificate_edge_distributions e JOIN paperboat.tunnel_certificate_records c ON c.id=e.certificate_id WHERE c.domain_id=$1 AND c.state='revoked' AND e.state='active'`, domain.DomainID).Scan(&cleanup); err != nil || withdrawn && cleanup != 3 || !withdrawn && cleanup != 0 {
+					t.Fatalf("durable edge cleanup ledger=%d err=%v", cleanup, err)
+				}
+			}
+		})
+	}
+}
+
+var tunnelFixtureCounter atomic.Uint64
+
+// newTunnelPostgresFixture is opt-in: the repository uses PostgreSQL behavior the service fake cannot reproduce.
+// grantProPlan puts the account on Pro, which public TCP tunnels on managed edges need. The returned func removes the
+// subscription; run it before deleting the user.
+func grantProPlan(t *testing.T, database *db.DB, accountID string) func() {
+	t.Helper()
+	if _, err := database.SQL().ExecContext(context.Background(), `INSERT INTO paperboat.billing_workspaces(id,user_id,provider_customer_id,provider_subscription_id,product_code,state,quantity,period_start,period_end)
+VALUES('personal:'||$1::text,$1::text,'cus_'||$1::text,'sub_'||$1::text,'pro-month','active',1,now()-interval '1 hour',now()+interval '1 day')`, accountID); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		_, _ = database.SQL().ExecContext(context.Background(), `DELETE FROM paperboat.billing_workspaces WHERE user_id=$1`, accountID)
+	}
+}
+
+func newTunnelPostgresFixture(t *testing.T) *tunnelPostgresFixture {
+	t.Helper()
+	dsn := os.Getenv("PAPERBOAT_TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("set PAPERBOAT_TEST_DATABASE_DSN to run Tunnel PostgreSQL integration tests")
+	}
+	if err := db.ValidateIsolatedTestDSN(dsn, os.Getenv("PAPERBOAT_DATABASE_DSN")); err != nil {
+		t.Fatal(err)
+	}
+	database, err := db.Open(config.Database{Driver: "postgres", DSN: dsn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	database.SetEncryptionKey("test-encryption-key")
+	if err := db.Migrate(context.Background(), database); err != nil {
+		_ = database.Close()
+		t.Fatal(err)
+	}
+	suffix := fmt.Sprintf("%d_%d", time.Now().UnixNano(), tunnelFixtureCounter.Add(1))
+	fixture := &tunnelPostgresFixture{database: database, suffix: suffix, now: time.Now().UTC().Truncate(time.Microsecond)}
+	fixture.addAccount(t, "primary")
+	repository, err := NewRepository(database)
+	if err != nil {
+		_ = database.Close()
+		t.Fatal(err)
+	}
+	fixture.repository = repository
+	t.Cleanup(func() {
+		ctx := context.Background()
+		for index := len(fixture.accounts) - 1; index >= 0; index-- {
+			_, _ = database.SQL().ExecContext(ctx, `DELETE FROM paperboat.users WHERE id=$1`, fixture.accounts[index])
+			_, _ = database.SQL().ExecContext(ctx, `DELETE FROM paperboat.tunnel_public_ports WHERE owner='account:'||$1`, fixture.accounts[index])
+		}
+		_ = database.Close()
+	})
+	return fixture
+}
+
+func (f *tunnelPostgresFixture) addAccount(t *testing.T, label string) (string, string) {
+	t.Helper()
+	accountID := "usr_tunnel_" + label + "_" + f.suffix
+	hostID := "mch_tunnel_" + label + "_" + f.suffix
+	ctx := context.Background()
+	if _, err := f.database.SQL().ExecContext(ctx, `
+INSERT INTO paperboat.users (id, workos_subject, primary_email, status)
+VALUES ($1, $2, $3, 'active')`, accountID, "workos_"+accountID, accountID+"@example.test"); err != nil {
+		t.Fatal(err)
+	}
+	identityDigest := sha256.Sum256([]byte(hostID))
+	publicIdentityKey := base64.RawURLEncoding.EncodeToString(identityDigest[:])
+	if _, err := f.database.SQL().ExecContext(ctx, `
+INSERT INTO paperboat.user_machines (id, user_id, environment_id, platform, architecture, workspace_root,
+   state, seat_state, public_identity_key, configured_capabilities) VALUES ($1, $2, $3, 'linux', 'amd64', '/workspace', 'online', 'occupied', $4, ARRAY['tunnel_host']::text[])`, hostID, accountID, "env_"+hostID, publicIdentityKey); err != nil {
+		t.Fatal(err)
+	}
+	f.accounts = append(f.accounts, accountID)
+	return accountID, hostID
+}
+
+func (f *tunnelPostgresFixture) createTunnel(t *testing.T, accountID, hostID, tunnelID, name string) MutationRecord {
+	t.Helper()
+	hash := sha256.Sum256([]byte("create:" + tunnelID))
+	endpointID := testutil.EndpointID("repository-fixture:" + tunnelID)
+	result, err := f.repository.Create(context.Background(), CreateRecord{
+		OperationID: "op_" + tunnelID, TunnelID: tunnelID,
+		StableEndpointID: endpointID, StableEndpoint: "https://" + testutil.EndpointLabel(endpointID) + ".tunnels.example.test",
+		AccountID: accountID, Name: name, AccessMode: AccessPublic,
+		Origin:         OriginRequest{Scheme: "http", Address: "127.0.0.1:3000"},
+		IdempotencyKey: "create:" + tunnelID, RequestHash: hash, ActorID: accountID, AuditActorID: hostID,
+		ActorType: "host", HostID: hostID, RequestID: "req_" + tunnelID, CorrelationID: "corr_" + tunnelID,
+		SourceMachineID: hostID, AuditEventID: "aud_" + tunnelID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Tunnel.Generation != 1 || result.Operation.State != "running" {
+		t.Fatalf("created tunnel = %#v", result)
+	}
+	return result
+}
+
+func tunnelRouteInput(f *tunnelPostgresFixture, accountID, hostID, tunnelID, routeID, name, hostname string) RouteRecord {
+	now := f.now
+	hash := sha256.Sum256([]byte("route:" + routeID))
+	return RouteRecord{
+		OperationID: "op_" + routeID, AuditEventID: "aud_" + routeID, AccountID: accountID, TunnelID: tunnelID,
+		RouteID: routeID, Name: name, Protocol: "http", MatchType: "exact", Hostname: nullableString(strings.ReplaceAll(hostname, "_", "-")), // a DNS name has no underscore (the API refuses one)
+		PathPrefix: sql.NullString{}, Origin: RouteOriginRequest{Scheme: "http", Address: "127.0.0.1:8080", PreserveHost: true},
+		Priority: 10, ConnectTimeoutMS: 10000, IdleTimeoutMS: 90000, MaxConcurrentStreams: 128, DesiredState: "active",
+		IdempotencyKey: "route:" + routeID, RequestHash: hash, ActorID: accountID, AuditActorID: accountID, ActorType: "user",
+		RequestID: "req_" + routeID, CorrelationID: "corr_" + routeID, SourceMachineID: hostID, Now: now,
+	}
+}
+
+func TestSQLRepositoryTunnelConfigChainScopeAndConflictsOnPostgres(t *testing.T) {
+	fixture := newTunnelPostgresFixture(t)
+	ctx := context.Background()
+	accountID := fixture.accounts[0]
+	// The primary machine has a deterministic label-derived ID. Resolve it
+	// through the fixture suffix to keep this test independent of insertion
+	// ordering when a second account is added below.
+	hostID := "mch_tunnel_primary_" + fixture.suffix
+	tunnelID := "tun_tunnel_chain_" + fixture.suffix
+	created := fixture.createTunnel(t, accountID, hostID, tunnelID, "chain-"+fixture.suffix)
+
+	name := "chain-renamed"
+	patchHash := sha256.Sum256([]byte("patch:" + tunnelID))
+	patched, err := fixture.repository.Patch(ctx, PatchRecord{
+		OperationID: "op_patch_" + tunnelID, AuditEventID: "aud_patch_" + tunnelID, TunnelID: tunnelID, AccountID: accountID,
+		Name: &name, ExpectedGeneration: 1, IdempotencyKey: "patch:" + tunnelID, RequestHash: patchHash,
+		ActorID: accountID, AuditActorID: hostID, ActorType: "host", RequestID: "req_patch_" + tunnelID,
+		CorrelationID: "corr_patch_" + tunnelID, SourceMachineID: hostID, Now: fixture.now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if patched.Tunnel.Generation != 2 {
+		t.Fatalf("patch generation = %d, want 2", patched.Tunnel.Generation)
+	}
+	// A rename changes the label only: the generated address never follows the name.
+	if patched.Tunnel.StableEndpoint != created.Tunnel.StableEndpoint || patched.Tunnel.StableEndpointID != created.Tunnel.StableEndpointID {
+		t.Fatalf("rename changed the address: %q -> %q", created.Tunnel.StableEndpoint, patched.Tunnel.StableEndpoint)
+	}
+
+	pausedHash := sha256.Sum256([]byte("pause:" + tunnelID))
+	paused, err := fixture.repository.Transition(ctx, StateRecord{
+		OperationID: "op_pause_" + tunnelID, AuditEventID: "aud_pause_" + tunnelID, TunnelID: tunnelID, AccountID: accountID,
+		DesiredState: DesiredPaused, ExpectedGeneration: 2, IdempotencyKey: "pause:" + tunnelID, RequestHash: pausedHash,
+		ActorID: accountID, AuditActorID: hostID, ActorType: "host", RequestID: "req_pause_" + tunnelID,
+		CorrelationID: "corr_pause_" + tunnelID, SourceMachineID: hostID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if paused.Tunnel.Generation != 3 || paused.Tunnel.DesiredState != DesiredPaused {
+		t.Fatalf("pause result = %#v", paused.Tunnel)
+	}
+
+	resumedHash := sha256.Sum256([]byte("resume:" + tunnelID))
+	resumed, err := fixture.repository.Transition(ctx, StateRecord{
+		OperationID: "op_resume_" + tunnelID, AuditEventID: "aud_resume_" + tunnelID, TunnelID: tunnelID, AccountID: accountID,
+		DesiredState: DesiredActive, ExpectedGeneration: 3, IdempotencyKey: "resume:" + tunnelID, RequestHash: resumedHash,
+		ActorID: accountID, AuditActorID: hostID, ActorType: "host", RequestID: "req_resume_" + tunnelID,
+		CorrelationID: "corr_resume_" + tunnelID, SourceMachineID: hostID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed.Tunnel.Generation != 4 || resumed.Tunnel.DesiredState != DesiredActive {
+		t.Fatalf("resume result = %#v", resumed.Tunnel)
+	}
+
+	routeID := "rte_tunnel_chain_" + fixture.suffix
+	testutil.VerifiedWorkspaceDomain(t, fixture.database.SQL(), accountID, "", strings.ReplaceAll("api-"+fixture.suffix+".example.test", "_", "-"))
+	route := tunnelRouteInput(fixture, accountID, hostID, tunnelID, routeID, "api", "api-"+fixture.suffix+".example.test")
+	pathPrefix := "/v1"
+	serverName, caReference, mtlsReference := "backend.example.test", testOriginCA, "keychain://paperboat/mtls/"+fixture.suffix
+	route.PathPrefix = nullableString(pathPrefix)
+	route.Origin = RouteOriginRequest{Scheme: "https", Address: "localhost:443", PreserveHost: false,
+		HostOverride: resourceStringPtr("origin.example.test"), TLS: &RouteTLSRequest{Verification: "custom_ca", ServerName: &serverName, CA: &caReference, ClientCredentialReference: &mtlsReference}}
+	routeResult, err := fixture.repository.CreateResourceRoute(ctx, route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if routeResult.Route.ID != routeID || routeResult.Operation.State != "running" {
+		t.Fatalf("route result = %#v", routeResult)
+	}
+	// The row backstops the invariant the API keeps: custom_ca has a CA, every other mode has none.
+	for _, statement := range []string{
+		`UPDATE paperboat.tunnel_routes SET tls_ca = NULL WHERE id = $1`,
+		`UPDATE paperboat.tunnel_routes SET tls_verification = 'system' WHERE id = $1`,
+	} {
+		if _, err := fixture.database.SQL().ExecContext(ctx, statement, routeID); err == nil {
+			t.Fatalf("tunnel_routes accepted %q", statement)
+		}
+	}
+
+	var rows *sql.Rows
+	rows, err = fixture.database.SQL().QueryContext(ctx, `
+SELECT generation, previous_generation, content_hash, snapshot, activation_state
+FROM paperboat.tunnel_config_generations
+WHERE tunnel_id=$1
+ORDER BY generation`, tunnelID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	type snapshotRoute struct {
+		ID                      string  `json:"id"`
+		Protocol                string  `json:"protocol"`
+		MatchType               string  `json:"match_type"`
+		PathPrefix              *string `json:"path_prefix"`
+		OriginScheme            string  `json:"origin_scheme"`
+		TLSVerification         string  `json:"tls_verification"`
+		TLSServerName           *string `json:"tls_server_name"`
+		TLSCA                   *string `json:"tls_ca"`
+		MTLSCredentialReference *string `json:"mtls_credential_reference"`
+	}
+	type snapshot struct {
+		Kind       string          `json:"kind"`
+		TunnelID   string          `json:"tunnel_id"`
+		Generation int64           `json:"generation"`
+		Name       string          `json:"name"`
+		Routes     []snapshotRoute `json:"routes"`
+	}
+	count := 0
+	var last snapshot
+	for rows.Next() {
+		var generation int64
+		var previous sql.NullInt64
+		var contentHash, snapshotJSON []byte
+		var activationState string
+		if err := rows.Scan(&generation, &previous, &contentHash, &snapshotJSON, &activationState); err != nil {
+			t.Fatal(err)
+		}
+		wantGeneration := int64(count + 1)
+		if generation != wantGeneration {
+			t.Fatalf("config generations = gap at %d: got %d", wantGeneration, generation)
+		}
+		if count == 0 {
+			if previous.Valid {
+				t.Fatalf("generation 1 previous = %#v", previous)
+			}
+		} else if !previous.Valid || previous.Int64 != generation-1 {
+			t.Fatalf("generation %d previous = %#v", generation, previous)
+		}
+		digest := sha256.Sum256(snapshotJSON)
+		if !bytes.Equal(contentHash, digest[:]) {
+			t.Fatalf("generation %d content hash does not match snapshot", generation)
+		}
+		if activationState != "pending" {
+			t.Fatalf("generation %d activation state = %q", generation, activationState)
+		}
+		var decoded snapshot
+		if err := json.Unmarshal(snapshotJSON, &decoded); err != nil {
+			t.Fatalf("generation %d snapshot JSON: %v", generation, err)
+		}
+		wantName := "chain-renamed"
+		if generation == 1 {
+			wantName = "chain-" + fixture.suffix
+		}
+		if decoded.Kind != "tunnel_config_snapshot" || decoded.TunnelID != tunnelID || decoded.Generation != generation || decoded.Name != wantName {
+			t.Fatalf("generation %d snapshot identity = %#v", generation, decoded)
+		}
+		last = decoded
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if count != 5 {
+		t.Fatalf("config generation count = %d, want create+patch+pause+resume+route = 5", count)
+	}
+	var found bool
+	for _, item := range last.Routes {
+		if item.ID != routeID {
+			continue
+		}
+		found = true
+		if item.Protocol != "http" || item.MatchType != "exact" || item.PathPrefix == nil || *item.PathPrefix != pathPrefix || item.OriginScheme != "https" || item.TLSVerification != "custom_ca" || item.TLSServerName == nil || *item.TLSServerName != serverName || item.TLSCA == nil || *item.TLSCA != caReference || item.MTLSCredentialReference == nil || *item.MTLSCredentialReference != mtlsReference {
+			t.Fatalf("full route snapshot = %#v", item)
+		}
+	}
+	if !found {
+		t.Fatalf("route %s missing from final config snapshot: %#v", routeID, last.Routes)
+	}
+
+	// A tunnel hostname lives under a verified domain of the tunnel's workspace and inherits its
+	// verification: it is created verified and waits only for its certificate. A hostname outside the
+	// workspace's domains, or under a domain still waiting for DNS, is refused.
+	domainInput := DomainRecord{OperationID: "op_tunnel_domain_" + fixture.suffix, AuditEventID: "aud_tunnel_domain_" + fixture.suffix,
+		AccountID: accountID, TunnelID: tunnelID, DomainID: "dom_tunnel_" + fixture.suffix, RouteID: routeID,
+		Hostname: "app.domain-" + fixture.suffix + ".example.test", MatchType: "exact", ChallengeReference: "dns-challenge://" + fixture.suffix, DNSTarget: "target.example.test",
+		IdempotencyKey: "domain:" + fixture.suffix, RequestHash: sha256.Sum256([]byte("domain:" + fixture.suffix)), ActorID: accountID,
+		AuditActorID: hostID, ActorType: "host", RequestID: "req_domain_" + fixture.suffix, CorrelationID: "corr_domain_" + fixture.suffix,
+		SourceMachineID: hostID, Now: fixture.now}
+	if _, err := fixture.repository.CreateResourceDomain(ctx, domainInput); !errors.Is(err, workspacedomain.ErrNotCovered) {
+		t.Fatalf("hostname outside the workspace's domains = %v, want ErrNotCovered", err)
+	}
+	workspaceDomainID := testutil.VerifiedWorkspaceDomain(t, fixture.database.SQL(), accountID, "", "domain-"+fixture.suffix+".example.test")
+	if _, err := fixture.database.SQL().ExecContext(ctx, `UPDATE paperboat.workspace_domains SET ownership_state='pending' WHERE id=$1`, workspaceDomainID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.repository.CreateResourceDomain(ctx, domainInput); !errors.Is(err, workspacedomain.ErrNotVerified) {
+		t.Fatalf("hostname under a pending domain = %v, want ErrNotVerified", err)
+	}
+	if _, err := fixture.database.SQL().ExecContext(ctx, `UPDATE paperboat.workspace_domains SET ownership_state='verified' WHERE id=$1`, workspaceDomainID); err != nil {
+		t.Fatal(err)
+	}
+	domainResult, err := fixture.repository.CreateResourceDomain(ctx, domainInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if domainResult.Domain.WorkspaceDomainID.String != workspaceDomainID ||
+		domainResult.Operation.Phase != "issuing_certificate" || domainResult.Operation.State != "running" {
+		t.Fatalf("domain create readiness = %#v", domainResult)
+	}
+	deeper := domainInput
+	deeper.DomainID, deeper.OperationID, deeper.AuditEventID, deeper.IdempotencyKey = "dom_tunnel_deep_"+fixture.suffix, "op_deep_"+fixture.suffix, "aud_deep_"+fixture.suffix, "domain:deep:"+fixture.suffix
+	deeper.RequestHash = sha256.Sum256([]byte(deeper.IdempotencyKey))
+	deeper.Hostname = "a.b.domain-" + fixture.suffix + ".example.test" // two labels under: the wildcard certificate does not cover it
+	if _, err := fixture.repository.CreateResourceDomain(ctx, deeper); !errors.Is(err, workspacedomain.ErrNotCovered) {
+		t.Fatalf("two labels under the domain = %v, want ErrNotCovered", err)
+	}
+
+	// The targeted conflict query is serialized by the tunnel lock and treats
+	// managed/exact as one hostname class. Exactly one of these concurrent
+	// creates may commit; the loser must receive the typed conflict error.
+	raceHostname := "race-" + fixture.suffix + ".example.test"
+	testutil.VerifiedWorkspaceDomain(t, fixture.database.SQL(), accountID, "", strings.ReplaceAll(raceHostname, "_", "-"))
+	inputs := []RouteRecord{
+		tunnelRouteInput(fixture, accountID, hostID, tunnelID, "rte_tunnel_race_a_"+fixture.suffix, "race-a", raceHostname),
+		tunnelRouteInput(fixture, accountID, hostID, tunnelID, "rte_tunnel_race_b_"+fixture.suffix, "race-b", raceHostname),
+	}
+	start := make(chan struct{})
+	results := make(chan error, len(inputs))
+	var waitGroup sync.WaitGroup
+	for index := range inputs {
+		waitGroup.Add(1)
+		go func(input RouteRecord) {
+			defer waitGroup.Done()
+			<-start
+			_, createErr := fixture.repository.CreateResourceRoute(ctx, input)
+			results <- createErr
+		}(inputs[index])
+	}
+	close(start)
+	waitGroup.Wait()
+	close(results)
+	successes, conflicts := 0, 0
+	for createErr := range results {
+		switch {
+		case createErr == nil:
+			successes++
+		case errors.Is(createErr, ErrRouteConflict):
+			conflicts++
+		default:
+			t.Fatalf("concurrent route create error = %v", createErr)
+		}
+	}
+	if successes != 1 || conflicts != 1 {
+		t.Fatalf("concurrent route outcome = successes=%d conflicts=%d", successes, conflicts)
+	}
+
+	otherAccount, otherHost := fixture.addAccount(t, "other")
+	otherTunnelID := "tun_tunnel_other_" + fixture.suffix
+	other := fixture.createTunnel(t, otherAccount, otherHost, otherTunnelID, "other-"+fixture.suffix)
+	otherRouteID := newRouteID(otherTunnelID)
+	if rows, err := fixture.repository.ListResourceRoutes(ctx, accountID, otherTunnelID, nil, 10); err != nil || len(rows) != 0 {
+		t.Fatalf("cross-account route list = rows=%d err=%v", len(rows), err)
+	}
+	if _, err := fixture.repository.GetResourceRoute(ctx, accountID, otherTunnelID, otherRouteID); !errors.Is(err, ErrRouteNotFound) {
+		t.Fatalf("cross-account route get = %v", err)
+	}
+	if _, err := fixture.repository.GetResourceRoute(ctx, otherAccount, otherTunnelID, otherRouteID); err != nil {
+		t.Fatalf("same-account route get = %v", err)
+	}
+	otherDomain := domainInput
+	otherDomain.OperationID = "op_tunnel_domain_conflict_" + fixture.suffix
+	otherDomain.AuditEventID = "aud_tunnel_domain_conflict_" + fixture.suffix
+	otherDomain.AccountID = otherAccount
+	otherDomain.TunnelID = otherTunnelID
+	otherDomain.DomainID = "dom_tunnel_conflict_" + fixture.suffix
+	otherDomain.RouteID = otherRouteID
+	otherDomain.IdempotencyKey = "domain:conflict:" + fixture.suffix
+	otherDomain.RequestHash = sha256.Sum256([]byte(otherDomain.IdempotencyKey))
+	otherDomain.ActorID = otherAccount
+	otherDomain.AuditActorID = otherAccount
+	otherDomain.ActorType = "user"
+	otherDomain.RequestID = "req_domain_conflict_" + fixture.suffix
+	otherDomain.CorrelationID = "corr_domain_conflict_" + fixture.suffix
+	otherDomain.SourceMachineID = otherHost
+	// Another account cannot bind a name under this workspace's domain at all.
+	if _, err := fixture.repository.CreateResourceDomain(ctx, otherDomain); !errors.Is(err, workspacedomain.ErrNotCovered) {
+		t.Fatalf("cross-account hostname = %v, want ErrNotCovered", err)
+	}
+
+	// A child route reference is scoped in the same transaction. Supplying a
+	// route owned by the first tunnel while creating a domain under the second
+	// tunnel must not disclose or accept the cross-account child.
+	crossDomain := DomainRecord{OperationID: "op_tunnel_cross_domain_" + fixture.suffix, AuditEventID: "aud_tunnel_cross_domain_" + fixture.suffix,
+		AccountID: otherAccount, TunnelID: otherTunnelID, DomainID: "dom_tunnel_cross_" + fixture.suffix, RouteID: routeID,
+		Hostname: "cross-" + fixture.suffix + ".example.test", MatchType: "exact", ChallengeReference: "dns://cross/" + fixture.suffix,
+		DNSTarget: "target.example.test", IdempotencyKey: "domain:cross:" + fixture.suffix, RequestHash: sha256.Sum256([]byte("domain:cross:" + fixture.suffix)),
+		ActorID: otherAccount, AuditActorID: otherAccount, ActorType: "user", RequestID: "req_domain_cross_" + fixture.suffix,
+		CorrelationID: "corr_domain_cross_" + fixture.suffix, SourceMachineID: otherHost, Now: fixture.now}
+	if _, err := fixture.repository.CreateResourceDomain(ctx, crossDomain); !errors.Is(err, ErrRouteNotFound) {
+		t.Fatalf("cross-account domain route binding = %v", err)
+	}
+	deleteDomain := domainInput
+	deleteDomain.OperationID = "op_tunnel_domain_delete_" + fixture.suffix
+	deleteDomain.AuditEventID = "aud_tunnel_domain_delete_" + fixture.suffix
+	deleteDomain.IdempotencyKey = "domain:delete:" + fixture.suffix
+	deleteDomain.RequestHash = sha256.Sum256([]byte(deleteDomain.IdempotencyKey))
+	deleteDomain.RequestID = "req_domain_delete_" + fixture.suffix
+	deleteDomain.CorrelationID = "corr_domain_delete_" + fixture.suffix
+	deleteDomain.ExpectedGeneration = domainResult.Domain.Generation
+	deletedDomain, err := fixture.repository.DeleteResourceDomain(ctx, deleteDomain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deletedDomain.Domain.ConflictState != "quarantined" || !deletedDomain.Domain.DeletedAt.Valid || !deletedDomain.Changed {
+		t.Fatalf("domain delete = %#v", deletedDomain)
+	}
+	deleteReplay := deleteDomain
+	deleteReplay.OperationID = "op_tunnel_domain_delete_replay_" + fixture.suffix
+	deleteReplay.AuditEventID = "aud_tunnel_domain_delete_replay_" + fixture.suffix
+	deleteReplay.IdempotencyKey = "domain:delete:replay:" + fixture.suffix
+	deleteReplay.RequestHash = sha256.Sum256([]byte(deleteReplay.IdempotencyKey))
+	deleteReplay.RequestID = "req_domain_delete_replay_" + fixture.suffix
+	deleteReplay.CorrelationID = "corr_domain_delete_replay_" + fixture.suffix
+	deleteReplay.ExpectedGeneration = 1
+	deletedReplay, err := fixture.repository.DeleteResourceDomain(ctx, deleteReplay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deletedReplay.Changed || deletedReplay.Operation.State != "succeeded" || deletedReplay.Domain.ID != deletedDomain.Domain.ID {
+		t.Fatalf("idempotent domain delete = %#v", deletedReplay)
+	}
+	_ = other
+}
+
+func TestTLSSharedListenerAllocationOnPostgres(t *testing.T) {
+	fixture := newTunnelPostgresFixture(t)
+	ctx := context.Background()
+	accountID, hostID := fixture.accounts[0], "mch_tunnel_primary_"+fixture.suffix
+	t.Cleanup(grantProPlan(t, fixture.database, accountID))
+	tunnelIDs := []string{"tun_tls_a_" + fixture.suffix, "tun_tls_b_" + fixture.suffix}
+	for i, tunnelID := range tunnelIDs {
+		fixture.createTunnel(t, accountID, hostID, tunnelID, fmt.Sprintf("tls-%d-%s", i, fixture.suffix))
+		if _, err := fixture.database.SQL().ExecContext(ctx, `DELETE FROM paperboat.tunnel_routes WHERE tunnel_id=$1`, tunnelID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeRoute := func(index int) RouteRecord {
+		var endpoint string
+		if err := fixture.database.SQL().QueryRowContext(ctx, `SELECT stable_endpoint FROM paperboat.tunnels WHERE id=$1`, tunnelIDs[index]).Scan(&endpoint); err != nil {
+			t.Fatal(err)
+		}
+		hostname := strings.TrimPrefix(endpoint, "https://")
+		r := tunnelRouteInput(fixture, accountID, hostID, tunnelIDs[index], fmt.Sprintf("rte_tls_%d_%s", index, fixture.suffix), fmt.Sprintf("tls-%d", index), hostname)
+		r.Protocol, r.MatchType, r.PathPrefix = "tls", "managed", sql.NullString{}
+		r.Origin = RouteOriginRequest{Scheme: "tcp", Address: fmt.Sprintf("127.0.0.1:%d", 5400+index)}
+		r.PublicTCPListenerID = fmt.Sprintf("listener_candidate_%d_%s", index, fixture.suffix)
+		r.PublicTCPPortMin, r.PublicTCPPortMax = 25431, 25431
+		return r
+	}
+	routes := []RouteRecord{makeRoute(0), makeRoute(1)}
+	errs := make(chan error, 2)
+	for i := range routes {
+		go func(index int) { _, err := fixture.repository.CreateResourceRoute(ctx, routes[index]); errs <- err }(i)
+	}
+	for range tunnelIDs {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := fixture.database.SQL().QueryContext(ctx, `SELECT DISTINCT public_tcp_listener_id,public_tcp_port FROM paperboat.tunnel_routes WHERE protocol='tls' AND id LIKE $1`, "rte_tls_%_"+fixture.suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		var listener string
+		var port int
+		if err := rows.Scan(&listener, &port); err != nil {
+			t.Fatal(err)
+		}
+		count++
+		if port != 443 || listener != "listener_tls_443" {
+			t.Fatalf("shared TLS port=%d", port)
+		}
+	}
+	if err := rows.Err(); err != nil || count != 1 {
+		t.Fatalf("shared listener rows=%d err=%v", count, err)
+	}
+	if _, err := fixture.database.SQL().ExecContext(ctx, `UPDATE paperboat.tunnel_routes SET desired_state='deleted',deleted_at=now() WHERE id=$1`, routes[0].RouteID); err != nil {
+		t.Fatal(err)
+	}
+	var remaining int
+	if err := fixture.database.SQL().QueryRowContext(ctx, `SELECT count(*) FROM paperboat.tunnel_routes WHERE protocol='tls' AND desired_state='active' AND public_tcp_port=443`).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 1 {
+		t.Fatalf("after route removal active=%d", remaining)
+	}
+	third := "tun_tcp_exclusion_" + fixture.suffix
+	fixture.createTunnel(t, accountID, hostID, third, "tcp-exclusion-"+fixture.suffix)
+	raw := tunnelRouteInput(fixture, accountID, hostID, third, "rte_tcp_exclusion_"+fixture.suffix, "raw", "raw.example.test")
+	raw.Protocol, raw.MatchType, raw.PathPrefix = "tcp", "managed", sql.NullString{}
+	raw.Origin = RouteOriginRequest{Scheme: "tcp", Address: "127.0.0.1:5500"}
+	raw.PublicTCPListenerID = "listener_raw_" + fixture.suffix
+	raw.PublicTCPPortMin, raw.PublicTCPPortMax = 25431, 25431
+	if _, err := fixture.repository.CreateResourceRoute(ctx, raw); err != nil {
+		t.Fatalf("raw TCP allocation should remain available: %v", err)
+	}
+	var rawCount int
+	if err := fixture.database.SQL().QueryRowContext(ctx, `SELECT count(*) FROM paperboat.tunnel_routes WHERE id=$1`, raw.RouteID).Scan(&rawCount); err != nil || rawCount != 1 {
+		t.Fatalf("raw exclusion persisted route count=%d err=%v", rawCount, err)
+	}
+}
+
+func TestShared443ModeConflictsOnPostgres(t *testing.T) {
+	f := newTunnelPostgresFixture(t)
+	ctx := context.Background()
+	account, host := f.accounts[0], "mch_tunnel_primary_"+f.suffix
+	a, b := "tun_modes_a_"+f.suffix, "tun_modes_b_"+f.suffix
+	f.createTunnel(t, account, host, a, "modes-a-"+f.suffix)
+	f.createTunnel(t, account, host, b, "modes-b-"+f.suffix)
+	var hostname string
+	if err := f.database.SQL().QueryRowContext(ctx, `SELECT substring(stable_endpoint FROM 9) FROM paperboat.tunnels WHERE id=$1`, a).Scan(&hostname); err != nil {
+		t.Fatal(err)
+	}
+	reset := func() {
+		_, err := f.database.SQL().ExecContext(ctx, `UPDATE paperboat.tunnel_routes SET protocol='http',origin_scheme='http',path_prefix='/',public_tcp_listener_id=NULL,public_tcp_port=NULL,match_hostname=CASE WHEN tunnel_id=$1 THEN $3 ELSE 'other-'||$3 END WHERE tunnel_id IN ($1,$2)`, a, b, hostname)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	tls := func() error {
+		_, err := f.database.SQL().ExecContext(ctx, `UPDATE paperboat.tunnel_routes SET protocol='tls',match_type='managed',origin_scheme='tcp',path_prefix=NULL,preserve_host=false,host_override=NULL,public_tcp_listener_id='listener_tls_443',public_tcp_port=443 WHERE tunnel_id=$1`, a)
+		return err
+	}
+	http := func() error {
+		_, err := f.database.SQL().ExecContext(ctx, `UPDATE paperboat.tunnel_routes SET match_hostname=$2 WHERE tunnel_id=$1`, b, hostname)
+		return err
+	}
+	assertConflict := func(err error) {
+		t.Helper()
+		if !errors.Is(translate(err), ErrRouteConflict) {
+			t.Fatalf("expected actionable shared443 conflict, got %v", err)
+		}
+	}
+	reset()
+	if err := tls(); err != nil {
+		t.Fatal(err)
+	}
+	assertConflict(http())
+	reset()
+	if err := http(); err != nil {
+		t.Fatal(err)
+	}
+	assertConflict(tls())
+	reset()
+	start := make(chan struct{})
+	out := make(chan error, 2)
+	for _, fn := range []func() error{tls, http} {
+		go func(fn func() error) { <-start; out <- fn() }(fn)
+	}
+	close(start)
+	success, conflicts := 0, 0
+	for i := 0; i < 2; i++ {
+		err := <-out
+		if err == nil {
+			success++
+		} else {
+			assertConflict(err)
+			conflicts++
+		}
+	}
+	if success != 1 || conflicts != 1 {
+		t.Fatalf("concurrent publication success=%d conflict=%d", success, conflicts)
+	}
+	reset()
+	if err := tls(); err != nil {
+		t.Fatal(err)
+	}
+	_, wildcardErr := f.database.SQL().ExecContext(ctx, `UPDATE paperboat.tunnel_routes SET match_type='one_label_wildcard',match_hostname=NULL,wildcard_suffix=$2 WHERE tunnel_id=$1`, b, strings.SplitN(hostname, ".", 2)[1])
+	assertConflict(wildcardErr)
+	reset()
+	if err := tls(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.database.SQL().ExecContext(ctx, `UPDATE paperboat.tunnel_routes SET desired_state='deleted',deleted_at=now() WHERE tunnel_id=$1`, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := http(); err != nil {
+		t.Fatalf("HTTP reuse after TLS deletion: %v", err)
+	}
+}
+
+func TestDomainMutationOperationTimestampsOnPostgres(t *testing.T) {
+	fixture := newTunnelPostgresFixture(t)
+	ctx := context.Background()
+	account, host := fixture.addAccount(t, "domain_clock")
+	tunnel := "tun_domain_clock_" + fixture.suffix
+	fixture.createTunnel(t, account, host, tunnel, "domain-clock")
+	route := "rte_domain_clock_" + fixture.suffix
+	clock := "clock-" + strings.ReplaceAll(fixture.suffix, "_", "-") + ".example.test"
+	testutil.VerifiedWorkspaceDomain(t, fixture.database.SQL(), account, "", clock)
+	if _, err := fixture.repository.CreateResourceRoute(ctx, tunnelRouteInput(fixture, account, host, tunnel, route, "web", "app."+clock)); err != nil {
+		t.Fatal(err)
+	}
+	input := DomainRecord{OperationID: "op_domain_clock_" + fixture.suffix, AuditEventID: "aud_domain_clock_" + fixture.suffix,
+		AccountID: account, TunnelID: tunnel, DomainID: "dom_clock_" + fixture.suffix, RouteID: route,
+		Hostname: "app." + clock, MatchType: "exact", ChallengeReference: "dns-challenge://clock", DNSTarget: "target.example.test",
+		IdempotencyKey: "domain-clock:" + fixture.suffix, RequestHash: sha256.Sum256([]byte("domain-clock:" + fixture.suffix)), ActorID: account,
+		AuditActorID: host, ActorType: "host", RequestID: "req_clock_" + fixture.suffix, CorrelationID: "corr_clock_" + fixture.suffix,
+		SourceMachineID: host, Now: fixture.now.Add(-time.Minute)}
+	created, err := fixture.repository.CreateResourceDomain(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.Operation.UpdatedAt.Before(created.Operation.CreatedAt) {
+		t.Fatal("domain create operation updated before creation; CLI must reject this response")
+	}
+	prior := created.Operation.UpdatedAt
+	if err := fixture.database.InTx(ctx, func(ctx context.Context, tx *db.Tx) error {
+		completed, err := completeResourceOperation(ctx, tx.Queries(), created.Operation.ID, input.DomainID, "ready", "changed", input.Now)
+		if err != nil {
+			return err
+		}
+		if completed.UpdatedAt.Before(prior) || !completed.CompletedAt.Valid || completed.CompletedAt.Time.Before(completed.UpdatedAt) {
+			t.Fatal("operation completion timestamps regressed")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSelfhostTunnelCreateBootstrapsCustomDomainOnPostgres(t *testing.T) {
+	f := newTunnelPostgresFixture(t)
+	account, host := f.addAccount(t, "selfhost-bootstrap")
+	ctx := context.Background()
+	if _, err := f.database.SQL().ExecContext(ctx, `INSERT INTO paperboat.selfhost_pool_policies(scope_kind,scope_id,capability,mode,installation_ids) VALUES('account',$1,'tunnel','self-hosted-only','{}')`, account); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := f.database.SQL().ExecContext(context.Background(), `DELETE FROM paperboat.selfhost_pool_policies WHERE scope_kind='account' AND scope_id=$1`, account); err != nil {
+			t.Error(err)
+		}
+	})
+	created := f.createTunnel(t, account, host, "tun_selfhost_bootstrap_"+f.suffix, "bootstrap")
+	if created.Tunnel.StableEndpoint != "" || created.Tunnel.SummaryCode != "custom_domain_required" {
+		t.Fatalf("dormant selfhost create exposed managed endpoint: %+v", created.Tunnel)
+	}
+	pending, err := f.repository.Get(ctx, account, created.Tunnel.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pending.StableEndpoint != "" || pending.SummaryCode != "custom_domain_required" {
+		t.Fatalf("pending selfhost tunnel = %+v", pending)
+	}
+	node, installation := "node_bootstrap_"+f.suffix, "installation_bootstrap_"+f.suffix
+	identity := sha256.Sum256([]byte(installation))
+	if _, err := f.database.SQL().ExecContext(ctx, `INSERT INTO paperboat.control_tunnel_nodes(id,edge_pool,protocol_version,process_epoch,endpoint_host,endpoint_tcp_port,endpoint_quic_port,state,ready,region,failure_domain,roles,transports,capacity_used,capacity_observed_at,registry_expires_at,last_heartbeat_at,tls_spki_sha256,public_ingress_ipv4,public_ingress_verified_at) VALUES($1,$1,'1.0','bootstrap-epoch','edge.example.test',7272,7273,'ready',true,'test','bootstrap',ARRAY['edge'],ARRAY['http2','http3'],0,now(),now()+interval '1 hour',now(),$2,'93.184.216.35',now())`, node, identity[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.database.SQL().ExecContext(ctx, `INSERT INTO paperboat.selfhost_installations(id,node_id,installation_public_key,runtime_hash,runtime_ciphertext,name,capability,scope_kind,scope_id,claim_id,claim_complete) VALUES($1,$2,$3,$3,$3,'Bootstrap fixture','tunnel','account',$4,$1,true)`, installation, node, identity[:], account); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, query := range []string{`DELETE FROM paperboat.selfhost_pool_policies WHERE scope_kind='account' AND scope_id=$1`, `DELETE FROM paperboat.selfhost_installations WHERE scope_kind='account' AND scope_id=$1`} {
+			if _, err := f.database.SQL().ExecContext(context.Background(), query, account); err != nil {
+				t.Error(err)
+			}
+		}
+		if _, err := f.database.SQL().ExecContext(context.Background(), `DELETE FROM paperboat.control_tunnel_nodes WHERE id=$1`, node); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := f.database.SQL().ExecContext(ctx, `UPDATE paperboat.selfhost_pool_policies SET installation_ids=ARRAY[$2] WHERE scope_kind='account' AND scope_id=$1`, account, installation); err != nil {
+		t.Fatal(err)
+	}
+	// A verified wildcard alone gives the route no URL: the tunnel still needs a custom domain.
+	wildcard := "*.bootstrap-" + testutil.EndpointLabel(created.Tunnel.StableEndpointID) + ".example.test"
+	ws := strings.ReplaceAll(uuid.NewString(), "-", "")
+	if _, err := f.database.SQL().ExecContext(ctx, `INSERT INTO paperboat.workspace_domains(id,account_id,hostname,challenge_reference,ownership_state,created_by_actor_id) VALUES($1,$2,$3,'x','verified',$2)`, "wsd_"+ws, account, ws+".example.test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.database.SQL().ExecContext(ctx, `INSERT INTO paperboat.tunnel_domains(id,account_id,tunnel_id,route_id,hostname,match_type,ownership_challenge_reference,dns_target,certificate_strategy,certificate_state,caa_state,conflict_state,workspace_domain_id) VALUES($1,$2,$3,$4,$5,'one_label_wildcard','dns:bootstrap-wildcard','93.184.216.35','managed','ready','ready','clear',$6)`, "dom_bootstrap_wild_"+f.suffix, account, created.Tunnel.ID, newRouteID(created.Tunnel.ID), wildcard, "wsd_"+ws); err != nil {
+		t.Fatal(err)
+	}
+	wildOnly, err := f.repository.Get(ctx, account, created.Tunnel.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wildOnly.StableEndpoint != "" || wildOnly.SummaryCode != "custom_domain_required" {
+		t.Fatalf("wildcard-only selfhost tunnel = %+v", wildOnly)
+	}
+	hostname := "bootstrap-" + testutil.EndpointLabel(created.Tunnel.StableEndpointID) + ".example.test"
+	ws2 := strings.ReplaceAll(uuid.NewString(), "-", "")
+	if _, err := f.database.SQL().ExecContext(ctx, `INSERT INTO paperboat.workspace_domains(id,account_id,hostname,challenge_reference,ownership_state,created_by_actor_id) VALUES($1,$2,$3,'x','verified',$2)`, "wsd_"+ws2, account, ws2+".example.test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.database.SQL().ExecContext(ctx, `INSERT INTO paperboat.tunnel_domains(id,account_id,tunnel_id,route_id,hostname,match_type,ownership_challenge_reference,dns_target,certificate_strategy,certificate_state,caa_state,conflict_state,workspace_domain_id) VALUES($1,$2,$3,$4,$5,'exact','dns:bootstrap','93.184.216.35','managed','issuing','ready','clear',$6)`, "dom_bootstrap_"+f.suffix, account, created.Tunnel.ID, newRouteID(created.Tunnel.ID), hostname, "wsd_"+ws2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.database.SQL().ExecContext(ctx, `UPDATE paperboat.tunnel_domains SET expected_records=$2::jsonb WHERE id=$1`, "dom_bootstrap_"+f.suffix, fmt.Sprintf(`[{"name":%q,"type":"A","value":"93.184.216.35","ttl":300}]`, hostname)); err != nil {
+		t.Fatal(err)
+	}
+	// The custom URL stays hidden until its certificate is ready, so it never fails TLS.
+	issuing, err := f.repository.Get(ctx, account, created.Tunnel.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issuing.StableEndpoint != "" {
+		t.Fatalf("selfhost endpoint shown before its certificate is ready: %q", issuing.StableEndpoint)
+	}
+	if _, err := f.database.SQL().ExecContext(ctx, `UPDATE paperboat.tunnel_domains SET certificate_state='ready',certificate_reference='tcert_bootstrap',certificate_expires_at=now()+interval '60 days' WHERE id=$1`, "dom_bootstrap_"+f.suffix); err != nil {
+		t.Fatal(err)
+	}
+	configured, err := f.repository.Get(ctx, account, created.Tunnel.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if configured.StableEndpoint != "https://"+hostname {
+		t.Fatalf("configured selfhost endpoint = %q", configured.StableEndpoint)
+	}
+	var durableEndpoint string
+	if err := f.database.SQL().QueryRowContext(ctx, `SELECT stable_endpoint FROM paperboat.tunnels WHERE id=$1`, created.Tunnel.ID).Scan(&durableEndpoint); err != nil {
+		t.Fatal(err)
+	}
+	if durableEndpoint == configured.StableEndpoint || durableEndpoint == "" {
+		t.Fatal("API projection replaced durable managed identity")
+	}
+}

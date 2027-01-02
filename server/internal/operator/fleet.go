@@ -1,0 +1,463 @@
+package operator
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/paperboat-oss/paperboat/server/internal/db"
+	"github.com/paperboat-oss/paperboat/server/internal/releases"
+)
+
+// The Releases page: which pb version every machine runs and how far each release rollout got. Everything but the
+// rollout chart is read live from user_machines (reporter_version, written by every heartbeat), its update
+// observation and release_target_hashes; the chart reads fleet_version_daily, one row per day, platform and version
+// (SnapshotFleet).
+
+// fleetMachines is the machine set the page counts: enrolled, not removed. version is what the machine reports; a
+// machine that never reported one falls back to its update agent's, then to "unknown". $1 is the offline cutoff in
+// microseconds.
+const (
+	fleetMachines = ` FROM user_machines m LEFT JOIN user_machine_update_observations o ON o.user_machine_id=m.id
+ WHERE m.deleted_at IS NULL AND m.revoked_at IS NULL AND m.state IN ('online','offline','disconnected')`
+	fleetVersion = `left(coalesce(nullif(m.reporter_version,''),o.current_version,'unknown'),64)`
+	// fleetOfficial: the machine's executable is a published, signed release target of its version, platform and arch.
+	fleetOfficial = `EXISTS(SELECT 1 FROM release_target_hashes t WHERE t.platform=m.platform AND t.architecture=m.architecture
+ AND t.version=` + fleetVersion + ` AND t.sha256=m.reporter_sha256)`
+	fleetOnline = `(m.online AND m.state='online' AND m.last_seen_at>now()-($1*interval '1 microsecond'))`
+)
+
+// unverifiedPrefix labels, in fleet_version_daily, the machines whose build is not a signed release target: the chart
+// orders versions, and a prefixed one has no order, so a custom build cannot count as updated by claiming a version.
+const unverifiedPrefix = "unverified:"
+
+// versionKey orders release versions (YYYY.M.D.build); a dev build or "unknown" has no order.
+func versionKey(v string) ([4]int, bool) {
+	var key [4]int
+	parts := strings.Split(v, ".")
+	if len(parts) != 4 {
+		return key, false
+	}
+	for i, p := range parts {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 {
+			return key, false
+		}
+		key[i] = n
+	}
+	return key, true
+}
+
+// versionLess reports a < b; both must be ordered versions.
+func versionLess(a, b [4]int) bool {
+	for i := range a {
+		if a[i] != b[i] {
+			return a[i] < b[i]
+		}
+	}
+	return false
+}
+
+type FleetVersionRow struct {
+	Platform string `json:"platform"`
+	Version  string `json:"version"`
+	Official bool   `json:"official"` // the machines' executable matches a signed release target of this version
+	Machines int64  `json:"machines"`
+	Online   int64  `json:"online"`
+	Users    int64  `json:"users"`
+	Teams    int64  `json:"teams"`
+}
+
+type FleetPlatform struct {
+	Platform     string `json:"platform"`
+	Machines     int64  `json:"machines"`
+	Online       int64  `json:"online"`
+	Users        int64  `json:"users"`
+	Teams        int64  `json:"teams"`
+	OldestOnline string `json:"oldest_online_version,omitempty"`
+}
+
+// FleetFailure is what machines whose last update attempt failed or rolled back report (the server-recorded reason).
+type FleetFailure struct {
+	TargetVersion string `json:"target_version"`
+	State         string `json:"state"`
+	ErrorCode     string `json:"error_code"`
+	Machines      int64  `json:"machines"`
+}
+
+// FleetBuilds counts the machines running a build that is not official: its executable hash is not that of a signed
+// release target (a dev or custom build, whatever version string it reports). Machines that reported no version at
+// all ("unknown") are not counted.
+type FleetBuilds struct {
+	Machines int64 `json:"machines"`
+	Online   int64 `json:"online"`
+	Versions int64 `json:"versions"`
+}
+
+type FleetVersions struct {
+	ObservedAt   time.Time         `json:"observed_at"`
+	Machines     int64             `json:"machines"`
+	Online       int64             `json:"online"`
+	Users        int64             `json:"users"`
+	Teams        int64             `json:"teams"`
+	OldestOnline string            `json:"oldest_online_version,omitempty"`
+	Platforms    []FleetPlatform   `json:"platforms"`
+	Versions     []FleetVersionRow `json:"versions"`
+	Failures     []FleetFailure    `json:"failures"`
+	NonOfficial  FleetBuilds       `json:"non_official"`
+}
+
+func (s *Service) readFleetVersions(ctx context.Context, tx *db.Tx) (FleetVersions, error) {
+	out := FleetVersions{ObservedAt: time.Now().UTC(), Platforms: []FleetPlatform{}, Versions: []FleetVersionRow{}, Failures: []FleetFailure{}}
+	stale := s.hostStaleAfter.Microseconds()
+	if err := tx.QueryRow(ctx, `SELECT count(*),count(*) FILTER(WHERE `+fleetOnline+`),count(DISTINCT m.user_id),count(DISTINCT m.owner_team_id)`+fleetMachines, stale).
+		Scan(&out.Machines, &out.Online, &out.Users, &out.Teams); err != nil {
+		return out, err
+	}
+	rows, err := tx.Query(ctx, `SELECT m.platform,`+fleetVersion+`,`+fleetOfficial+`,count(*),count(*) FILTER(WHERE `+fleetOnline+`),count(DISTINCT m.user_id),count(DISTINCT m.owner_team_id)`+fleetMachines+` GROUP BY 1,2,3`, stale)
+	if err != nil {
+		return out, err
+	}
+	for rows.Next() {
+		var v FleetVersionRow
+		if err := rows.Scan(&v.Platform, &v.Version, &v.Official, &v.Machines, &v.Online, &v.Users, &v.Teams); err != nil {
+			return out, closeRowsError(rows, err)
+		}
+		out.Versions = append(out.Versions, v)
+	}
+	if err := closeRowsError(rows, rows.Err()); err != nil {
+		return out, err
+	}
+	sort.Slice(out.Versions, func(i, j int) bool {
+		a, b := out.Versions[i], out.Versions[j]
+		ka, oka := versionKey(a.Version)
+		kb, okb := versionKey(b.Version)
+		switch {
+		case a.Platform != b.Platform:
+			return a.Platform < b.Platform
+		case oka && okb && ka != kb:
+			return versionLess(kb, ka) // newest first
+		case oka != okb:
+			return oka
+		case a.Version != b.Version:
+			return a.Version > b.Version
+		}
+		return a.Official && !b.Official
+	})
+	// Per-platform totals need distinct users, which cannot be summed from version rows.
+	prows, err := tx.Query(ctx, `SELECT m.platform,count(*),count(*) FILTER(WHERE `+fleetOnline+`),count(DISTINCT m.user_id),count(DISTINCT m.owner_team_id)`+fleetMachines+` GROUP BY 1 ORDER BY 1`, stale)
+	if err != nil {
+		return out, err
+	}
+	for prows.Next() {
+		var p FleetPlatform
+		if err := prows.Scan(&p.Platform, &p.Machines, &p.Online, &p.Users, &p.Teams); err != nil {
+			return out, closeRowsError(prows, err)
+		}
+		out.Platforms = append(out.Platforms, p)
+	}
+	if err := closeRowsError(prows, prows.Err()); err != nil {
+		return out, err
+	}
+	out.OldestOnline = oldestOnline(out.Versions, "")
+	for i := range out.Platforms {
+		out.Platforms[i].OldestOnline = oldestOnline(out.Versions, out.Platforms[i].Platform)
+	}
+	versions := map[string]bool{}
+	for _, r := range out.Versions {
+		if !r.Official && r.Version != "unknown" {
+			out.NonOfficial.Machines += r.Machines
+			out.NonOfficial.Online += r.Online
+			versions[r.Version] = true
+		}
+	}
+	out.NonOfficial.Versions = int64(len(versions))
+	out.Failures, err = fleetFailures(ctx, tx)
+	return out, err
+}
+
+// oldestOnline is the oldest official, ordered version some machine of the platform (all, when empty) runs while online.
+func oldestOnline(rows []FleetVersionRow, platform string) string {
+	oldest, best := "", [4]int{}
+	for _, r := range rows {
+		key, ok := versionKey(r.Version)
+		if r.Online == 0 || !ok || !r.Official || (platform != "" && r.Platform != platform) {
+			continue
+		}
+		if oldest == "" || versionLess(key, best) {
+			oldest, best = r.Version, key
+		}
+	}
+	return oldest
+}
+
+func fleetFailures(ctx context.Context, tx *db.Tx) ([]FleetFailure, error) {
+	rows, err := tx.Query(ctx, `SELECT coalesce(o.target_version,''),o.state,coalesce(o.error_code,''),count(*)`+fleetMachines+`
+ AND o.state IN ('failed','rolled_back') GROUP BY 1,2,3 ORDER BY 4 DESC,1 DESC,2,3 LIMIT 50`)
+	if err != nil {
+		return nil, err
+	}
+	out := []FleetFailure{}
+	for rows.Next() {
+		var f FleetFailure
+		if err := rows.Scan(&f.TargetVersion, &f.State, &f.ErrorCode, &f.Machines); err != nil {
+			return nil, closeRowsError(rows, err)
+		}
+		out = append(out, f)
+	}
+	return out, closeRowsError(rows, rows.Err())
+}
+
+// FleetPoint is one day of a rollout chart: machines with an ordered version that day, and those on the release or
+// newer; failed counts machines whose update to the release failed or rolled back.
+type FleetPoint struct {
+	Day     string `json:"day"`
+	Total   int64  `json:"total"`
+	Updated int64  `json:"updated"`
+	Failed  int64  `json:"failed"`
+}
+
+type FleetRollout struct {
+	Version          string         `json:"version"`
+	Platforms        []string       `json:"platforms"`
+	StartedAt        time.Time      `json:"started_at"`
+	Updated          int64          `json:"updated"`
+	Older            int64          `json:"older"`
+	Other            int64          `json:"other"` // dev builds and unknown versions: no order to compare
+	Failed           int64          `json:"failed"`
+	RolledBack       int64          `json:"rolled_back"`
+	UnreachableSince int64          `json:"offline_since_start"` // older, last seen before the rollout began (or never): could not have updated
+	OfflineNow       int64          `json:"offline_now"`         // older, seen since the start, offline now
+	Failures         []FleetFailure `json:"failures"`
+	Series           []FleetPoint   `json:"series"`
+}
+
+type FleetRollouts struct {
+	ObservedAt time.Time      `json:"observed_at"`
+	Rollouts   []FleetRollout `json:"rollouts"`
+}
+
+const fleetRolloutLimit = 8
+
+// readFleetRollouts reads the published pb releases (newest first), then counts the live fleet against each.
+func (s *Service) readFleetRollouts(ctx context.Context, tx *db.Tx) (FleetRollouts, error) {
+	releases, err := readReleases(ctx, tx)
+	if err != nil {
+		return FleetRollouts{}, err
+	}
+	out := FleetRollouts{ObservedAt: time.Now().UTC(), Rollouts: releases[:min(len(releases), fleetRolloutLimit)]}
+	for i := range out.Rollouts {
+		if err := s.fillRollout(ctx, tx, &out.Rollouts[i]); err != nil {
+			return out, err
+		}
+	}
+	return out, nil
+}
+
+// readReleases lists the published pb releases recorded in release_target_hashes, the newest version first, without any machines.
+func readReleases(ctx context.Context, tx *db.Tx) ([]FleetRollout, error) {
+	rows, err := tx.Query(ctx, `SELECT version,array_agg(DISTINCT platform ORDER BY platform),min(first_seen_at)
+ FROM release_target_hashes GROUP BY version LIMIT 5000`)
+	if err != nil {
+		return nil, err
+	}
+	out := []FleetRollout{}
+	for rows.Next() {
+		var r FleetRollout
+		if err := rows.Scan(&r.Version, &r.Platforms, &r.StartedAt); err != nil {
+			return out, closeRowsError(rows, err)
+		}
+		if _, ok := versionKey(r.Version); !ok {
+			continue
+		}
+		r.StartedAt = r.StartedAt.UTC()
+		r.Failures = []FleetFailure{}
+		r.Series = []FleetPoint{}
+		out = append(out, r)
+	}
+	if err := closeRowsError(rows, rows.Err()); err != nil {
+		return out, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ki, _ := versionKey(out[i].Version)
+		kj, _ := versionKey(out[j].Version)
+		if ki != kj {
+			return versionLess(kj, ki)
+		}
+		return out[i].StartedAt.After(out[j].StartedAt)
+	})
+	return out, nil
+}
+
+// fillRollout counts the machines, the failures and the days of the release.
+func (s *Service) fillRollout(ctx context.Context, tx *db.Tx, r *FleetRollout) error {
+	target, ordered := versionKey(r.Version)
+	if !ordered {
+		return nil
+	}
+	if err := s.countMachines(ctx, tx, r); err != nil {
+		return err
+	}
+	if err := s.fillRolloutFailures(ctx, tx, r, target); err != nil {
+		return err
+	}
+	return s.fillRolloutSeries(ctx, tx, r, target)
+}
+
+// countMachines counts the machines of the release's platforms against its version.
+func (s *Service) countMachines(ctx context.Context, tx *db.Tx, r *FleetRollout) error {
+	target, ordered := versionKey(r.Version)
+	if !ordered {
+		return nil
+	}
+	rows, err := tx.Query(ctx, `SELECT `+fleetVersion+`,`+fleetOfficial+`,count(*),count(*) FILTER(WHERE m.last_seen_at IS NULL OR m.last_seen_at<$3),
+ count(*) FILTER(WHERE NOT `+fleetOnline+` AND m.last_seen_at>=$3)`+fleetMachines+` AND m.platform=ANY($2) GROUP BY 1,2`, s.hostStaleAfter.Microseconds(), r.Platforms, r.StartedAt)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var version string
+		var official bool
+		var n, beforeStart, offlineNow int64
+		if err := rows.Scan(&version, &official, &n, &beforeStart, &offlineNow); err != nil {
+			return closeRowsError(rows, err)
+		}
+		key, ok := versionKey(version)
+		switch {
+		case !ok || !official: // an unverified build has no place in the order, whatever version it claims
+			r.Other += n
+		case versionLess(key, target):
+			r.Older += n
+			r.UnreachableSince += beforeStart
+			r.OfflineNow += offlineNow
+		default:
+			r.Updated += n
+		}
+	}
+	return closeRowsError(rows, rows.Err())
+}
+
+// fillRolloutFailures counts machines that tried this release and ended failed or rolled back while still older.
+func (s *Service) fillRolloutFailures(ctx context.Context, tx *db.Tx, r *FleetRollout, target [4]int) error {
+	rows, err := tx.Query(ctx, `SELECT `+fleetVersion+`,`+fleetOfficial+`,o.state,coalesce(o.error_code,''),count(*)`+fleetMachines+`
+ AND o.target_version=$1 AND o.state IN ('failed','rolled_back') AND m.platform=ANY($2) GROUP BY 1,2,3,4`, r.Version, r.Platforms)
+	if err != nil {
+		return err
+	}
+	reasons := map[[2]string]int64{}
+	for rows.Next() {
+		var version, state, code string
+		var official bool
+		var n int64
+		if err := rows.Scan(&version, &official, &state, &code, &n); err != nil {
+			return closeRowsError(rows, err)
+		}
+		if key, ok := versionKey(version); !ok || !official || !versionLess(key, target) {
+			continue
+		}
+		reasons[[2]string{state, code}] += n
+		if state == "failed" {
+			r.Failed += n
+		} else {
+			r.RolledBack += n
+		}
+	}
+	if err := closeRowsError(rows, rows.Err()); err != nil {
+		return err
+	}
+	for k, n := range reasons {
+		r.Failures = append(r.Failures, FleetFailure{TargetVersion: r.Version, State: k[0], ErrorCode: k[1], Machines: n})
+	}
+	sort.Slice(r.Failures, func(i, j int) bool {
+		a, b := r.Failures[i], r.Failures[j]
+		return a.Machines > b.Machines || a.Machines == b.Machines && a.State+a.ErrorCode < b.State+b.ErrorCode
+	})
+	return nil
+}
+
+// fillRolloutSeries builds the chart from the daily rows since the rollout began.
+func (s *Service) fillRolloutSeries(ctx context.Context, tx *db.Tx, r *FleetRollout, target [4]int) error {
+	rows, err := tx.Query(ctx, `SELECT day::text,version,sum(machines),sum(failed+rolled_back) FROM fleet_version_daily
+ WHERE day>=($1::timestamptz AT TIME ZONE 'UTC')::date AND platform=ANY($2) GROUP BY 1,2 ORDER BY 1`, r.StartedAt, r.Platforms)
+	if err != nil {
+		return err
+	}
+	var point *FleetPoint
+	for rows.Next() {
+		var day, version string
+		var machines, failed int64
+		if err := rows.Scan(&day, &version, &machines, &failed); err != nil {
+			return closeRowsError(rows, err)
+		}
+		if point == nil || point.Day != day {
+			r.Series = append(r.Series, FleetPoint{Day: day})
+			point = &r.Series[len(r.Series)-1]
+		}
+		if version == r.Version {
+			point.Failed += failed
+		}
+		if key, ok := versionKey(version); ok {
+			point.Total += machines
+			if !versionLess(key, target) {
+				point.Updated += machines
+			}
+		}
+	}
+	return closeRowsError(rows, rows.Err())
+}
+
+// SnapshotFleet rewrites today's rows of fleet_version_daily from the live fleet (the last write of a day stays), and
+// deletes the days past the retention window.
+func (s *Service) SnapshotFleet(ctx context.Context) error {
+	err := s.snapshotFleetVersions(ctx)
+	if recordErr := s.recordReleaseTargets(ctx); recordErr != nil {
+		err = errors.Join(err, recordErr)
+	}
+	return err
+}
+
+// recordReleaseTargets remembers the hash of every signed pb target the origin lists now: targets.json holds only the
+// newest target of each platform, and machines keep running older ones.
+func (s *Service) recordReleaseTargets(ctx context.Context) error {
+	if s.releaseDir == "" {
+		return nil
+	}
+	current, err := releases.ReadCurrent(s.releaseDir)
+	if err != nil {
+		return fmt.Errorf("record release target hashes: %w", err)
+	}
+	return s.recordTargets(ctx, current.Assets)
+}
+
+func (s *Service) recordTargets(ctx context.Context, assets map[string]releases.Asset) error {
+	return s.store.InTx(ctx, func(ctx context.Context, tx *db.Tx) error {
+		for _, a := range assets {
+			if _, err := tx.Exec(ctx, `INSERT INTO release_target_hashes(version,platform,architecture,sha256) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
+				a.Version, a.Platform, a.Architecture, a.SHA256); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Service) snapshotFleetVersions(ctx context.Context) error {
+	return s.store.InTx(ctx, func(ctx context.Context, tx *db.Tx) error {
+		if _, err := tx.Exec(ctx, `DELETE FROM fleet_version_daily WHERE day>=(now() AT TIME ZONE 'UTC')::date`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `WITH f AS (SELECT m.platform,
+  CASE WHEN `+fleetOfficial+` THEN `+fleetVersion+` ELSE left('`+unverifiedPrefix+`'||`+fleetVersion+`,64) END AS v,`+fleetOnline+` AS up,o.state,o.target_version`+fleetMachines+`),
+ a AS (SELECT platform,v AS version,count(*) AS machines,count(*) FILTER(WHERE up) AS online FROM f GROUP BY 1,2),
+ b AS (SELECT platform,left(target_version,64) AS version,count(*) FILTER(WHERE state='failed') AS failed,count(*) FILTER(WHERE state='rolled_back') AS rolled_back
+  FROM f WHERE state IN ('failed','rolled_back') AND target_version IS NOT NULL AND target_version<>v GROUP BY 1,2)
+ INSERT INTO fleet_version_daily(day,platform,version,machines,online,failed,rolled_back)
+ SELECT (now() AT TIME ZONE 'UTC')::date,platform,version,coalesce(a.machines,0),coalesce(a.online,0),coalesce(b.failed,0),coalesce(b.rolled_back,0)
+ FROM a FULL JOIN b USING(platform,version)`, s.hostStaleAfter.Microseconds())
+		return err
+	})
+}

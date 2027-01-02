@@ -1,0 +1,86 @@
+---
+import Feature from "../../layouts/Feature.astro"
+import Shot from "../../components/front/Shot.astro"
+import Part from "../../components/front/Part.astro"
+import Cells from "../../components/front/Cells.astro"
+import Facts from "../../components/front/Facts.astro"
+import { auditRetention, plans, samlAddon } from "../../site"
+
+const basics = [
+  ["First day", "They sign in with the company account, and staging is there. No key to send around."],
+  ["A contractor", "One machine, files only, until Friday. Then you untick it."],
+  ["An incident", "Two people in the same terminal, one typing and one watching."],
+  ["Last day", "Remove them in your directory, and their access ends here too."],
+] as const
+const production = [
+  ["Developers", "Port 5432 on the database, and no shell."],
+  ["Platform", "A terminal on production, recorded from the first second."],
+  ["CI", "One command on one machine, with a token of its own."],
+] as const
+const leaves = [
+  ["Open terminals and SSH", "They end."],
+  ["Their API tokens", "They stop working."],
+  ["Machines of the team", "They stay, with everything on them."],
+  ["Their own machines", "They keep them, and the team loses access."],
+  ["What they did", `It stays in the log, for ${auditRetention[2]}.`],
+]
+const faq = [
+  {
+    q: "What does it cost?",
+    a: `${plans[2].price} a seat each month, or ${plans[2].yearly} a year, from one seat. OpenID Connect sign-in and directory sync are included. SAML is ${samlAddon.price} for the whole team.`,
+  },
+  {
+    q: "Do we need the Team plan to work together?",
+    a: "Not to share a terminal or a link: that works on every plan. Team is for lasting access to each other's machines, with roles and rules.",
+  },
+  {
+    q: "How is traffic counted?",
+    a: `${plans[2].bandwidth} a month, shared by everyone. Traffic straight between machines doesn't count. When it is used up, traffic gets slower and never stops.`,
+  },
+  {
+    q: "Do we have to change our SSH setup?",
+    a: 'No. It uses the SSH server each machine has, and the <code>ssh</code> everyone knows. See <a href="/features/ssh/">SSH</a>.',
+  },
+  {
+    q: "Is there a contract?",
+    a: "No. Pay by card, by the month or the year, and cancel in the console.",
+  },
+]
+---
+
+<Feature
+  kind="use-cases"
+  slug="teams"
+  title="Zero-trust access to shared machines | Paperboat"
+  description="Zero-trust access for teams: rules per person, machine and action that anyone can read. Every action is logged."
+  headline="Everyone gets the machines they need"
+  lead="And no others. Staging for developers, production for two people, one port for the contractor."
+  docs="/teams"
+  scene="ridge"
+  faq={faq}
+  related={["teams", "recordings", "recipes", "env"]}
+>
+  <Shot
+    slot="visual"
+    name="team-machines-dark"
+    alt="The machines of the team Acme in the console: production, staging and a build machine"
+  />
+  <Cells slot="first" items={basics} />
+
+  <Part
+    id="production-title"
+    title="Production without shared keys"
+    lead="One file says who gets in. Change it, and you see who gains and who loses access before it counts."
+    link={["How rules work", "/features/teams/"]}
+    dark
+  >
+    <div class="scene whole wide g-sage">
+      <Shot name="policy" alt="The policy file of a team in the console: groups, tags, three rules and two tests" />
+    </div>
+    <Cells items={production} />
+  </Part>
+
+  <Part id="leaves-title" title="When someone leaves">
+    <Facts rows={leaves} label="What happens when someone leaves the team" />
+  </Part>
+</Feature>

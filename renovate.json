@@ -1,0 +1,31 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigests", "schedule:weekly"],
+  "minimumReleaseAge": "14 days",
+  "packageRules": [
+    {
+      "description": "One Go release everywhere: .go-version, go.mod, go.work and the images",
+      "matchPackageNames": ["go", "golang"],
+      "groupName": "Go release"
+    },
+    {
+      "description": "Our forks are updated by hand",
+      "matchPackageNames": ["github.com/paperboat-oss/{/,}**"],
+      "enabled": false
+    },
+    { "matchManagers": ["gomod"], "matchUpdateTypes": ["minor", "patch"], "groupName": "Go modules" },
+    { "matchManagers": ["bun", "npm"], "matchUpdateTypes": ["minor", "patch"], "groupName": "web packages" },
+    { "matchManagers": ["pub", "gradle"], "matchUpdateTypes": ["minor", "patch"], "groupName": "app packages" },
+    { "matchManagers": ["github-actions"], "groupName": "GitHub Actions" },
+    { "matchDatasources": ["docker"], "pinDigests": true }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.go-version$/"],
+      "matchStrings": ["^(?<currentValue>\\S+)"],
+      "depNameTemplate": "go",
+      "datasourceTemplate": "golang-version"
+    }
+  ]
+}

@@ -1,0 +1,226 @@
+# The jobs, continued from config.yml (a parameter set by hand goes in both files). Workflows:
+#   test     everything; a job that was green with the same inputs before is not run again (tools/ci/reuse.py)
+#   skip     when only files changed that no test reads (tools/ci/changes.py)
+#   narrow   one job, started by hand with the parameter `job`
+version: 2.1
+
+parameters:
+  job:
+    type: string
+    default: "" # one job of tools/ci/job.sh, started by hand; "" = the full `test` workflow
+  options:
+    type: string
+    default: "" # its settings, e.g. RUN='^TestX$' PACKAGES='./a ./b' (tools/ci/options.py)
+  skip_code:
+    type: boolean
+    default: false # from the setup config: tools/ci/changes.py found only skippable paths
+  reuse_keys:
+    type: string
+    default: "" # from the setup config: `group=key,...` (tools/ci/reuse.py plan); empty = no job is reused
+
+jobs:
+  ci:
+    parameters:
+      job:
+        type: string
+      lint:
+        type: string
+        default: "" # LINT_ONLY of tools/ci/job.sh; the shards run the tests
+      size:
+        type: string
+        default: large # 4 vCPU, like GitHub's ubuntu-latest; medium (2 vCPU) for jobs that are not CPU bound
+      test:
+        type: string
+        default: "" # one end-to-end test of server/ee/e2e, by name
+      shard:
+        type: string
+        default: "" # 1-based, with shards
+      shards:
+        type: string
+        default: ""
+      events:
+        type: boolean
+        default: false # attach the go test events every Go job left in the workspace (skip-audit)
+    machine:
+      image: ubuntu-2404:current
+    resource_class: << parameters.size >>
+    environment:
+      JOB: << parameters.job >>
+      E2E_TEST: << parameters.test >>
+      SHARD: << parameters.shard >>
+      SHARDS: << parameters.shards >>
+      LINT_ONLY: << parameters.lint >>
+      PYTHONUNBUFFERED: "1" # the job's output goes through tee: keep Python's lines in order with the subprocesses'
+    steps:
+      - checkout
+      - run:
+          name: reuse a green result of the same inputs
+          environment:
+            REUSE_KEYS: << pipeline.parameters.reuse_keys >>
+            NARROW: << pipeline.parameters.job >>
+          command: |
+            [ -z "$NARROW" ] || exit 0 # a run by hand reuses nothing
+            python3 tools/ci/reuse.py hit "$CIRCLE_JOB" && circleci-agent step halt
+            exit 0
+      - when:
+          condition: << parameters.events >>
+          steps:
+            - attach_workspace:
+                at: .
+      - run: mkdir -p ~/.cache/go-build ~/go/pkg/mod
+      # The Go release is in the key: an older release's cache is of no use and only fills the disk.
+      - restore_cache:
+          keys:
+            - go-<< parameters.job >>-{{ checksum ".go-version" }}-{{ checksum "go.work.sum" }}-
+            - go-<< parameters.job >>-{{ checksum ".go-version" }}-
+      - run: touch /tmp/go-cache-restored # the cache's age is measured from here (the trim step below)
+      - run:
+          name: tools/ci/job.sh << parameters.job >>
+          no_output_timeout: 60m
+          # The output is also kept as an artifact: CircleCI's API has no step logs.
+          environment:
+            OPTIONS: << pipeline.parameters.options >>
+          command: |
+            set -o pipefail
+            mkdir -p /tmp/ci-output /tmp/ci-results
+            tools/ci/options.py tools/ci/job.sh "$JOB" 2>&1 | tee /tmp/ci-output/job.log
+      # Go refreshes an entry's time when it is used, so what is older than this run was not needed. Otherwise the cache only grows.
+      - run:
+          name: keep only the Go build cache entries this run used
+          command: |
+            keep=$(( ($(date +%s) - $(stat -c %Y /tmp/go-cache-restored)) / 60 + 120 ))
+            find ~/.cache/go-build -type f -mmin +"$keep" -delete
+            du -sh ~/.cache/go-build ~/go/pkg/mod; df -h /
+      - save_cache:
+          key: go-<< parameters.job >>-{{ checksum ".go-version" }}-{{ checksum "go.work.sum" }}-{{ epoch }}
+          paths:
+            - ~/.cache/go-build
+            - ~/go/pkg/mod
+      - store_artifacts: # the job's output, kept after a failure too
+          path: /tmp/ci-output
+          destination: ci-output
+          when: always
+      - store_test_results: # JUnit XML of the Go tests (tools/ci/job.sh junit_results): the job's test list
+          path: /tmp/ci-results
+          when: always
+      - store_artifacts: # every go test event, for the skip audit and for comparing runs; kept after a failure too
+          path: gotest-events
+          destination: gotest-events
+          when: always
+      - store_artifacts: # the tests that failed and passed on retry (tools/ci/flaky_issues.py reads them)
+          path: flaky
+          destination: flaky
+          when: always
+      - persist_to_workspace:
+          root: .
+          paths:
+            - gotest-events
+  gate:
+    docker:
+      - image: cimg/base:stable
+    resource_class: small
+    steps:
+      - run: echo "every job of this pipeline passed"
+
+workflows:
+  test:
+    when:
+      and:
+        - equal: ["", << pipeline.parameters.job >>]
+        - matches: {pattern: "^(main|batch/.*|ci/.*|gh-readonly-queue/.*)$", value: << pipeline.git.branch >>}
+        - not: << pipeline.parameters.skip_code >>
+    jobs:
+      - ci: {name: shared, job: shared}
+      - ci: {name: cli-lint, job: cli, lint: "checks"}
+      - ci: {name: cli-extras, job: cli, lint: "extras"} # beside cli-lint: together they took the longest of all jobs
+      - ci:
+          matrix: {alias: cli-shards, parameters: {shard: ["1", "2", "3", "4", "5"]}}
+          name: cli-shard-<< matrix.shard >>
+          job: cli
+          shards: "5"
+      - ci: {name: relay, job: relay}
+      - ci: {name: edge, job: edge}
+      # what each holds: helper_extras in tools/ci/job.sh
+      - ci:
+          matrix: {alias: helper-shards, parameters: {shard: ["1", "2", "3", "4", "5"]}}
+          name: helper-shard-<< matrix.shard >>
+          job: helper
+          shards: "5"
+      - ci: {name: server-lint, job: server, lint: "1"}
+      - ci:
+          matrix: {alias: server-shards, parameters: {shard: ["1", "2", "3", "4"]}}
+          name: server-shard-<< matrix.shard >>
+          job: server
+          shards: "4"
+      - ci: {name: scim, job: scim} # runs only when server/ee/teamidentity's inputs changed (tools/ci/reuse.py ONLY)
+      # what each holds: bun_module in tools/ci/job.sh
+      - ci:
+          matrix: {alias: console-shards, parameters: {shard: ["1", "2", "3", "4"]}}
+          name: console-shard-<< matrix.shard >>
+          job: console
+          shards: "4"
+      - ci: {name: admin, job: admin}
+      - ci: {name: core-web, job: core-web}
+      - ci: {name: smoke, job: smoke, size: medium}
+      - ci: {name: policy, job: policy} # verify-unused-shared.sh loads every module at once: 4 GB is not enough
+      # balanced by the cells' measured seconds (tools/ci/shards.py E2E_SHARDS)
+      - ci:
+          matrix: {alias: e2e-shards, parameters: {shard: ["1", "2", "3", "4", "5"]}}
+          name: e2e-shard-<< matrix.shard >>
+          job: e2e
+          shards: "5"
+      - ci:
+          matrix:
+            alias: e2e-tests
+            parameters:
+              test:
+                - TestE2ECore
+                - TestE2EServices
+                - TestE2ETeamServices
+                - TestE2EPrivateUDP
+                - TestE2EScopedToken
+                - TestE2EConsoleTunnel
+                - TestE2EEdgeMoves
+                - TestE2ETwoAccountsOneNode
+                - TestE2ECoreEdition
+                - TestE2EUpdateStreams
+                - TestE2EUpdateIdleStreams
+                - TestE2EUpdateAccess
+                - TestE2ERelayRestart
+                - TestE2EBadNetwork
+                - TestE2EAppCore
+                - TestE2EDeviceTunnel
+                - TestE2EBrowserTerminal
+                - TestE2EMemberRemoved
+                - TestE2EMemberRemovedAfterAnOutage
+                - TestE2ELinkTiming
+                - TestE2ETeamEnvReachesAMember
+          name: << matrix.test >>
+          job: e2e
+      - ci: {name: e2e-multi, job: e2e-multi}
+      - ci:
+          name: skip-audit
+          job: skip-audit
+          size: medium
+          events: true
+          requires: [shared, cli-lint, cli-extras, cli-shards, relay, edge, helper-shards, server-lint, server-shards]
+      - gate:
+          requires: [shared, cli-lint, cli-extras, cli-shards, relay, edge, helper-shards, server-lint, server-shards, scim, console-shards, admin, core-web, smoke, policy, e2e-shards, e2e-tests, e2e-multi, skip-audit]
+  skip:
+    when:
+      and:
+        - equal: ["", << pipeline.parameters.job >>]
+        - << pipeline.parameters.skip_code >>
+    jobs:
+      - ci: {name: policy, job: policy} # verify-unused-shared.sh loads every module at once: 4 GB is not enough
+      - gate:
+          requires: [policy]
+  narrow:
+    when:
+      not:
+        equal: ["", << pipeline.parameters.job >>]
+    jobs:
+      - ci:
+          # Never a full job's name: its status must not stand for the full job (tools/ci/reuse.py records green groups).
+          name: narrow-<< pipeline.parameters.job >>
+          job: << pipeline.parameters.job >>

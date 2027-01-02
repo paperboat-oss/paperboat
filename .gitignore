@@ -1,0 +1,40 @@
+# Credentials and local machine access (never commit)
+**/.env
+**/.env.*
+!**/.env.example
+
+# Build output
+**/.build/
+**/.codex-build/
+**/bin/
+**/build/
+**/dist/
+*.exe
+*.out
+*.tsbuildinfo
+coverage.*
+
+# make dev and make start: data, accounts, certificates and programs
+/.dev/
+/.dev-check.log*
+
+# Dependencies and framework output
+**/node_modules/
+**/.next/
+**/.astro/
+**/.turbo/
+**/__pycache__/
+
+# CI test events, written into the workspace by the go test steps (tools/ci/job.sh)
+/gotest-events/
+/flaky/
+
+# Third-party notices, written by the builds
+**/public/third-party-notices*.txt
+/admin/public/
+/app/assets/licenses/go.txt
+
+# A local edge build, and an edge's settings and credentials
+/edge/paperboat-edge
+/edge/deploy/deployment.json
+/edge/deploy/secrets/

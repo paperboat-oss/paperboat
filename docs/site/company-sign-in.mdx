@@ -1,0 +1,124 @@
+---
+title: "Company sign-in and directory sync"
+description: "SSO and SCIM for teams."
+---
+
+Both need the Team plan. SAML is a paid add-on; OpenID Connect is included.
+
+## Set up sign-in
+
+Open **Team**, **Security** in the console, or from a terminal:
+
+```sh
+pb team sso setup <team> --step domain    # prove your email domain (a DNS TXT record)
+pb team sso setup <team> --step sso       # connect your provider
+pb team sso status <team>
+```
+
+- Keep the DNS record. It is checked again when new people sign in.
+- With OpenID Connect you enter the client ID, secret and provider address; the page shows the values your provider needs. Members use new settings only after an admin has signed in with them once.
+- If your provider has a back-channel logout setting, enter the **Sign-out address** the page shows. Signing out at the provider then ends the sessions here. (Okta, Entra ID and Google do not send it.)
+- No access to the provider yourself? Make a **setup link** on the Security page and send it to the person who has. It opens only the setup steps, works for 7 days, and needs no Paperboat account.
+
+## How members sign in
+
+Your team has its own sign-in page: `<console address>/login/team/<team>`. Members see one **Sign in with** button.
+
+Someone who doesn't have that link opens `<console address>/login/team` and enters their work email. It leads to the sign-in page of the team that verified the email's domain.
+
+- A new person gets an account only if the address is on a verified domain.
+- Someone who already has an account signs in to it first; the company sign-in is then connected to it.
+- **Join on first sign-in** (off by default) makes people on your verified domains members automatically, which adds a seat.
+- **Allow private accounts** (off by default, OpenID Connect only) lets a person connect a company account to another Paperboat account for this team.
+
+## Require SSO
+
+```sh
+pb team sso enforce <team> on --session 1d
+pb team sso exempt <team> <account>
+```
+
+Members reach the team only within the session length after a company sign-in (1 to 30 days). Turning it on first lists the members, API tokens and agents that lose access until they sign in or approve, and asks you to confirm.
+
+- Invitations go only to verified domains while it is on.
+- When a sign-in runs out, open connections end at their next check: seconds in the browser, up to about 25 minutes for `pb`. Team machines and tunnels keep running.
+- API tokens and agents made right after a company sign-in keep working. Older ones need one approval (console, **Access**).
+- The owner and up to 5 members you exempt get in without it. Their use is recorded in the audit log, once a day for each person.
+
+## Set up your provider
+
+The console's setup shows the callback address to paste at your provider. Copy these values back into it.
+
+<Frame>
+  <img className="block dark:hidden" src="/images/sso-provider-light.webp" alt="The Settings step of company sign-in for Okta, with the steps at the provider, the callback address and the Okta domain, Client ID and Client secret fields" width="1040" />
+  <img className="hidden dark:block" src="/images/sso-provider-dark.webp" alt="The Settings step of company sign-in for Okta, with the steps at the provider, the callback address and the Okta domain, Client ID and Client secret fields" width="1040" />
+</Frame>
+
+### Okta
+
+1. In the Okta admin console open **Applications** and choose **Create App Integration**.
+2. Choose **OIDC**, then **Web Application**.
+3. Paste the callback address as the sign-in redirect URI.
+4. Assign the people or groups who use Paperboat, and save.
+5. In Paperboat, enter your **Okta domain** (such as `example.okta.com`), and the app's **Client ID** and **Client secret**.
+
+For directory sync, open **Applications**, **Browse App Catalog**, add **SCIM 2.0 Test App (OAuth Bearer Token)**, then under **Provisioning** choose **Configure API Integration** and enter the address as **Base URL** and the token as **API Token**. Under **Provisioning**, **To App**, turn on creating, updating and deactivating users. Assign people and groups, and add the groups under **Push Groups**.
+
+### Microsoft Entra ID
+
+1. In the Microsoft Entra admin center open **App registrations** and choose **New registration**.
+2. Keep accounts in this organizational directory only.
+3. Under **Redirect URI** choose **Web** and paste the callback address.
+4. Under **Token configuration** add the optional ID token claim `email`.
+5. Under **Certificates & secrets** add a client secret and copy its value.
+6. In Paperboat, enter the **Directory (tenant) ID** and **Application (client) ID** from the app's **Overview** page, and the **Client secret**.
+
+For directory sync, open **Enterprise applications**, **New application**, create your own, and under **Provisioning** choose **Automatic**. Enter the address as **Tenant URL** and the token as **Secret Token**, test the connection, add the people and groups under **Users and groups**, and turn provisioning on.
+
+### Google Workspace
+
+1. In the Google Cloud console open **Google Auth Platform** and set the audience to **Internal**.
+2. Under **Clients** create a client of the type **Web application**.
+3. Paste the callback address under **Authorized redirect URIs**.
+4. In Paperboat, enter the client's **Client ID** and **Client secret**.
+
+Google has no SCIM. For directory sync:
+
+1. In the Google Cloud console create a project and turn on the **Admin SDK API**.
+2. Create a service account there, and under **Keys** add a key of the type JSON.
+3. In the Google Admin console, under **Account**, **Admin roles**, create a role with the Admin API rights **Users Read** and **Groups Read**.
+4. Assign the role to the service account.
+5. Paste the key into Paperboat.
+
+### Any OpenID Connect provider
+
+1. Create an OpenID Connect web application at your provider.
+2. Paste the callback address as its redirect address. If it has a back-channel logout setting, paste the **Sign-out address** too.
+3. Let it send the scopes `openid`, `email` and `profile`, with `email_verified`.
+4. In Paperboat, enter the **Issuer** (such as `https://sso.example.com`), **Client ID** and **Client secret**.
+
+For directory sync, turn on SCIM 2.0 at the provider and enter the address and token. If it asks for a password, use the token and any user name. Let it send people and groups.
+
+## Directory sync (SCIM)
+
+Your provider (Okta, Entra ID or any that speaks SCIM 2.0) adds and removes members.
+
+```sh
+pb team scim token <team>
+pb team scim map <team> <group> admin
+pb team scim map <team> <group> member --mapped-only
+pb team scim status <team>
+```
+
+The provider's address is `<API address>/scim/v2`. A team can have two tokens, so enter the new one before removing the old.
+
+- People on a verified domain who signed in before join at once; others get an invitation.
+- A person in several mapped groups gets the highest role. Synced memberships and roles change only at the provider.
+- Deactivating someone removes them at once and ends their sessions. Their private account stays.
+- Seats are added as needed.
+- Only the owner can map a group to admin.
+- A [policy file](/policy-file) may name provider groups as `group:<name>@<domain>`.
+
+**Google Workspace** has no SCIM: paste a service-account key with the **Users Read** and **Groups Read** admin role. It is read every 15 minutes. A read that would remove more than half of the people (5 or more) waits for your confirmation.
+
+**Without SCIM** (OpenID Connect only), map the provider's `groups` claim to roles. Roles then follow the groups at each sign-in, and someone in no mapped group leaves the team.

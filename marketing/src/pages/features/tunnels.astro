@@ -1,0 +1,118 @@
+---
+import Feature from "../../layouts/Feature.astro"
+import Shot from "../../components/front/Shot.astro"
+import Part from "../../components/front/Part.astro"
+import Cells from "../../components/front/Cells.astro"
+import Facts from "../../components/front/Facts.astro"
+import Piece from "../../components/front/Piece.astro"
+import Split from "../../components/front/Split.astro"
+import { plans, rawTunnels, tunnelDomain } from "../../site"
+
+const uses = [
+  ["Show a client", "Send a link to the work in progress. Stop it, and the link is dead."],
+  ["A webhook that stays", "One address for your payment provider, also after a reboot."],
+  ["A game server", "Friends join by address and port, with nothing to install."],
+  ["Your own site", "Served from the machine under your desk, on your own domain."],
+] as const
+const making = [
+  [
+    "For an hour or for good",
+    "Keep it until you stop it, for a set time, or for always. A short one can be kept later, at the same address.",
+  ],
+  [
+    "Who can open it",
+    "Only you, people you choose, your team, or anyone with the link. Change it later, the address stays.",
+  ],
+  ["Under which name", `Three random words, a name you choose under ${tunnelDomain}, or your own domain.`],
+] as const
+const requests = [
+  ["Everything that came in", "The full request and the answer: headers, body and how long each took."],
+  ["Send it again", "Fix the bug, then repeat the very same webhook. Change it first if you like."],
+  ["Kept on your machine", "For up to 24 hours, in its memory. Off until you turn it on."],
+] as const
+const kinds = [
+  ["For", "Websites, APIs, webhooks", "Databases, SSH, games", "Voice, WireGuard, games"],
+  ["Address", "A name", "A region and a port", "A region and a port"],
+  ["Who can open it", "Whoever you choose", "Anyone, or only you", "Anyone"],
+  ["Limit by IP address", "Yes", "Yes", "Yes"],
+  ["Own domain and requests", "Yes", "No", "No"],
+]
+const facts = [
+  [
+    "At once",
+    `${plans[0].publications} on Free, ${plans[1].publications} on Pro and ${plans[2].publications} on Team.`,
+  ],
+  ["TCP and UDP", `${rawTunnels[1]} on Pro and ${rawTunnels[2]} on Team.`],
+  ["On Free", "Links open for you and the people you add, not for everyone."],
+  ["Your own domain", "On every plan. Two DNS records, and certificates renew."],
+  ["Protocols", "HTTP/1.1, HTTP/2, HTTP/3, WebSocket and gRPC."],
+  ["Uploads", "Up to 2 GB each. On your own servers, no limit."],
+  ["Encryption", "As far as the tunnel server. TLS passthrough: end to end."],
+]
+const faq = [
+  {
+    q: "Can one tunnel serve several apps?",
+    a: "Yes. Send /api to one port and the rest to another, or give each name its own app.",
+  },
+  {
+    q: "How do I let a script or webhook in?",
+    a: "Give it an access key for that one tunnel. It sends the key in a header or in the address, and you can delete it any time.",
+  },
+  {
+    q: "Do I need a tunnel between my own machines?",
+    a: 'No. There every port is open to you by name already, see <a href="/features/private-access/">private access</a>.',
+  },
+  {
+    q: "Can I run the tunnel server myself?",
+    a: 'Yes, on every plan, with no limit on tunnels or traffic. See <a href="/features/self-hosting/">self-hosting</a>.',
+  },
+  {
+    q: "Vite says “This host is not allowed”. What do I do?",
+    a: 'Start the tunnel with <code>--host-header localhost</code>, or add its address to <code>server.allowedHosts</code> in your Vite config. Django, Rails and others have a list like that too: <a href="/docs/put-any-server-behind-paperboat/">what to set in each</a>.',
+  },
+]
+---
+
+<Feature
+  slug="tunnels"
+  title="Tunnels for web, TCP and UDP | Paperboat"
+  description="Put a web app, a database or a game server online in one command, for an hour or for good, on your own domain."
+  headline="Put anything on your machine online"
+  lead="Give an app, a database or a game server an address others can open. No open port, no server to rent."
+  docs="/tunnels"
+  scene="dunes"
+  facts={facts}
+  faq={faq}
+  related={["private-access", "self-hosting", "teams"]}
+  compare="ngrok"
+>
+  <Shot
+    slot="visual"
+    name="tunnels-dark"
+    alt="The tunnels of a workspace in the console: short and lasting ones, on our domain and your own, with who can open each"
+  />
+  <Cells slot="first" items={uses} />
+
+  <Part id="new-title" title="Port 3000, and you have a link">
+    <Split items={making} scene="harbor">
+      <Piece
+        name="new-tunnel"
+        label="New tunnel in the console: the machine and its port, who can open it, the address and how long it runs"
+      />
+    </Split>
+  </Part>
+
+  <Part id="requests-title" title="See the request that broke it" dark>
+    <div class="scene whole wide g-tide">
+      <Shot
+        name="requests"
+        alt="The requests of a tunnel in the console: a webhook that failed with 500, with its headers and body"
+      />
+    </div>
+    <Cells items={requests} />
+  </Part>
+
+  <Part id="kinds-title" title="Web, TCP or UDP">
+    <Facts heads={["", "Web", "TCP", "UDP"]} rows={kinds} label="Web, TCP and UDP tunnels" />
+  </Part>
+</Feature>

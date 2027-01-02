@@ -1,0 +1,24 @@
+[Unit]
+Description=Paperboat
+Wants=network-pre.target
+After=network-pre.target
+Before=systemd-user-sessions.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+User=root
+EnvironmentFile=-/etc/default/paperboatd
+ExecStart=/usr/lib/paperboat/pb daemon
+KillMode=process
+Restart=always
+RestartSec=2
+WatchdogSec=300s
+TimeoutStopSec=60s
+TimeoutAbortSec=10s
+UMask=0077
+LimitCORE=0:infinity
+FileDescriptorStoreMax=4096
+
+[Install]
+WantedBy=multi-user.target

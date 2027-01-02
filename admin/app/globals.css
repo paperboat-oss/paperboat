@@ -1,0 +1,3 @@
+@import "../../packages/ui/styles/globals.css";
+/* The classes of this app; the shared stylesheet names those of the shared components. */
+@source "../";

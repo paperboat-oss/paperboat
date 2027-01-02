@@ -1,0 +1,195 @@
+---
+import "../styles/front.css"
+import Page from "../layouts/Page.astro"
+import NightEnd from "../components/NightEnd.astro"
+import Icon from "../components/Icon.astro"
+import Plans from "../components/Plans.astro"
+import Ask from "../components/front/Ask.astro"
+import Cells from "../components/front/Cells.astro"
+import Part from "../components/front/Part.astro"
+import { plans, topUp, samlAddon } from "../site"
+import { faq, featureGroups } from "../pricing-data"
+import { breadcrumbSchema, faqSchema } from "../schema"
+
+const more = [
+  ["More traffic", `${topUp.price} per ${topUp.size} on Pro and Team, as often as you like.`],
+  ["Sign-in over SAML", `${samlAddon.price} for a whole team. OpenID Connect and SCIM 2.0 are included in Team.`],
+  ["Your own region", "$0 on every plan. Traffic through your own server isn't counted.", "/features/self-hosting/"],
+  ["All of it on your servers", "$0, teams included, without plan limits.", "/features/self-hosting/"],
+] as const
+---
+
+<Page
+  title="Plans and pricing | Paperboat"
+  description="Free for personal use. Pro is $8 a month; Team is $15 a seat with members, roles and audit log export."
+  schema={[breadcrumbSchema(Astro.site, [["Pricing", "/pricing/"]]), faqSchema(faq)]}
+>
+  <div class="front">
+    <section class="top">
+      <div class="sheet">
+        <div class="page-head">
+          <div>
+            <h1>Free for your own machines</h1>
+            <p class="lead">
+              Pay for more traffic through our servers, or for a team. Traffic straight between your machines is never
+              counted.
+            </p>
+          </div>
+        </div>
+        <h2 class="visually-hidden" id="plans-title">Plans</h2>
+        <Plans />
+      </div>
+    </section>
+
+    <Part id="addons-title" title="When you need more" dark><Cells items={more} /></Part>
+
+    <Part id="table-title" title="Compare plans">
+      <div class="frame scroll" tabindex="0" role="region" aria-labelledby="table-title">
+        <table class="table">
+          <thead>
+            <tr>
+              <th scope="col"><span class="visually-hidden">Feature</span></th>
+              {plans.map((plan) => <th scope="col">{plan.name}</th>)}
+            </tr>
+          </thead>
+          {featureGroups.map((group) => <tbody>
+            <tr class="group">
+              <th scope="colgroup" colspan="4">
+                {group.title}
+              </th>
+            </tr>
+            {group.rows.map((row) => <tr>
+              <th scope="row">{row.feature}</th>
+              {row.cells.map((cell) => <td>
+                {cell === true ? (
+                  <>
+                    <Icon name="check" size={16} class="yes" />
+                    <span class="visually-hidden">Included</span>
+                  </>
+                ) : cell === false ? (
+                  <>
+                    <span class="no" aria-hidden="true">–</span>
+                    <span class="visually-hidden">Not included</span>
+                  </>
+                ) : (
+                  cell
+                )}
+              </td>)}
+            </tr>)}
+          </tbody>)}
+        </table>
+      </div>
+    </Part>
+
+    <Ask items={faq} />
+  </div>
+  <NightEnd />
+</Page>
+
+<style>
+  .frame {
+    border-top: 1px solid var(--line);
+  }
+
+  .table {
+    width: 100%;
+    min-width: 680px;
+    table-layout: fixed;
+    border-collapse: collapse;
+    line-height: 1.5;
+  }
+
+  .table :is(th, td) {
+    padding: 14px 20px 14px 0;
+    text-align: left;
+    vertical-align: top;
+  }
+
+  .table :is(th, td):first-child {
+    width: 43%;
+    padding-left: var(--pad);
+  }
+
+  .table thead th {
+    font-weight: 500;
+    color: var(--ink);
+  }
+
+  .table tbody tr {
+    border-top: 1px solid var(--line);
+  }
+
+  .table tbody th {
+    font-weight: 400;
+    color: inherit;
+  }
+
+  .table td {
+    color: var(--ink);
+  }
+
+  .table .group th {
+    padding-top: 40px;
+    font-family: var(--font-brand);
+    font-weight: 600;
+    font-size: var(--text-card);
+    color: var(--ink);
+  }
+
+  .table :global(.yes) {
+    color: var(--cobalt);
+  }
+
+  .no {
+    color: var(--fog);
+  }
+
+  /* A phone shows all three plans: the feature, and below it an answer under each plan's name. */
+  @media (max-width: 640px) {
+    .frame {
+      overflow: visible;
+    }
+
+    .table {
+      display: block;
+      min-width: 0;
+    }
+
+    .table :is(thead, tbody) {
+      display: block;
+    }
+
+    .table thead {
+      position: sticky;
+      top: var(--header);
+      z-index: 1;
+      background: var(--paper);
+      border-bottom: 1px solid var(--line);
+    }
+
+    .table tr {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 4px 12px;
+      padding: 12px var(--pad);
+    }
+
+    .table :is(th, td),
+    .table :is(th, td):first-child {
+      width: auto;
+      padding: 0;
+    }
+
+    .table tbody th {
+      grid-column: 1 / -1;
+    }
+
+    .table thead th:first-child {
+      display: none;
+    }
+
+    .table .group th {
+      padding-top: 24px;
+    }
+  }
+</style>

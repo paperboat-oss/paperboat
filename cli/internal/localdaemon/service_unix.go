@@ -1,0 +1,163 @@
+//go:build darwin || linux
+
+package localdaemon
+
+import (
+	"context"
+	"github.com/paperboat-oss/paperboat/cli/internal/config"
+	"github.com/paperboat-oss/paperboat/cli/internal/endpointbinary"
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/usermode"
+	"os"
+	"os/user"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+
+	hostservice "github.com/paperboat-oss/paperboat/cli/internal/hostruntime/service"
+)
+
+type serviceConfig struct {
+	Platform string
+	// Root is the filesystem root the system unit or LaunchDaemon declaration lives under: "/" unless a test sets it
+	// (without systemd, the operator's home).
+	Root        string
+	Home        string
+	Executable  string
+	Username    string
+	Group       string
+	UID         int
+	Environment map[string]string
+	Runner      hostservice.Runner
+}
+
+// ErrSystemServiceMissing reports no local daemon unit: the privileged install step writes it, not this package. Its
+// own type names it in an error report's error_chain, which carries type names only (an errorString said nothing).
+var ErrSystemServiceMissing error = systemServiceMissingError{}
+
+type systemServiceMissingError struct{}
+
+func (systemServiceMissingError) Error() string {
+	return "the Paperboat local daemon service is not installed; run pb install (or pb doctor --repair) to install it"
+}
+
+// InstallSystemService checks the local daemon unit the privileged install step wrote. It writes no unit file. A
+// container runs the same `pb daemon` with no unit (no container-only branch here any more: one-service design).
+// The CLI only reads the unit here; paperboatd starts and stops it (admin socket).
+func InstallSystemService(ctx context.Context, executable, configPath, serverURL string) error {
+	state, err := inspectSystemService(ctx, executable)
+	if err != nil {
+		return err
+	}
+	if !state.Installed {
+		return ErrSystemServiceMissing
+	}
+	return nil
+}
+
+// ReplaceSystemService checks the unit is installed and not disabled by the owner; the returned rollback has
+// nothing to undo. A named version means the privileged install-supplied step already restarted the unit on it. With
+// none this binds a new enrollment (pairing): the daemon is restarted so it starts from the credentials just written.
+func ReplaceSystemService(ctx context.Context, executable, configPath, serverURL, version string) (func(context.Context) error, error) {
+	noop := func(context.Context) error { return nil }
+	if err := InstallSystemService(ctx, executable, configPath, serverURL); err != nil {
+		return noop, err
+	}
+	if daemonServiceDisabled(ctx) {
+		return noop, hostservice.ErrServiceDisabled
+	}
+	if version == "" {
+		return noop, restartBoundDaemon(ctx)
+	}
+	return noop, nil
+}
+
+// inspectSystemService, restartBoundDaemon and daemonServiceDisabled are replaced in tests.
+var (
+	inspectSystemService = InspectSystemService
+	restartBoundDaemon   = RestartCurrentUserForUpdate
+)
+
+// daemonServiceDisabled reports the owner's `launchctl disable` of the daemon.
+var daemonServiceDisabled = func(ctx context.Context) bool {
+	launchd, ok := updateDaemonController().(hostservice.LaunchdController)
+	return ok && launchd.Disabled(ctx)
+}
+
+func currentUserServiceConfig(executable string) (serviceConfig, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return serviceConfig{}, err
+	}
+	account, err := usermode.CurrentAccount()
+	if err != nil {
+		return serviceConfig{}, err
+	}
+	groupName := account.Gid // a container's gid need not be in the group database
+	if group, err := user.LookupGroupId(account.Gid); err == nil {
+		groupName = group.Name
+	}
+	uid, err := strconv.Atoi(account.Uid)
+	if err != nil {
+		return serviceConfig{}, err
+	}
+	resolvedExecutable, err := endpointbinary.DaemonPathForRemoval(executable)
+	if err != nil {
+		return serviceConfig{}, err
+	}
+	environment := map[string]string{"HOME": home}
+	for _, key := range []string{"XDG_STATE_HOME", "XDG_RUNTIME_DIR", "TMPDIR", "PAPERBOAT_RUNTIME_STATE_ROOT"} {
+		if value := strings.TrimSpace(os.Getenv(key)); value != "" && filepath.IsAbs(value) {
+			environment[key] = filepath.Clean(value)
+		}
+	}
+	// A daemon started under the container supervisor (pb daemon --foreground) must know it: its container-mode
+	// branches key on usermode.Env, which the supervisor sets on its children but this map would drop.
+	if os.Getenv(usermode.Env) == "1" {
+		environment[usermode.Env] = "1"
+	}
+	// The daemon must open the config the installing command used, byte for byte (a relative one made absolute).
+	if value := os.Getenv(config.EnvConfigPath); value != "" {
+		absolute, err := filepath.Abs(value)
+		if err != nil {
+			return serviceConfig{}, err
+		}
+		environment[config.EnvConfigPath] = absolute
+	}
+	return serviceConfig{
+		Platform: runtime.GOOS, Home: home, Executable: resolvedExecutable,
+		Username: account.Username, Group: groupName, UID: uid,
+		Environment: environment, Runner: hostservice.ExecRunner{},
+	}, nil
+}
+
+func serviceDefinition(config serviceConfig) (hostservice.Config, error) {
+	if !filepath.IsAbs(config.Home) || !filepath.IsAbs(config.Executable) || config.Username == "" || config.Group == "" || config.UID < 0 || config.Runner == nil {
+		return hostservice.Config{}, ErrInvalidInventoryConfig
+	}
+	arguments := []string{"daemon"}
+	var controller hostservice.Controller
+	switch config.Platform {
+	case "darwin":
+		controller = hostservice.LaunchdController{Runner: config.Runner, UID: config.UID, Label: hostservice.DaemonLabel}
+	case "linux":
+		controller = daemonController(config.Runner, hostservice.PaperboatdSystemdUnit, daemonDeclarationPath(config.Platform, config.Home, hostservice.PaperboatdSystemdUnit))
+	default:
+		return hostservice.Config{}, hostservice.ErrUnsupportedPlatform
+	}
+	return hostservice.Config{
+		Platform: config.Platform, ConfigRoot: serviceRoot(config),
+		Executable: config.Executable, User: config.Username, Group: config.Group,
+		Arguments: arguments, Environment: config.Environment, Controller: controller,
+	}, nil
+}
+
+func serviceRoot(config serviceConfig) string {
+	if config.Root != "" {
+		return config.Root
+	}
+	if root := containerRoot(config.Home); config.Platform == "linux" && root != "" {
+		return root
+	}
+	return "/"
+}

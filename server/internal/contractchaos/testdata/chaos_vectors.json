@@ -1,0 +1,111 @@
+{
+  "version": 1,
+  "schema": "paperboat.tunnel/v1",
+  "cases": [
+    {
+      "id": "resources-config-snapshot-truncated",
+      "family": "resources",
+      "fixture_case": "tunnel-config-snapshot-wire-vocabulary",
+      "operation": "truncate",
+      "expected": "decode_rejected"
+    },
+    {
+      "id": "resources-config-snapshot-corrupt",
+      "family": "resources",
+      "fixture_case": "tunnel-config-snapshot-wire-vocabulary",
+      "operation": "corrupt",
+      "expected": "schema_rejected"
+    },
+    {
+      "id": "private-access-snapshot-truncated",
+      "family": "private_access",
+      "fixture_case": "complete-accessor-carrier-snapshot",
+      "operation": "truncate",
+      "expected": "decode_rejected"
+    },
+    {
+      "id": "private-access-snapshot-corrupt",
+      "family": "private_access",
+      "fixture_case": "complete-accessor-carrier-snapshot",
+      "operation": "corrupt",
+      "expected": "schema_rejected"
+    },
+    {
+      "id": "resources-duplicate-json-key",
+      "family": "resources",
+      "fixture_case": "tunnel-durable-stable-identity",
+      "operation": "duplicate_key",
+      "expected": "duplicate_key_rejected"
+    },
+    {
+      "id": "private-access-duplicate-json-key",
+      "family": "private_access",
+      "fixture_case": "allow-temporary-tunnel-access",
+      "operation": "duplicate_key",
+      "expected": "duplicate_key_rejected"
+    },
+    {
+      "id": "resources-mixed-version",
+      "family": "resources",
+      "fixture_case": "tunnel-durable-stable-identity",
+      "operation": "mixed_version",
+      "expected": "schema_rejected"
+    },
+    {
+      "id": "private-access-mixed-version",
+      "family": "private_access",
+      "fixture_case": "allow-temporary-tunnel-access",
+      "operation": "mixed_version",
+      "expected": "schema_rejected"
+    },
+    {
+      "id": "resources-domains-over-limit",
+      "family": "resources",
+      "fixture_case": "temporary-tunnel-session-owned",
+      "operation": "over_limit_domains",
+      "expected": "schema_rejected"
+    },
+    {
+      "id": "resources-safe-metadata-over-limit",
+      "family": "resources",
+      "fixture_case": "event-resumable-safe",
+      "operation": "over_limit_metadata",
+      "expected": "schema_rejected"
+    },
+    {
+      "id": "private-access-admissions-over-limit",
+      "family": "private_access",
+      "fixture_case": "complete-accessor-carrier-snapshot",
+      "operation": "over_limit_admissions",
+      "expected": "schema_rejected"
+    },
+    {
+      "id": "resources-generation-replay-stale",
+      "family": "resources",
+      "fixture_case": "tunnel-durable-stable-identity",
+      "operation": "replay_stale_generation",
+      "expected": "ledger_rejected"
+    },
+    {
+      "id": "private-access-generation-replay-stale",
+      "family": "private_access",
+      "fixture_case": "complete-accessor-carrier-snapshot",
+      "operation": "replay_stale_generation",
+      "expected": "ledger_rejected"
+    },
+    {
+      "id": "resources-secret-rejected",
+      "family": "resources",
+      "fixture_case": "log-entry-resumable-redacted",
+      "operation": "secret",
+      "expected": "schema_rejected"
+    },
+    {
+      "id": "private-access-secret-rejected",
+      "family": "private_access",
+      "fixture_case": "allow-temporary-tunnel-access",
+      "operation": "secret",
+      "expected": "schema_rejected"
+    }
+  ]
+}

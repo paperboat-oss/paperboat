@@ -1,0 +1,40 @@
+//go:build linux || darwin
+
+package hostinstall
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/installsource"
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/statedir"
+)
+
+// An install that cannot copy pb (disk full) changes nothing: no unit, record, state directory or
+// folder, and the service manager is never called.
+func TestInstallRefusedForDiskSpaceChangesNothingAndStopsThere(t *testing.T) {
+	h, commands := testHost(t, "linux")
+	top := filepath.Join(filepath.Dir(filepath.Dir(h.binary)), "opt")
+	h.binary = filepath.Join(top, "paperboat", "bin", "pb")
+	h.copyExecutable = func(string, int, installsource.Source, string) error {
+		return fmt.Errorf("writing the supplied pb: %w", syscall.ENOSPC)
+	}
+	request := ServiceRequest{Executable: sourceBinary(t), ControlURL: "https://pprbt.example", Source: installsource.Source{Version: "1"}}
+	err := h.install(context.Background(), request, loginAccount, nil)
+	if !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("install on a full disk = %v, want ENOSPC", err)
+	}
+	if len(*commands) != 0 {
+		t.Fatalf("a refused install went on to the service manager: %q", *commands)
+	}
+	for _, path := range []string{top, h.unitPath, statedir.InstallFile(), statedir.Base(), statedir.RunDir()} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s left after a refused install: %v", path, err)
+		}
+	}
+}

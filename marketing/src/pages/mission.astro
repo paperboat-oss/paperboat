@@ -1,0 +1,178 @@
+---
+/**
+ * The mission: remote machines as simple as the one in front of you, without a TUN device, and as
+ * close to what a TUN device gives you as userspace allows. Claims about TUN clients and userspace
+ * limits cite neutral platform docs (kernel, Android, Docker), never a competitor's. Paperboat's side is what ships today; what comes next
+ * says what it does for the user, never how.
+ */
+import "../styles/front.css"
+import Page from "../layouts/Page.astro"
+import Cells from "../components/front/Cells.astro"
+import Facts from "../components/front/Facts.astro"
+import Part from "../components/front/Part.astro"
+import Words from "../components/front/Words.astro"
+import NightEnd from "../components/NightEnd.astro"
+import { breadcrumbSchema } from "../schema"
+
+const sources = {
+  tuntap: "https://docs.kernel.org/networking/tuntap.html",
+  docker: "https://docs.docker.com/engine/containers/run/",
+}
+
+// What a network adapter costs, each with the page that says so.
+const costs = [
+  {
+    title: "It lives in the kernel",
+    body: "A TUN device is a kernel network interface. It takes a driver on Windows and an approved system extension on macOS, and it becomes part of every route on the machine.",
+    source: sources.tuntap,
+  },
+  {
+    title: "It clashes with other VPNs",
+    body: "Company VPNs that take over all traffic and address ranges that overlap both get in the way of a second adapter.",
+  },
+  {
+    title: "Agent sandboxes rarely allow it",
+    body: "Sandboxes for AI agents, containers and CI jobs rarely get NET_ADMIN or /dev/net/tun, and a TUN device needs both. Tailscale and NetBird have a mode without one, where each program has to use a proxy to reach your other machines.",
+    source: sources.docker,
+  },
+]
+
+// One row per thing a network can give you. `tun` and `space` are what the two approaches allow;
+// `us` is what Paperboat does today.
+const rows: { what: string; tun: string; space: string; us: string; source?: string }[] = [
+  {
+    what: "Reach a TCP port",
+    tun: "Yes",
+    space: "Yes",
+    us: "By name, or by address",
+  },
+  {
+    what: "Open a web app by name",
+    tun: "Yes, with the VPN's DNS",
+    space: "Yes",
+    us: "Yes, with HTTPS",
+  },
+  {
+    what: "SSH, rsync, VS Code",
+    tun: "Yes",
+    space: "Yes",
+    us: "Yes, no keys to copy",
+  },
+  {
+    what: "Run in a container",
+    tun: "Only with extra rights",
+    space: "Often by proxy",
+    us: "Yes, like anywhere else",
+    source: sources.docker,
+  },
+  {
+    what: "Run next to a company VPN",
+    tun: "Often conflicts",
+    space: "Yes",
+    us: "Yes",
+  },
+  {
+    what: "Reach a whole LAN",
+    tun: "Yes",
+    space: "Yes",
+    us: "Yes, by name",
+  },
+  {
+    what: "Browse through a machine",
+    tun: "Yes, from every app",
+    space: "Apps that use a proxy",
+    us: "The same; all on Android",
+  },
+  {
+    what: "UDP",
+    tun: "Yes",
+    space: "Yes",
+    us: "Yes",
+  },
+  { what: "Ping", tun: "Yes", space: "No", us: "No" },
+  { what: "SCTP, GRE and others", tun: "Yes", space: "No", us: "No" },
+  { what: "Be reached from outside", tun: "Yes", space: "No", us: "With a tunnel" },
+]
+
+// What is being built next. Each says what it does for the user, not how.
+const next = [
+  { title: "SDK", body: "Use your machines from your own code." },
+  { title: "Screen sharing and access", body: "See and use the screen of a machine that isn't in front of you." },
+  { title: "MCP gateway", body: "One place your AI agents go to for the tools you give them." },
+]
+const sourced = ({ body, source }: { body: string; source?: string }) =>
+  source ? `${body} <a class="source" href="${source}" target="_blank" rel="noopener">Source</a>` : body
+const able = rows.map((row) => [row.what, row.tun, sourced({ body: row.space, source: row.source }), row.us])
+---
+
+<Page
+  title="Our mission | Paperboat"
+  description="Remote machines as simple as the one in front of you, with no VPN adapter, and as close to one as userspace allows."
+  schema={[breadcrumbSchema(Astro.site, [["Mission", "/mission/"]])]}
+>
+  <div class="front">
+    <section class="top">
+      <div class="sheet">
+        <div class="page-head">
+          <div>
+            <h1>Every machine as simple as the one in front of you</h1>
+            <p class="lead">
+              Without a network adapter, and as close to what one can do as a program without one can get.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <Words id="why-title" title="Instead of a VPN, or next to one">
+      <p>
+        To reach your own machines you don't need a VPN any more. And Paperboat does what a VPN was never meant to do:
+        terminals keep running when the connection drops, SSH works without copying keys, every port gets a private
+        address, and each new machine is set up like the last.
+      </p>
+      <p>
+        A VPN gives each device a virtual network card and sends packets through it. It is the most complete way to
+        connect machines, and it has a price.
+      </p>
+    </Words>
+
+    <Part id="costs-title" title="What an adapter costs" dark>
+      <Cells items={costs.map((item) => [item.title, sourced(item)] as const)} />
+    </Part>
+
+    <Words id="program-title" title="So it is a program like any other">
+      <p>
+        It installs next to your VPN and leaves your routes alone. It runs in containers, CI jobs and sandboxes for
+        agents, and behind a company proxy it uses the system's proxy settings.
+      </p>
+      <p>
+        You don't have to use our servers either: <a href="/features/self-hosting/">all of Paperboat</a> is yours to
+        run.
+      </p>
+    </Words>
+
+    <Part
+      id="limits-title"
+      title="How close we get"
+      lead="A program without an adapter can't see raw packets. Here is what that means, line by line."
+    >
+      <Facts
+        heads={["", "With a network adapter", "Without one", "Paperboat"]}
+        rows={able}
+        label="What works with a network adapter, without one, and with Paperboat"
+      />
+    </Part>
+
+    <Part id="next-title" title="Coming soon">
+      <Cells items={next.map((item) => [item.title, item.body] as const)} />
+    </Part>
+
+    <Words id="line-title" title="What we won't do">
+      <p>
+        We won't add an adapter to close the last gaps. If you need ping between machines, protocols other than TCP and
+        UDP, or every program routed on a computer, use a VPN client. Paperboat works next to it.
+      </p>
+    </Words>
+  </div>
+  <NightEnd />
+</Page>

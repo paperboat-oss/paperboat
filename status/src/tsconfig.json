@@ -1,0 +1,9 @@
+// The page's scripts: the browser's types instead of the Worker's.
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": []
+  },
+  "include": ["scripts", "../lib/uptime.ts", "../lib/decide.ts"]
+}

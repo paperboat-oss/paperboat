@@ -1,0 +1,415 @@
+// Package usage meters the bytes the edge forwards and reports them to the control plane. Counters
+// keep absolute totals per usage key, the Meter turns them into signed reports, and the Queue holds
+// undelivered reports within fixed limits, coalescing to the latest snapshot per key. Reports the
+// control plane refuses for good move to a bounded dead-letter list. Usage never ends a stream:
+// past a workspace's fair-use amount the edge slows it (edgehttp.Throttles).
+package usage
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"sort"
+	"sync"
+	"time"
+)
+
+var ErrQueueFull = errors.New("usage report queue is full")
+
+func NewCounterEpoch() (string, error) {
+	var value [24]byte
+	if _, err := rand.Read(value[:]); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(value[:]), nil
+}
+
+type Key struct {
+	Authority   string `json:"authority_id"`
+	Node        string `json:"edge_node_id"`
+	Epoch       string `json:"counter_epoch"`
+	Environment string `json:"environment_id"`
+	Route       string `json:"route_id"`
+	Direction   string `json:"direction"`
+	Revision    uint64 `json:"route_revision"`
+}
+
+// Revision is report metadata, not part of the server's absolute counter identity.
+func (k Key) counterIdentity() Key { k.Revision = 0; return k }
+
+type Counters struct {
+	mu     sync.Mutex
+	values map[Key]CounterRecord
+}
+
+type CounterRecord struct {
+	ObservedAt time.Time `json:"observed_at"`
+	Key        Key       `json:"key"`
+	Bytes      uint64    `json:"bytes"`
+}
+
+func NewCounters() *Counters { return &Counters{} }
+
+func (c *Counters) update(k Key, bytes uint64, add bool, at time.Time) (uint64, uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.values == nil {
+		c.values = make(map[Key]CounterRecord)
+	}
+	identity := k.counterIdentity()
+	record := c.values[identity]
+	previous := record.Bytes
+	if record.Key.Revision <= k.Revision {
+		record.Key = k
+	}
+	if add {
+		if bytes > ^uint64(0)-record.Bytes {
+			record.Bytes = ^uint64(0)
+		} else {
+			record.Bytes += bytes
+		}
+	} else if bytes > record.Bytes {
+		record.Bytes = bytes
+	}
+	record.ObservedAt = at.UTC()
+	c.values[identity] = record
+	return record.Bytes, record.Bytes - previous
+}
+
+// Add records bytes across all revisions, including late bytes from old streams.
+func (c *Counters) Add(k Key, bytes uint64) uint64 {
+	total, _ := c.update(k, bytes, true, time.Now())
+	return total
+}
+func (c *Counters) Observe(k Key, absolute uint64) uint64 {
+	total, _ := c.update(k, absolute, false, time.Now())
+	return total
+}
+func (c *Counters) Reconcile(k Key, absolute uint64) uint64 {
+	_, delta := c.update(k, absolute, false, time.Now())
+	return delta
+}
+func (c *Counters) Get(k Key) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.values[k.counterIdentity()].Bytes
+}
+func (c *Counters) Snapshot() []CounterRecord {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	result := make([]CounterRecord, 0, len(c.values))
+	for _, record := range c.values {
+		result = append(result, record)
+	}
+	return result
+}
+
+// unreported returns the counters with at least least bytes more than reported holds for them.
+func (c *Counters) unreported(reported map[Key]uint64, least uint64) []CounterRecord {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var result []CounterRecord
+	for k, record := range c.values {
+		if last := reported[k]; record.Bytes > last && record.Bytes-last >= least {
+			result = append(result, record)
+		}
+	}
+	return result
+}
+
+type Report struct {
+	OperationID string
+	Key         Key
+	Bytes       uint64
+	Interval    [2]time.Time
+	Payload     []byte
+}
+
+type Queue struct {
+	mu         sync.Mutex
+	maxReports int
+	maxBytes   int
+	bytes      int
+	pending    map[string]Report
+	order      []string
+	dead       []DeadLetter
+	refused    uint64
+	changes    uint64
+}
+
+// QueueMark tells two contents of a queue apart: Changes grows with every report that entered or left.
+type QueueMark struct {
+	Changes uint64
+	Reports int
+	Refused uint64
+}
+
+func (q *Queue) Mark() QueueMark {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return QueueMark{Changes: q.changes, Reports: len(q.pending), Refused: q.refused}
+}
+
+type QueueState struct {
+	Reports     []Report     `json:"reports"`
+	DeadLetters []DeadLetter `json:"dead_letters,omitempty"`
+	Refused     uint64       `json:"refused,omitempty"`
+}
+
+type QueueStats struct {
+	Reports    int
+	Bytes      int
+	MaxReports int
+	MaxBytes   int
+	OldestAt   time.Time
+	// DeadLetters are the refused reports still kept; Refused counts every refusal since the counters began.
+	DeadLetters int
+	Refused     uint64
+}
+
+func NewQueue(maxReports, maxBytes int) (*Queue, error) {
+	if maxReports < 1 || maxBytes < 1 {
+		return nil, ErrQueueFull
+	}
+	return &Queue{maxReports: maxReports, maxBytes: maxBytes, pending: make(map[string]Report)}, nil
+}
+
+func (q *Queue) Enqueue(report Report) error {
+	if report.OperationID == "" || len(report.Payload) == 0 || len(report.Payload) > q.maxBytes {
+		return ErrQueueFull
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if existing, ok := q.pending[report.OperationID]; ok {
+		if existing.Key == report.Key && existing.Bytes == report.Bytes && string(existing.Payload) == string(report.Payload) {
+			return nil
+		}
+		return ErrQueueFull
+	}
+	if len(q.pending) >= q.maxReports || q.bytes > q.maxBytes-len(report.Payload) {
+		return ErrQueueFull
+	}
+	report.Payload = append([]byte(nil), report.Payload...)
+	q.pending[report.OperationID] = report
+	q.changes++
+	q.order = append(q.order, report.OperationID)
+	q.bytes += len(report.Payload)
+	return nil
+}
+
+// EnqueueLatest coalesces one absolute snapshot per usage key. A newer
+// absolute replaces the pending report without growing the bounded queue.
+func (q *Queue) EnqueueLatest(report Report) error {
+	if report.OperationID == "" || len(report.Payload) == 0 || len(report.Payload) > q.maxBytes {
+		return ErrQueueFull
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for id, current := range q.pending {
+		if current.Key.counterIdentity() != report.Key.counterIdentity() {
+			continue
+		}
+		if report.Bytes <= current.Bytes {
+			return nil
+		}
+		baseBytes := q.bytes - len(current.Payload)
+		if baseBytes < 0 || baseBytes > q.maxBytes-len(report.Payload) {
+			return ErrQueueFull
+		}
+		newBytes := baseBytes + len(report.Payload)
+		delete(q.pending, id)
+		report.Payload = append([]byte(nil), report.Payload...)
+		q.pending[report.OperationID] = report
+		q.changes++
+		q.bytes = newBytes
+		for index, ordered := range q.order {
+			if ordered == id {
+				q.order[index] = report.OperationID
+				break
+			}
+		}
+		return nil
+	}
+	if len(q.pending) >= q.maxReports || q.bytes > q.maxBytes-len(report.Payload) {
+		return ErrQueueFull
+	}
+	report.Payload = append([]byte(nil), report.Payload...)
+	q.pending[report.OperationID] = report
+	q.changes++
+	q.order = append(q.order, report.OperationID)
+	q.bytes += len(report.Payload)
+	return nil
+}
+
+func (q *Queue) Next() (Report, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, id := range q.order {
+		if report, ok := q.pending[id]; ok {
+			report.Payload = append([]byte(nil), report.Payload...)
+			return report, true
+		}
+	}
+	return Report{}, false
+}
+
+func (q *Queue) Ack(operationID string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	_, ok := q.remove(operationID)
+	return ok
+}
+
+// remove takes one report out of the queue; the caller holds q.mu.
+func (q *Queue) remove(operationID string) (Report, bool) {
+	report, ok := q.pending[operationID]
+	if !ok {
+		return Report{}, false
+	}
+	delete(q.pending, operationID)
+	q.changes++
+	for index, id := range q.order {
+		if id == operationID {
+			copy(q.order[index:], q.order[index+1:])
+			q.order[len(q.order)-1] = ""
+			q.order = q.order[:len(q.order)-1]
+			break
+		}
+	}
+	q.bytes -= len(report.Payload)
+	return report, true
+}
+
+func (q *Queue) Len() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.pending)
+}
+
+func (q *Queue) Stats() QueueStats {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	stats := QueueStats{Reports: len(q.pending), Bytes: q.bytes, MaxReports: q.maxReports, MaxBytes: q.maxBytes, DeadLetters: len(q.dead), Refused: q.refused}
+	for _, id := range q.order {
+		report, ok := q.pending[id]
+		if !ok {
+			continue
+		}
+		at := report.Interval[0]
+		if at.IsZero() {
+			at = report.Interval[1]
+		}
+		if stats.OldestAt.IsZero() || !at.IsZero() && at.Before(stats.OldestAt) {
+			stats.OldestAt = at
+		}
+	}
+	return stats
+}
+
+func (q *Queue) HasKey(key Key) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, report := range q.pending {
+		if report.Key.counterIdentity() == key.counterIdentity() {
+			return true
+		}
+	}
+	return false
+}
+
+// pendingKeys is the set of counters that still have an undelivered report.
+func (q *Queue) pendingKeys() map[Key]struct{} {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	keys := make(map[Key]struct{}, len(q.pending))
+	for _, report := range q.pending {
+		keys[report.Key.counterIdentity()] = struct{}{}
+	}
+	return keys
+}
+
+func (q *Queue) Snapshot() QueueState {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	state := QueueState{Reports: make([]Report, 0, len(q.pending)), DeadLetters: append([]DeadLetter(nil), q.dead...), Refused: q.refused}
+	for _, id := range q.order {
+		if report, ok := q.pending[id]; ok {
+			report.Payload = append([]byte(nil), report.Payload...)
+			state.Reports = append(state.Reports, report)
+		}
+	}
+	return state
+}
+
+func RestoreQueue(state QueueState, maxReports, maxBytes int) (*Queue, error) {
+	queue, err := NewQueue(maxReports, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	for _, report := range state.Reports {
+		if err := queue.Enqueue(report); err != nil {
+			return nil, err
+		}
+	}
+	if len(state.DeadLetters) > MaxDeadLetters {
+		state.DeadLetters = state.DeadLetters[len(state.DeadLetters)-MaxDeadLetters:]
+	}
+	queue.dead, queue.refused = append([]DeadLetter(nil), state.DeadLetters...), state.Refused
+	return queue, nil
+}
+
+func (c *Counters) pruneDelivered(now time.Time, q *Queue, reported map[Key]uint64) []Key {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var removed []Key
+	for k, r := range c.values {
+		if !r.ObservedAt.IsZero() && now.Sub(r.ObservedAt) > DeliveryWindow && reported[k] >= r.Bytes && !q.HasKey(k) {
+			delete(c.values, k)
+			removed = append(removed, k)
+		}
+	}
+	return removed
+}
+func (c *Counters) len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.values)
+}
+
+// evictDelivered removes the oldest counters whose latest value is already delivered (reported
+// and not pending) until at most target remain, and returns the evicted keys.
+func (c *Counters) evictDelivered(target int, reported map[Key]uint64, pending map[Key]struct{}) []Key {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var delivered []CounterRecord
+	for k, r := range c.values {
+		if _, queued := pending[k]; !queued && reported[k] >= r.Bytes {
+			delivered = append(delivered, r)
+		}
+	}
+	sort.Slice(delivered, func(i, j int) bool { return delivered[i].ObservedAt.Before(delivered[j].ObservedAt) })
+	var removed []Key
+	for _, r := range delivered {
+		if len(c.values) <= target {
+			break
+		}
+		k := r.Key.counterIdentity()
+		delete(c.values, k)
+		removed = append(removed, k)
+	}
+	return removed
+}
+
+func (c *Counters) canAdd(keys []Key, limit int) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	count := len(c.values)
+	for _, k := range keys {
+		if _, ok := c.values[k.counterIdentity()]; !ok {
+			count++
+		}
+	}
+	return count <= limit
+}
+
+func (c *Counters) addAt(k Key, n uint64, at time.Time) { c.update(k, n, true, at) }

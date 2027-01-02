@@ -1,0 +1,271 @@
+package usermachines
+
+import (
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/paperboat-oss/paperboat/server/internal/config"
+	"github.com/paperboat-oss/paperboat/server/internal/db"
+	"github.com/paperboat-oss/paperboat/server/internal/db/dbsqlc"
+)
+
+func TestExactNoRowsDoesNotMaskJoinedStorageFailure(t *testing.T) {
+	for _, err := range []error{sql.ErrNoRows, pgx.ErrNoRows} {
+		if !exactNoRows(err) {
+			t.Errorf("exact no-row sentinel %T was not recognized", err)
+		}
+	}
+	if exactNoRows(errors.Join(pgx.ErrNoRows, errors.New("rollback failed"))) {
+		t.Fatal("joined no-row and rollback failure was classified as an expected missing resource")
+	}
+}
+
+func TestMintMachineControlPreservesStorageFailure(t *testing.T) {
+	store, err := db.Open(config.Database{Driver: "pgx", DSN: "postgres://paperboat:paperboat@127.0.0.1:1/paperboat_test?sslmode=disable"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	service := New(store, nil, Policy{}, nil)
+	_, err = service.mintMachineControl(context.Background(), dbsqlc.UserMachine{ID: "machine_fault_01", InstallationGeneration: 1}, "operation_fault_01")
+	if err == nil || errors.Is(err, ErrMachineControlInvalid) {
+		t.Fatalf("mint failure=%v; want original storage failure, not rejected proof", err)
+	}
+}
+
+func TestProvisionApprovedMachineRequiresCanonicalHelperGrant(t *testing.T) {
+	service := &Service{encryptionKey: "configured"}
+	err := service.provisionApprovedUserMachine(context.Background(), "usr_1", "pair_1", UserMachine{ID: "um_1", EnvironmentID: "env_1", Platform: "linux", Architecture: "amd64"})
+	if !errors.Is(err, ErrProvisioningUnavailable) {
+		t.Fatalf("provision error = %v, want ErrProvisioningUnavailable", err)
+	}
+}
+
+func TestEnrollmentStartJSONIncludesBootstrapTokenForOneShotSetup(t *testing.T) {
+	value := EnrollmentStart{
+		Enrollment:       Enrollment{ID: "ume_1"},
+		BootstrapToken:   "super-secret-bootstrap-token",
+		BootstrapCommand: "install-paperboat",
+	}
+	body, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(body)
+	if !strings.Contains(text, value.BootstrapToken) {
+		t.Fatalf("enrollment response omitted one-shot bootstrap token: %s", text)
+	}
+}
+
+func TestRandomEnrollmentTokenMatchesInstallerContract(t *testing.T) {
+	token, err := randomEnrollmentToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(token) != enrollmentTokenLength {
+		t.Fatalf("token length = %d, want %d", len(token), enrollmentTokenLength)
+	}
+}
+
+func TestEnvironmentInjectionRemainsInInternalServiceComposition(t *testing.T) {
+	capabilities := defaultConfiguredCapabilities()
+	for _, name := range []string{"file_receive", "tunnel_host", "terminal_host", "session_host", "ssh_host", "environment_injection"} {
+		if !slices.Contains(capabilities, name) {
+			t.Fatalf("missing default %s", name)
+		}
+	}
+	if slices.Contains(capabilities, "peer_relay") {
+		t.Fatal("peer relay enabled by default")
+	}
+
+	resolved := mapCapabilities([]string{"environment_injection"}, []string{"environment_injection"})
+	if !resolved.EnvironmentInjection.Configured || !resolved.EnvironmentInjection.Observed {
+		t.Fatalf("resolved environment capability = %+v", resolved.EnvironmentInjection)
+	}
+	encoded, err := json.Marshal(resolved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), `"environment_injection":{"configured":true,"observed":true}`) {
+		t.Fatalf("machine capability JSON omitted environment management: %s", encoded)
+	}
+}
+
+func TestEnrollmentTokenIsOneKindWithNoPlatformMarker(t *testing.T) {
+	seen := map[byte]bool{}
+	for i := 0; i < 400; i++ {
+		token, err := randomEnrollmentToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !validEnrollmentToken(token) {
+			t.Fatalf("minted token %q is not valid", token)
+		}
+		seen[token[0]] = true
+	}
+	// Every character of the 36-letter alphabet is random, the first included: both old parity halves occur.
+	even, odd := false, false
+	for c := range seen {
+		if (c >= '0' && c <= '9' && (c-'0')%2 == 0) || (c >= 'A' && c <= 'Z' && (c-'A'+1)%2 == 0) {
+			even = true
+		} else {
+			odd = true
+		}
+	}
+	if !even || !odd {
+		t.Fatalf("first characters %v carry a pattern", seen)
+	}
+}
+
+func TestEnrollmentTokenChangeChangesTheCredentialHash(t *testing.T) {
+	token, err := randomEnrollmentToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, position := range []int{0, len(token) - 1} {
+		changed := []byte(token)
+		changed[position] = map[bool]byte{true: '0', false: '1'}[changed[position] != '0']
+		if enrollmentTokenHash(token) == enrollmentTokenHash(string(changed)) {
+			t.Fatalf("changing character %d kept the credential hash", position)
+		}
+	}
+}
+
+func TestCanonicalWorkspaceRootIsPlatformAware(t *testing.T) {
+	tests := []struct {
+		platform string
+		root     string
+		want     string
+		valid    bool
+	}{
+		{platform: "linux", root: "/home/sailor", want: "/home/sailor", valid: true},
+		{platform: "windows", root: `C:\Users\tester`, want: `C:\Users\tester`, valid: true},
+		{platform: "windows", root: `\\server\share\workspace`, want: `\\server\share\workspace`, valid: true},
+		{platform: "windows", root: `C:\Users\..\Windows`, valid: false},
+		{platform: "windows", root: `\Users\tester`, valid: false},
+	}
+	for _, test := range tests {
+		got, valid := canonicalWorkspaceRoot(test.platform, test.root)
+		if got != test.want || valid != test.valid {
+			t.Errorf("canonicalWorkspaceRoot(%q, %q) = %q, %v; want %q, %v", test.platform, test.root, got, valid, test.want, test.valid)
+		}
+	}
+}
+
+func TestNewDefaultsUserMachineOfflineTimeout(t *testing.T) {
+	service := New(nil, nil, Policy{}, nil)
+	if service.policy.OfflineAfter != 90*time.Second {
+		t.Fatalf("offline timeout = %s", service.policy.OfflineAfter)
+	}
+}
+
+func TestMachineArchitectureIsExactAndPortable(t *testing.T) {
+	for _, value := range []string{"amd64", "AMD64", " arm64 "} {
+		if !validMachineArchitecture(value) {
+			t.Fatalf("architecture %q was rejected", value)
+		}
+	}
+	for _, value := range []string{"", "x86", "aarch64", "armv7", "amd64/x"} {
+		if validMachineArchitecture(value) {
+			t.Fatalf("architecture %q was accepted", value)
+		}
+	}
+}
+
+func TestSetupAndPairingRejectDarwinAMD64BeforePersistence(t *testing.T) {
+	publicIdentityKey := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	service := New(nil, nil, Policy{AllowedPlatforms: []string{"darwin"}, PairingLifetime: time.Minute}, nil)
+	setup := SetupInput{Alias: "intel-mac", Platform: "darwin", Architecture: "amd64", WorkspaceRoot: "/Users/paperboat", PublicIdentityKey: publicIdentityKey}
+	if _, err := service.Setup(t.Context(), "usr_1", setup); !errors.Is(err, ErrInvalidSetup) {
+		t.Fatalf("darwin amd64 setup error = %v", err)
+	}
+	pairing := PairingInput{Verifier: "verifier", Alias: "intel-mac", Platform: "darwin", Architecture: "amd64", WorkspaceRoot: "/Users/paperboat", PublicIdentityKey: publicIdentityKey}
+	if err := service.validatePairing(pairing); !errors.Is(err, ErrPairingPlatformUnsupported) {
+		t.Fatalf("darwin amd64 pairing error = %v", err)
+	}
+}
+
+// Windows machines pair although the release pipeline publishes no Windows asset.
+func TestPairingAcceptsWindowsIndependentOfReleaseMatrix(t *testing.T) {
+	publicIdentityKey := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	service := New(nil, nil, Policy{AllowedPlatforms: []string{"darwin", "linux", "windows"}, PairingLifetime: time.Minute}, nil)
+	for _, architecture := range []string{"amd64", "arm64"} {
+		pairing := PairingInput{Verifier: "verifier", Alias: "win", Platform: "windows", Architecture: architecture, WorkspaceRoot: `C:\Users\Paperboat`, PublicIdentityKey: publicIdentityKey}
+		if err := service.validatePairing(pairing); err != nil {
+			t.Fatalf("windows %s pairing error = %v", architecture, err)
+		}
+	}
+	pairing := PairingInput{Verifier: "verifier", Alias: "win", Platform: "windows", Architecture: "386", WorkspaceRoot: `C:\Users\Paperboat`, PublicIdentityKey: publicIdentityKey}
+	if err := service.validatePairing(pairing); err == nil {
+		t.Fatal("windows 386 pairing was accepted")
+	}
+}
+
+func TestPairingJSONUsesConnectorFieldNames(t *testing.T) {
+	encoded, err := json.Marshal(Pairing{ID: "ump_1", UserCode: "ABCD1234", ExpiresAt: time.Unix(0, 0).UTC()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := string(encoded)
+	for _, field := range []string{"\"user_code\"", "\"expires_at\""} {
+		if !strings.Contains(value, field) {
+			t.Fatalf("pairing response missing %s: %s", field, value)
+		}
+	}
+}
+
+func TestMachineJSONUsesDashboardFieldNames(t *testing.T) {
+	encoded, err := json.Marshal(UserMachine{ID: "um_1", EnvironmentID: "env_1", Alias: "test-mac", SeatState: "occupied", RuntimeVersions: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := string(encoded)
+	for _, field := range []string{"\"id\"", "\"environment_id\"", "\"alias\"", "\"seat_state\"", "\"runtime_versions\""} {
+		if !strings.Contains(value, field) {
+			t.Fatalf("machine response missing %s: %s", field, value)
+		}
+	}
+}
+
+func TestTerminalSessionExpiryUsesConfirmedCloseTime(t *testing.T) {
+	if got := terminalSessionExpiresAt("running", sql.NullTime{}); got != nil {
+		t.Fatalf("open session expiry = %v, want nil", got)
+	}
+	closedAt := time.Date(2026, time.September, 1, 12, 30, 0, 0, time.FixedZone("test", 5*60*60+30*60))
+	closedAtValue := sql.NullTime{Time: closedAt, Valid: true}
+	if got := terminalSessionExpiresAt("running", closedAtValue); got != nil {
+		t.Fatalf("running session with stale close timestamp expiry = %v, want nil", got)
+	}
+	got := terminalSessionExpiresAt("closed", closedAtValue)
+	want := closedAt.UTC().Add(30 * 24 * time.Hour)
+	if got == nil || !got.Equal(want) {
+		t.Fatalf("closed session expiry = %v, want %v", got, want)
+	}
+	reservedDefault := mapTerminalSession(dbsqlc.UserMachineTerminalSession{IsDefault: true, RuntimeState: "closed", ClosedAt: closedAtValue})
+	if reservedDefault.ExpiresAt != nil {
+		t.Fatalf("reserved default expiry = %v, want nil until a safe replacement flow exists", reservedDefault.ExpiresAt)
+	}
+}
+
+func TestMachineMetadataValidation(t *testing.T) {
+	for _, value := range []string{"", "Office", "office room", "api", "-office", strings.Repeat("a", 64)} {
+		if !invalidMachineAlias(value) {
+			t.Fatalf("invalid alias accepted: %q", value)
+		}
+	}
+	b, err := json.Marshal(UserMachine{Alias: "office"})
+	if err != nil || strings.Contains(string(b), "display_name") || strings.Contains(string(b), "description") {
+		t.Fatalf("machine metadata JSON: %s %v", b, err)
+	}
+}

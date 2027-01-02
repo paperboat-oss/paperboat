@@ -1,0 +1,73 @@
+package planlimits
+
+import (
+	"context"
+	"fmt"
+	"sync/atomic"
+	"time"
+
+	"github.com/paperboat-oss/paperboat/server/internal/config"
+	"github.com/paperboat-oss/paperboat/server/internal/ratelimit"
+)
+
+// SDKLimitError means no session or operation was created by this request.
+type SDKLimitError struct {
+	Kind       string
+	RetryAfter time.Duration
+}
+
+func (e *SDKLimitError) Error() string {
+	return fmt.Sprintf("API token %s limit reached", e.Kind)
+}
+
+type sdkRates struct{ sessions, descriptors *ratelimit.Limiter }
+
+var sdkRatePolicy atomic.Pointer[sdkRates]
+
+func init() { ConfigureSDKRates(config.Default().RateLimits) }
+
+func ConfigureSDKRates(c config.RateLimits) {
+	sdkRatePolicy.Store(&sdkRates{sessions: ratelimit.New(c.SDKSessionPerMinute, c.SDKSessionBurst, c.MaxClients), descriptors: ratelimit.New(c.SDKDescriptorPerMinute, c.SDKDescriptorBurst, c.MaxClients)})
+}
+
+// AllowSDKRequest uses the existing bounded buckets for both token and creator, before database work.
+func AllowSDKRequest(account, token, kind string) error {
+	rates := sdkRatePolicy.Load()
+	limiter := rates.descriptors
+	if kind == "sessions" {
+		limiter = rates.sessions
+	}
+	for _, key := range []string{"account:" + account, "token:" + token} {
+		if allowed, retry := limiter.Allow(key); !allowed {
+			return &SDKLimitError{Kind: kind, RetryAfter: retry}
+		}
+	}
+	return nil
+}
+
+// SDKRow is shared by pgx and database/sql transaction adapters.
+type SDKRow interface{ Scan(...any) error }
+
+// CheckSDKCount limits the operations of tokens and recipes that run at once. It serializes reservations with their
+// insert transaction. An operation holds its reservation while its admission is live (expires_at, minutes) until a
+// signed destination outcome or a revocation releases it early. Without the expiry bound, an operation no destination
+// ever ends (a terminal, a client that died before connecting) would hold its slot until the token was revoked.
+func CheckSDKCount(ctx context.Context, query func(context.Context, string, ...any) SDKRow, account, token string) error {
+	var locked any
+	if err := query(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,7311))`, "sdk:"+account+":operations").Scan(&locked); err != nil {
+		return err
+	}
+	limits := current.Load().limits.SDK
+	// token is an API token id or a recipe id.
+	var tokenCount, accountCount int
+	if err := query(ctx, `SELECT count(*) FILTER(WHERE coalesce(c.api_token_id,c.recipe_id)=$2),count(*) FROM paperboat.user_machine_access_sessions a
+ JOIN paperboat.cli_client_sessions c ON c.id=a.cli_client_session_id AND c.user_id=a.user_id
+ WHERE a.user_id=$1 AND a.state='active' AND a.revoked_at IS NULL AND a.expires_at>now() AND c.state='active' AND c.revoked_at IS NULL
+ AND (c.api_token_id IS NOT NULL OR c.recipe_id IS NOT NULL)`, account, token).Scan(&tokenCount, &accountCount); err != nil {
+		return err
+	}
+	if tokenCount >= limits.OperationsPerToken || accountCount >= limits.OperationsPerAccount {
+		return &SDKLimitError{Kind: "operations", RetryAfter: time.Second}
+	}
+	return nil
+}

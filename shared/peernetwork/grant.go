@@ -1,0 +1,111 @@
+package peernetwork
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/netip"
+	"time"
+
+	"github.com/paperboat-oss/paperboat/shared/base64url"
+	"github.com/paperboat-oss/paperboat/shared/clockleeway"
+	"github.com/paperboat-oss/paperboat/shared/connectorprotocol"
+	"github.com/paperboat-oss/paperboat/shared/relaylimits"
+)
+
+// The relay grant (relaygrant.go) is checked by one rule everywhere: the relay and CLI call RelayGrant.Check
+// after the signature, the mint before signing, so no side emits a value the other refuses.
+const (
+	// MaxClockSkew tolerates issuer clock drift without extending a signed expiry.
+	MaxClockSkew = clockleeway.Leeway
+	// MaxGrantParts is the parts of one grant (a credential): the shared snapshot byte bound over one part's bytes. No
+	// count caps memberships; their bytes are bounded.
+	MaxGrantParts = connectorprotocol.MaximumSnapshotBytes / MaxGrantBytes
+	// MaxGrantIDBytes bounds a grant's account and endpoint ids.
+	MaxGrantIDBytes = 256
+)
+
+// ErrInvalidDocument means a signed peer network document (a grant or a configuration) breaks the contract.
+var ErrInvalidDocument = errors.New("peer network document is invalid")
+
+func invalid(step string) error { return fmt.Errorf("%s: %w", step, ErrInvalidDocument) }
+
+// DecodeSigned decodes the claims of a signed document exactly: an unknown claim could be a restriction this
+// build does not understand, and trailing data is refused.
+func DecodeSigned(raw []byte, out any) error {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if err := d.Decode(out); err != nil {
+		return fmt.Errorf("decode claims: %w: %w", ErrInvalidDocument, err)
+	}
+	if d.Decode(new(json.RawMessage)) != io.EOF {
+		return invalid("trailing data")
+	}
+	return nil
+}
+
+// DropUnknownScopes removes the memberships whose kind or capability this build does not know, so they
+// authorize nothing here instead of failing the whole grant. Receivers call it before Check; the mint never
+// does, so the server cannot sign a scope no receiver of its build knows.
+func (g *RelayGrant) DropUnknownScopes() {
+	g.Memberships = knownScopes(g.Memberships)
+}
+
+func knownScopes(scopes []Scope) []Scope {
+	if scopes == nil {
+		return nil
+	}
+	out := make([]Scope, 0, len(scopes))
+	for _, s := range scopes {
+		if ValidScope(s.ResourceKind, s.Capability) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// Check applies every value rule of a grant that does not depend on who verifies it (which issuer, relay node and
+// process, or TLS certificate): the relay and the CLI call it after verifying the signature, the mint before
+// signing. Expiry against now is the caller's (relays answer an expired grant differently).
+func (g RelayGrant) Check(now time.Time) error {
+	fingerprint, fingerprintErr := hex.DecodeString(g.CertificateFingerprint)
+	switch {
+	case g.Version != RelayGrantVersion || g.Issuer == "" || g.Audience != RelayGrantAudience:
+		return invalid("grant issuer")
+	case g.IssuedAt > now.Add(MaxClockSkew).Unix() || g.ExpiresAt <= g.IssuedAt || g.ExpiresAt-g.IssuedAt > int64(relaylimits.MaxGrantLifetime/time.Second):
+		return invalid("grant lifetime")
+	case g.Generation == 0 || !boundedID(g.AccountID) || !boundedID(g.EndpointID) || g.NodeID == "" || g.NodeGeneration == 0 || g.ProcessEpoch == "":
+		return invalid("grant identity")
+	case fingerprintErr != nil || len(fingerprint) != 32 || hex.EncodeToString(fingerprint) != g.CertificateFingerprint || !ValidKey(g.QUICPublicKey):
+		return invalid("grant key encoding")
+	case !ValidWireGuardKey(g.WireGuardPublicKey) || g.DiscoPublicKey != "" && !ValidWireGuardKey(g.DiscoPublicKey):
+		return invalid("grant endpoint keys")
+	}
+	if len(g.Memberships) == 0 {
+		return nil
+	}
+	members := make(map[Scope]bool, len(g.Memberships))
+	for _, m := range g.Memberships {
+		if !ValidGrantScope(m) || members[m] {
+			return invalid("grant membership")
+		}
+		members[m] = true
+	}
+	return nil
+}
+
+func boundedID(s string) bool { return s != "" && len(s) <= MaxGrantIDBytes }
+
+// ValidKey reports whether s is a canonical unpadded base64url 32-byte public key that is not all zero (a
+// WireGuard, disco or QUIC key as the server encodes it).
+func ValidKey(s string) bool {
+	b, err := base64url.Decode(s)
+	return err == nil && len(b) == 32 && base64.RawURLEncoding.EncodeToString(b) == s && !bytes.Equal(b, make([]byte, 32))
+}
+
+// peerNetworkPrefix holds every virtual address of the peer network.
+var peerNetworkPrefix = netip.MustParsePrefix("fd7a:115c:a1e0::/48")

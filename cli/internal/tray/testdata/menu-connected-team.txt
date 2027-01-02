@@ -1,0 +1,45 @@
+[icon connected] Paperboat: Connected
+[switch on] Paperboat  (Connected)  <disconnect>
+----
+ana@example.test  >
+    Account Settings in Console  <account>
+    ----
+    Sign Out  <sign-out>
+Workspace: Acme  >
+    [ ] Personal  <workspace:personal>
+    [x] Acme  <workspace:acme>
+----
+This Machine: apple  <copy-machine>
+Machines (2 online)  >
+    harbor  >
+        Linux · Online · direct  (disabled)
+        ----
+        Open Terminal  <terminal:m_harbor>
+        Copy SSH Command  <copy-ssh:m_harbor>
+        Show in Console  <machine-page:m_harbor>
+    studio  >
+        macOS · Online · relayed (fra)  (disabled)
+        ----
+        Open Terminal  <terminal:m_studio>
+        Copy SSH Command  <copy-ssh:m_studio>
+        Show in Console  <machine-page:m_studio>
+    ----
+    Show in Console…  <machines>
+Exit Node: None  >
+    [x] None  <exit-node:>
+    ----
+    [ ] harbor  <exit-node:m_harbor>
+    [ ] studio  <exit-node:m_studio>
+    [ ] win-box (offline)  (disabled)
+----
+Settings  >
+    [x] Open at Login  <open-at-login>
+    [x] Update Automatically  <auto-update>
+    ----
+    Hide from Menu Bar  <hide>
+    Report a Problem…  <report>
+    ----
+    Paperboat 2026.12.17.0  (disabled)
+Open Console  <console>
+----
+Quit Paperboat  <quit>

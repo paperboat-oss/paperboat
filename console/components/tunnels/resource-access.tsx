@@ -1,0 +1,158 @@
+"use client"
+
+import { PlusIcon } from "@phosphor-icons/react"
+import { useMutation, useQueryClient } from "@tanstack/react-query"
+import { useState } from "react"
+import { meQuery, useApiQuery } from "@/lib/api"
+import { grantPermissions, memberNames, setResourceGrant, teamQuery, type Team } from "@/lib/teams"
+import { MemberPicker } from "@/components/member-picker"
+import { ConfirmAction } from "@/components/list-toolbar"
+import { ErrorMessage } from "@/components/error-reference"
+import { Button } from "@/components/button"
+import { DangerButton } from "@/components/danger-button"
+import { Checkbox } from "@/components/ui/checkbox"
+import { Dialog, DialogContent, DialogFooter, DialogTitle } from "@/components/dialog"
+import { Field, FieldTitle } from "@/components/ui/field"
+import { Skeleton } from "@/components/ui/skeleton"
+import { Label } from "@/components/label"
+
+/**
+ * Who in the team may open or manage this tunnel: one row per member with their permissions
+ * together, granted and revoked here by the team's owners and admins (the team page lists members and roles only).
+ */
+export function ResourceAccess({ id, team }: { id: string; team: string }) {
+  const queryClient = useQueryClient()
+  const data = useApiQuery(teamQuery(team)).data
+  const me = useApiQuery(meQuery).data
+  const [adding, setAdding] = useState(false)
+  const [revoking, setRevoking] = useState<string | null>(null)
+  if (!data) return <Skeleton className="my-3 h-12 w-full" />
+  const names = memberNames(data, me?.id)
+  const name = (account: string) => names.get(account) ?? account
+  const label = (permission: string) =>
+    grantPermissions.tunnel.find((entry) => entry.id === permission)?.label ?? permission
+  const rows = new Map<string, string[]>()
+  for (const grant of data.grants)
+    if (grant.active && grant.resource_kind === "tunnel" && grant.resource_id === id)
+      rows.set(grant.account_id, [...(rows.get(grant.account_id) ?? []), grant.permission])
+  const refresh = () => queryClient.invalidateQueries({ queryKey: teamQuery(team).queryKey })
+  return (
+    <div className="flex flex-col">
+      {[...rows].map(([account, permissions]) => (
+        <div key={account} className="flex min-h-12 items-center justify-between gap-4 border-b border-divider text-sm">
+          <div className="flex min-w-0 flex-col sm:flex-row sm:items-baseline sm:gap-4">
+            <span className="truncate">{name(account)}</span>
+            <span className="truncate text-muted-foreground">{permissions.map(label).join(", ")}</span>
+          </div>
+          <DangerButton onClick={() => setRevoking(account)}>Revoke</DangerButton>
+        </div>
+      ))}
+      <div className="flex items-center justify-between gap-4 py-3 text-sm text-muted-foreground">
+        {rows.size === 0 ? "No member has access yet." : <span />}
+        <Button variant="outline" size="lg" onClick={() => setAdding(true)}>
+          <PlusIcon data-icon="inline-start" />
+          Give access
+        </Button>
+      </div>
+      {adding && <GiveAccess id={id} team={data} names={names} onClose={() => setAdding(false)} onDone={refresh} />}
+      {revoking && (
+        <ConfirmAction
+          open
+          onOpenChange={(open) => !open && setRevoking(null)}
+          title={`Revoke ${name(revoking)}'s access?`}
+          description={`${name(revoking)} loses ${(rows.get(revoking) ?? []).map(label).join(", ").toLowerCase()} on this tunnel.`}
+          action="Revoke"
+          pending="Revoking…"
+          mutation={{
+            mutationFn: async () => {
+              for (const permission of rows.get(revoking) ?? [])
+                await setResourceGrant(data, { account: revoking, kind: "tunnel", resource: id, permission }, false)
+            },
+            onSuccess: refresh,
+          }}
+        />
+      )}
+    </div>
+  )
+}
+
+function GiveAccess({
+  id,
+  team,
+  names,
+  onClose,
+  onDone,
+}: {
+  id: string
+  team: Team
+  names: Map<string, string>
+  onClose: () => void
+  onDone: () => void
+}) {
+  const [account, setAccount] = useState("")
+  const [chosen, setChosen] = useState<string[]>([grantPermissions.tunnel[0].id])
+  const save = useMutation({
+    mutationFn: async () => {
+      for (const permission of chosen)
+        await setResourceGrant(team, { account, kind: "tunnel", resource: id, permission }, true)
+    },
+    onSuccess: () => {
+      onDone()
+      onClose()
+    },
+  })
+  return (
+    <Dialog open onOpenChange={(open) => !open && !save.isPending && onClose()}>
+      <DialogContent className="gap-4 sm:max-w-md">
+        <DialogTitle>Give access</DialogTitle>
+        <form
+          className="flex flex-col gap-4"
+          onSubmit={(event) => {
+            event.preventDefault()
+            if (account && chosen.length) save.mutate()
+          }}
+        >
+          <Field className="gap-1.5">
+            <FieldTitle>Member</FieldTitle>
+            <MemberPicker
+              team={team.team_id}
+              value={names.get(account) ?? account}
+              placeholder="Choose a member"
+              name={(member) => names.get(member.account_id) ?? member.account_id}
+              chosen={(member) => member.account_id === account}
+              onPick={(member) => setAccount(member.account_id)}
+            />
+          </Field>
+          <ul className="flex flex-col gap-2.5">
+            {grantPermissions.tunnel.map((entry) => (
+              <li key={entry.id}>
+                <Label className="flex cursor-pointer items-center gap-2.5 text-sm">
+                  <Checkbox
+                    checked={chosen.includes(entry.id)}
+                    onCheckedChange={(on) =>
+                      setChosen(on ? [...chosen, entry.id] : chosen.filter((value) => value !== entry.id))
+                    }
+                  />
+                  {entry.label}
+                </Label>
+              </li>
+            ))}
+          </ul>
+          {save.isError && (
+            <p className="text-sm text-destructive">
+              <ErrorMessage error={save.error} />
+            </p>
+          )}
+          <DialogFooter>
+            <Button type="button" variant="outline" size="lg" onClick={onClose} disabled={save.isPending}>
+              Cancel
+            </Button>
+            <Button type="submit" size="lg" disabled={!account || !chosen.length || save.isPending}>
+              {save.isPending ? "Saving…" : "Give access"}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
+}

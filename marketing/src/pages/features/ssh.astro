@@ -1,0 +1,83 @@
+---
+import Feature from "../../layouts/Feature.astro"
+import Part from "../../components/front/Part.astro"
+import Cells from "../../components/front/Cells.astro"
+import Listing from "../../components/front/Listing.astro"
+import Access from "../../components/front/Access.astro"
+import Split from "../../components/front/Split.astro"
+import { sshDomain } from "../../site"
+
+const host = `studio.${sshDomain}`
+const commands = `# Plain ssh and the tools built on it
+ssh ${host}
+git clone ${host}:src/shop
+rsync -a site/ ${host}:/srv/site/
+
+# The same with pb
+pb ssh studio
+pb scp studio:app.log .
+pb ssh studio -- -L 8080:localhost:80`
+const tools = [
+  ["VS Code, Cursor", `Remote-SSH, then <code>${host}</code> as the host.`],
+  ["Git", "Clone and push over SSH to a repository on your own machine."],
+  ["rsync, scp, sftp", "With all the options they have."],
+  ["Port and agent forwarding", "<code>-L</code>, <code>-R</code>, <code>-D</code> and <code>-A</code> work."],
+] as const
+const access = [
+  [
+    "No keys to hand out",
+    "Your key stays on your computer. The machines you may use accept certificates that last 12 hours.",
+  ],
+  ["One person, one machine", "Give a contractor SSH to staging and nothing else."],
+  ["Taken back at once", "Remove it, and the sessions they have open end too."],
+] as const
+const facts = [
+  ["Who you sign in as", "The account Paperboat runs as. Others by key or password."],
+  ["The SSH server", "The machine's own. It needs no public address."],
+  ["Host keys", "Checked first. If one changed, the connection is refused."],
+  ["Systems", "Linux, macOS, Windows. No agent forwarding to Windows."],
+  ["When it fails", "<code>pb ssh doctor studio</code> names the step that fails."],
+]
+const faq = [
+  {
+    q: "Do I still need SSH keys?",
+    a: "Not for the account that installed Paperboat. It makes a key on your computer, and the machines you may use accept it. You never edit <code>authorized_keys</code>.",
+  },
+  {
+    q: "Does VS Code Remote-SSH work?",
+    a: `Yes. Connect to the machine's name, for example <code>${host}</code>. Anything that reads your SSH config works the same way.`,
+  },
+  {
+    q: "Does it replace my SSH server?",
+    a: "No. Paperboat carries the connection to the machine's own server.",
+  },
+  {
+    q: "What is the difference to a Paperboat terminal?",
+    a: 'An SSH session ends with its connection. A <a href="/features/terminal/">Paperboat terminal</a> keeps running, and you can open it from another screen.',
+  },
+]
+---
+
+<Feature
+  slug="ssh"
+  title="SSH without managing keys | Paperboat"
+  description="ssh, scp, sftp, rsync and VS Code Remote-SSH to every machine, with short-lived certificates instead of copied keys."
+  headline="SSH without the keys"
+  lead="ssh, scp, sftp and rsync to every machine you own. Nothing to copy, and no port open to the internet."
+  docs="/ssh-and-commands"
+  scene="kelp"
+  beside
+  facts={facts}
+  faq={faq}
+  related={["terminal", "files", "teams"]}
+  compare="teleport"
+>
+  <Listing slot="visual" name="On your computer" code={commands} />
+  <Cells slot="first" items={tools} />
+
+  <Part id="access-title" title="Access you can give and take back">
+    <Split items={access} scene="harbor" flip>
+      <div class="dialog"><Access /></div>
+    </Split>
+  </Part>
+</Feature>

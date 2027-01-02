@@ -1,0 +1,142 @@
+---
+import Feature from "../../layouts/Feature.astro"
+import Shot from "../../components/front/Shot.astro"
+import Part from "../../components/front/Part.astro"
+import Cells from "../../components/front/Cells.astro"
+import Facts from "../../components/front/Facts.astro"
+import Listing from "../../components/front/Listing.astro"
+import { docsUrl, samlAddon, selfhostInstallUrl } from "../../site"
+
+const install = `curl -fsSL ${selfhostInstallUrl} | sh`
+const setup = [
+  [
+    "It asks a few questions",
+    "Your domain, a region's name, a token for your DNS, the first admin, and where backups go.",
+  ],
+  ["It does the rest", "DNS records, certificates, the database and the services. Docker too, if it is missing."],
+  ["You get a link", "It opens the admin panel once. Before that you see which ports to open."],
+] as const
+const size = [
+  ["Processor", "1 vCPU", "2 vCPU"],
+  ["Memory", "2 GB", "4 GB"],
+  ["Disk", "20 GB", "40 GB"],
+  ["File storage", "Your own S3 storage", "Built in"],
+  ["Error tracker", "Off", "On"],
+]
+const node = [
+  ["On every plan", "Traffic through your own server has no limit and costs nothing."],
+  ["Tunnels, relay or both", "You choose for each account what goes through it."],
+  ["Share it", "Send someone a code, and it also serves their account. It works once."],
+] as const
+const differ = [
+  ["Price", "Free, Pro or Team", "Free"],
+  ["Limits", "Set by your plan", "None from a plan"],
+  ["Teams", "On the Team plan", "Included"],
+  ["Accounts, settings and logs", "On our servers", "On your servers"],
+  ["Updates and backups", "We do them", "You do, with <code>pbh</code>"],
+  ["Who can sign up", "Anyone", "You decide"],
+  ["Sign in with your provider", `For each team, SAML ${samlAddon.price}`, "OpenID, one for all"],
+  ["Directory sync (SCIM 2.0)", "On the Team plan", "No"],
+  ["Help", "Docs and GitHub", "Docs and GitHub"],
+]
+const care = [
+  [
+    "Updates without downtime",
+    "The new server takes requests in steps. If a check fails, the old one gets them all back.",
+  ],
+  [
+    "Daily backups",
+    "To S3, Azure, Google Cloud, SFTP or a disk, kept for 14 days. They hold the database, not stored files.",
+  ],
+  ["Back to a moment", "Restore on a new machine, or take a running server back to a minute you name."],
+  ["When something is wrong", "<code>pbh doctor</code> checks the machine and says what to do."],
+] as const
+const facts = [
+  ["System", "Ubuntu 22.04, 24.04, 26.04, or Debian 12, 13, on amd64 or arm64."],
+  ["Address", "A public IP address."],
+  ["Domain", "For all of Paperboat, at a provider such as Cloudflare."],
+  ["Licence", "MIT and AGPL-3.0, without the <code>server/ee</code> folder."],
+]
+const faq = [
+  {
+    q: "Can I use my own database and storage?",
+    a: "Yes: PostgreSQL 17 or newer, and S3 storage. You then back them up yourself.",
+  },
+  {
+    q: "Does my server report to you?",
+    a: "Your server's errors stay on it. Only <code>pbh</code> sends us its own, without names, addresses or settings, and one line turns that off.",
+  },
+  {
+    q: "Does the phone app work with it?",
+    a: "Yes. Choose <b>Use a different server</b> when you sign in.",
+  },
+  {
+    q: "What if I lose the recovery key?",
+    a: "Then nobody can restore the backups, and neither can we. <code>pbh</code> shows the key once: keep it somewhere other than the server.",
+  },
+]
+---
+
+<Feature
+  slug="self-hosting"
+  title="Run your own Paperboat | Paperboat"
+  description="Run all of Paperboat on your own Linux servers with pbh, free and with no plan limits, or only your own relays and edges."
+  headline="Run Paperboat on your own servers"
+  lead="All of it under your domain, or only the part your traffic goes through. Free, and without plan limits."
+  docs="/self-hosting"
+  start={["Read the guide", new URL("/self-hosting", docsUrl).href]}
+  scene="ridge"
+  facts={facts}
+  faq={faq}
+  related={["tunnels", "private-access", "teams"]}
+  compare="pangolin"
+>
+  <Listing slot="visual" name="On your server" code={install} />
+  <Cells slot="first" items={setup} />
+
+  <Part
+    id="size-title"
+    title="What your server needs"
+    lead="For all of Paperboat on one Linux server, with its relay and tunnels."
+    link={["Ports to open", `${docsUrl}/self-hosting#open-these-ports`]}
+  >
+    <Facts heads={["", "Minimum", "Recommended"]} rows={size} label="What a server needs to run all of Paperboat" />
+    <p class="foot">You can also use your own PostgreSQL 17 or newer.</p>
+  </Part>
+
+  <Part
+    id="node-title"
+    title="Or only a region of your own"
+    lead="Keep your account with us, and let your tunnels and relayed traffic go through your own server."
+    dark
+  >
+    <div class="scene whole wide g-tide">
+      <Shot
+        name="region"
+        alt="A region of your own in the console with four servers, each running tunnels and a relay"
+      />
+    </div>
+    <Cells items={node} />
+  </Part>
+
+  <Part id="compare-title" title="With us, or on your own">
+    <Facts heads={["", "Our cloud", "Your servers"]} rows={differ} label="Our cloud and your own servers" />
+  </Part>
+
+  <Part
+    id="care-title"
+    title="Easy to keep running"
+    lead="One tool, <code>pbh</code>, installs it, updates it and brings it back."
+    link={["All commands", `${docsUrl}/reference/pbh`]}
+    dark
+  >
+    <Cells items={care} />
+  </Part>
+</Feature>
+
+<style>
+  .foot {
+    padding: 15px var(--pad);
+    border-top: 1px solid var(--line);
+  }
+</style>

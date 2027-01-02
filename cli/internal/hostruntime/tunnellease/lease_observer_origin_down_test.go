@@ -1,0 +1,38 @@
+package tunnellease
+
+import (
+	"context"
+	"testing"
+	"time"
+)
+
+// The owner can report the origin down right after readiness (state origin_unavailable with
+// everything else ready): the observer must not wait for state ready until the timeout.
+func TestLeaseObserverPublishesLeaseWhoseAppIsNotAnswering(t *testing.T) {
+	now := time.Now().UTC()
+	lease := Lease{
+		ID: "tunnel_observer_down", AccountID: "account_01", ActorID: "actor_01",
+		OwnerMachineID: "host_01", OwnerSessionID: "owner_session_01", OwnerSessionKind: "foreground", Target: LeaseTarget{Scheme: "http", Address: "127.0.0.1:18732"}, AccessMode: "public",
+		Endpoint: "https://ready-otter.example.test", EndpointState: "ready", LeaseDeadline: now.Add(time.Hour),
+		State:     "origin_unavailable",
+		CreatedAt: now.Add(-time.Minute), LastRenewedAt: now, CreateOperationID: "operation_observer_down", ETag: formatLeaseETag("tunnel_observer_down", 5), Generation: 5,
+	}
+	carrier, err := NewLeaseObserverCarrier(LeaseObserverCarrierConfig{PollInterval: time.Millisecond, Reader: leaseReaderFunc(func(context.Context, string) (Lease, error) {
+		return lease, nil
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ready := make(chan Lease, 1)
+	go func() { _ = carrier.Run(ctx, lease, func(observed Lease) error { ready <- observed; return nil }) }()
+	select {
+	case observed := <-ready:
+		if observed.State != "origin_unavailable" || observed.Endpoint != lease.Endpoint {
+			t.Fatalf("published lease = %+v", observed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a ready URL whose app is not answering was never published")
+	}
+}

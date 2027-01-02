@@ -1,0 +1,103 @@
+---
+import Feature from "../../layouts/Feature.astro"
+import Shot from "../../components/front/Shot.astro"
+import Part from "../../components/front/Part.astro"
+import Cells from "../../components/front/Cells.astro"
+import Facts from "../../components/front/Facts.astro"
+import Listing from "../../components/front/Listing.astro"
+import Split from "../../components/front/Split.astro"
+import { schemaUrl } from "../../site"
+
+const file = `{
+  "tags": ["agents"],
+  "max_machines": 500,
+  "remove_after_offline": "30m",
+  "env": { "vaults": ["agent-env"] },
+  "tunnels": [{ "target": "3000", "ttl": "2h" }],
+}`
+const basics = [
+  ["Leave it working", "The agent's terminal keeps running when you close the laptop."],
+  ["Answer from anywhere", "When it needs a yes, give it from your phone or any browser."],
+  ["Several at once", "One list shows who works, who waits for you and who is done."],
+  ["See what it built", "Its dev server gets a link that you open on your phone."],
+] as const
+const boxes = [
+  ["Ready when it starts", "Its secrets, settings and tunnel are there before the agent's first command."],
+  ["In any container", "No network adapter, no extra rights. Docker, a sandbox service or a CI runner will do."],
+  ["Gone afterwards", "Half an hour after it stops, the machine is removed from your account."],
+] as const
+const limits = [
+  ["Your laptop", "Closed to it. A new machine reaches none of your others."],
+  ["Your secrets", "Only the vault its recipe names."],
+  ["Your machines", "Only those you tag for it, and only for what you allow."],
+  ["The internet", "What the machine itself may open. Paperboat is no firewall."],
+  ["Time", "A token ends after 90 days, or sooner if you say so."],
+  ["Afterwards", "The log keeps what it did, and what was refused."],
+]
+const faq = [
+  {
+    q: "Which agents does it work with?",
+    a: "Any that runs in a terminal. Claude Code, Codex and others also tell Paperboat whether they work, wait or are done, and you see it in the list.",
+  },
+  {
+    q: "Can the agent on my laptop use my other machines?",
+    a: 'Yes, after <code>pb mcp install claude-code</code>. See <a href="/features/mcp/">MCP for AI agents</a>.',
+  },
+  {
+    q: "How many sandboxes can I run?",
+    a: "As many as your plan has machines: 100 on Free, 1,000 on Pro. Set a lower number in the recipe if you like.",
+  },
+  {
+    q: "Does the agent see my API keys?",
+    a: "A program it starts can use them, like any program of yours. They are never in the prompt, the image or the command line.",
+  },
+  {
+    q: "How do I stop it?",
+    a: "Close its terminal, or remove the machine. To stop all of them at once, revoke the recipe: every machine that used it is removed.",
+  },
+]
+---
+
+<Feature
+  kind="use-cases"
+  slug="ai-agents"
+  title="Sandboxes for AI coding agents | Paperboat"
+  description="One recipe starts hundreds of preconfigured sandboxes for your agents, with scoped tokens, secrets at run time and tunnels."
+  headline="Somewhere for your agents to work"
+  lead="Run Claude Code or Codex on a machine that stays on, answer it from your phone, and decide what it can reach."
+  docs="/ai-agents"
+  scene="dunes"
+  faq={faq}
+  related={["terminal", "recipes", "mcp", "env"]}
+>
+  <Shot
+    slot="visual"
+    name="terminals-dark"
+    alt="Open terminals in the console: Claude Code on homelab needs an answer, Codex on macbook-pro is working, the one on vps-frankfurt is done"
+  />
+  <Cells slot="first" items={basics} />
+
+  <Part id="boxes-title" title="A fresh machine for each task" link={["Recipes", "/features/recipes/"]}>
+    <Split items={boxes} scene="fuji">
+      <Listing name="agents.jsonc" code={file} />
+    </Split>
+  </Part>
+
+  <Part
+    id="token-title"
+    title="Give it less than you have"
+    lead="A token says which machines, which actions and until when. What you don't tick, it can't do."
+    dark
+  >
+    <div class="scene whole wide g-tide">
+      <Shot
+        name="tokens"
+        alt="Creating an API token in the console: the token ci-runner works for 90 days, may run commands and nothing else"
+      />
+    </div>
+  </Part>
+
+  <Part id="limits-title" title="What an agent can reach" link={["The schema for its rules", schemaUrl("policy")]}>
+    <Facts rows={limits} label="What an agent on its own machine can reach" />
+  </Part>
+</Feature>

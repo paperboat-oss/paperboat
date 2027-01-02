@@ -1,0 +1,51 @@
+---
+import "../styles/front.css"
+import Page from "../layouts/Page.astro"
+import Top from "../components/front/Top.astro"
+import { features } from "../features"
+---
+
+<Page
+  title="Page not found | Paperboat"
+  description="There is no page at this address. Here are the pages people usually look for on the Paperboat site."
+  noindex
+>
+  <div class="front">
+    <Top title="Page not found">
+      <p>The link may be old, or the address mistyped.</p>
+      <a slot="actions" class="button button-primary" href="/">Home page</a>
+    </Top>
+    <section aria-label="Pages people look for">
+      <ul class="sheet">
+        {[
+          ...features.map((item) => [item.name, `/features/${item.slug}/`]),
+          ["Pricing", "/pricing/"],
+          ["Compare", "/compare/"],
+          ["Security", "/security/"],
+          ["Contact", "/contact/"],
+        ].map(([name, href]) => <li><a href={href}>{name}</a></li>)}
+      </ul>
+    </section>
+  </div>
+</Page>
+
+<style>
+  ul {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(200px, 40%), 1fr));
+    gap: 4px 20px;
+    padding: 30px var(--pad) 40px;
+  }
+
+  li a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 38px;
+    color: var(--ink);
+  }
+
+  li a:hover {
+    text-decoration: underline;
+    text-underline-offset: 4px;
+  }
+</style>

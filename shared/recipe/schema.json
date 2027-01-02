@@ -1,0 +1,615 @@
+{
+  "$defs": {
+    "accessMode": {
+      "description": "Who can open a tunnel: public (anyone with the link), private (only the owner and the people they add) or team (team members the owner grants).",
+      "enum": [
+        "public",
+        "private",
+        "team"
+      ],
+      "examples": [
+        "public",
+        "private",
+        "team"
+      ],
+      "type": "string"
+    },
+    "config": {
+      "additionalProperties": false,
+      "description": "The config sync repository a recipe pulls.",
+      "properties": {
+        "on_conflict": {
+          "$ref": "#/$defs/onConflict",
+          "description": "What happens when a file differs on the machine and in the repository, also at the first sync: ask, or repository_wins, which keeps the machine's version as a copy; later changes still wait for approval unless the repository's config sync file sets automatic_updates.",
+          "examples": [
+            "repository_wins"
+          ]
+        },
+        "repository": {
+          "description": "The name of a config sync repository of this workspace.",
+          "examples": [
+            "dotfiles"
+          ],
+          "maxLength": 253,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "repository"
+      ],
+      "type": "object"
+    },
+    "durationExpires": {
+      "description": "How long a recipe lasts: a whole number and m, h or d (minutes, hours, days), from 1m to 365d.",
+      "examples": [
+        "30d",
+        "365d"
+      ],
+      "pattern": "^(?:(?:[1-9]|[1-9][0-9]{1}|[1-9][0-9]{2}|[1-9][0-9]{3}|[1-9][0-9]{4}|[1-4][0-9]{5}|5(?:[0-1][0-9]{4}|2(?:[0-4][0-9]{3}|5(?:[0-5][0-9]{2}|6(?:00)))))m|(?:[1-9]|[1-9][0-9]{1}|[1-9][0-9]{2}|[1-7][0-9]{3}|8(?:[0-6][0-9]{2}|7(?:[0-5][0-9]{1}|6(?:0))))h|(?:[1-9]|[1-9][0-9]{1}|[1-2][0-9]{2}|3(?:[0-5][0-9]{1}|6(?:[0-5])))d)$",
+      "type": "string"
+    },
+    "durationLifetime": {
+      "description": "How long a machine may live: a whole number and m, h or d (minutes, hours, days), from 5m to 365d.",
+      "examples": [
+        "8h",
+        "7d"
+      ],
+      "pattern": "^(?:(?:[5-9]|[1-9][0-9]{1}|[1-9][0-9]{2}|[1-9][0-9]{3}|[1-9][0-9]{4}|[1-4][0-9]{5}|5(?:[0-1][0-9]{4}|2(?:[0-4][0-9]{3}|5(?:[0-5][0-9]{2}|6(?:00)))))m|(?:[1-9]|[1-9][0-9]{1}|[1-9][0-9]{2}|[1-7][0-9]{3}|8(?:[0-6][0-9]{2}|7(?:[0-5][0-9]{1}|6(?:0))))h|(?:[1-9]|[1-9][0-9]{1}|[1-2][0-9]{2}|3(?:[0-5][0-9]{1}|6(?:[0-5])))d)$",
+      "type": "string"
+    },
+    "durationOffline": {
+      "description": "How long a machine may be offline: a whole number and m, h or d (minutes, hours, days), from 5m to 30d.",
+      "examples": [
+        "30m",
+        "7d"
+      ],
+      "pattern": "^(?:(?:[5-9]|[1-9][0-9]{1}|[1-9][0-9]{2}|[1-9][0-9]{3}|[1-3][0-9]{4}|4(?:[0-2][0-9]{3}|3(?:[0-1][0-9]{2}|2(?:00))))m|(?:[1-9]|[1-9][0-9]{1}|[1-6][0-9]{2}|7(?:[0-1][0-9]{1}|2(?:0)))h|(?:[1-9]|[1-2][0-9]{1}|3(?:0))d)$",
+      "type": "string"
+    },
+    "durationTunnel": {
+      "description": "How long a tunnel stays open: a whole number and m, h or d (minutes, hours, days), from 1m to 365d.",
+      "examples": [
+        "2h",
+        "7d"
+      ],
+      "pattern": "^(?:(?:[1-9]|[1-9][0-9]{1}|[1-9][0-9]{2}|[1-9][0-9]{3}|[1-9][0-9]{4}|[1-4][0-9]{5}|5(?:[0-1][0-9]{4}|2(?:[0-4][0-9]{3}|5(?:[0-5][0-9]{2}|6(?:00)))))m|(?:[1-9]|[1-9][0-9]{1}|[1-9][0-9]{2}|[1-7][0-9]{3}|8(?:[0-6][0-9]{2}|7(?:[0-5][0-9]{1}|6(?:0))))h|(?:[1-9]|[1-9][0-9]{1}|[1-2][0-9]{2}|3(?:[0-5][0-9]{1}|6(?:[0-5])))d)$",
+      "type": "string"
+    },
+    "env": {
+      "additionalProperties": false,
+      "description": "The ENV vaults a recipe reads.",
+      "properties": {
+        "shell": {
+          "default": true,
+          "description": "Whether the vault values are also set in terminals and commands on the machine.",
+          "examples": [
+            false
+          ],
+          "type": "boolean"
+        },
+        "vaults": {
+          "description": "The names of the ENV vaults of this workspace that the recipe reads; their keys are wrapped to the recipe's token on your computer.",
+          "examples": [
+            [
+              "canary-env"
+            ],
+            [
+              "ci",
+              "staging"
+            ]
+          ],
+          "items": {
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+            "type": "string"
+          },
+          "maxItems": 16,
+          "type": "array"
+        }
+      },
+      "required": [
+        "vaults"
+      ],
+      "type": "object"
+    },
+    "onConflict": {
+      "description": "What happens when a file differs on the machine and in the repository: ask changes neither side until a person chooses, repository_wins writes the repository's version and keeps the machine's as a copy, while later changes still wait for approval unless automatic_updates is true.",
+      "enum": [
+        "ask",
+        "repository_wins"
+      ],
+      "examples": [
+        "repository_wins"
+      ],
+      "type": "string"
+    },
+    "port": {
+      "description": "A port (5432) or an inclusive range (\"8000-8100\"), from 1 to 65535.",
+      "examples": [
+        5432,
+        "8000-8100"
+      ],
+      "oneOf": [
+        {
+          "maximum": 65535,
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "pattern": "^[0-9]{1,5}(-[0-9]{1,5})?$",
+          "type": "string"
+        }
+      ]
+    },
+    "scopeAction": {
+      "description": "An action a token or recipe may be given: terminal, exec, managed_ssh, files, tunnel_manage, private_access, inspect, replay, env_read, env_write, or * for every machine action.",
+      "enum": [
+        "*",
+        "terminal",
+        "exec",
+        "managed_ssh",
+        "files",
+        "tunnel_manage",
+        "private_access",
+        "inspect",
+        "replay",
+        "env_read",
+        "env_write"
+      ],
+      "examples": [
+        "exec",
+        "files"
+      ],
+      "type": "string"
+    },
+    "scopeEntry": {
+      "additionalProperties": false,
+      "description": "One part of a token's or recipe's reach: these actions on these targets.",
+      "examples": [
+        {
+          "allow": [
+            "exec",
+            "files"
+          ],
+          "dst": [
+            "tag:ci"
+          ]
+        }
+      ],
+      "if": {
+        "required": [
+          "ports"
+        ]
+      },
+      "properties": {
+        "allow": {
+          "description": "The actions allowed on those targets; * means every machine action.",
+          "examples": [
+            [
+              "exec",
+              "files"
+            ],
+            [
+              "*"
+            ]
+          ],
+          "items": {
+            "$ref": "#/$defs/scopeAction"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "dst": {
+          "description": "The targets the entry covers: machine:<alias>, machine:*, tag:<name>, tunnel:<name> or env:team.",
+          "examples": [
+            [
+              "tag:ci"
+            ],
+            [
+              "machine:*"
+            ]
+          ],
+          "items": {
+            "$ref": "#/$defs/target"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "ports": {
+          "description": "The ports the entry covers, only when allow is exactly [\"private_access\"].",
+          "examples": [
+            [
+              5432,
+              "8000-8100"
+            ]
+          ],
+          "items": {
+            "$ref": "#/$defs/port"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "dst",
+        "allow"
+      ],
+      "then": {
+        "anyOf": [
+          {
+            "properties": {
+              "allow": {
+                "const": [
+                  "private_access"
+                ]
+              }
+            },
+            "required": [
+              "allow"
+            ]
+          }
+        ]
+      },
+      "type": "object"
+    },
+    "service": {
+      "additionalProperties": false,
+      "description": "One service published from each machine.",
+      "properties": {
+        "name": {
+          "description": "The service's name, <name>.<machine>.<domain>: lowercase letters, digits and -, not a number; derived from the target when left out, required for a port.",
+          "examples": [
+            "nas"
+          ],
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+          "type": "string"
+        },
+        "ports": {
+          "description": "The ports of a LAN host or range, each a port or a range, a UDP one with /udp; left out, a host gets the common ports its machine finds open and you add the rest.",
+          "examples": [
+            [
+              22,
+              443
+            ],
+            [
+              "8000-8100",
+              "53/udp"
+            ]
+          ],
+          "items": {
+            "$ref": "#/$defs/servicePort"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "target": {
+          "description": "What the service points at: one of the machine's ports, a LAN IP address or DNS name, or a LAN range in CIDR form.",
+          "examples": [
+            "192.168.1.10",
+            "10.0.0.0/24",
+            "3000"
+          ],
+          "maxLength": 253,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "type": "object"
+    },
+    "servicePort": {
+      "description": "A port (22) or an inclusive range (\"8000-8100\"), from 1 to 65535; with /udp for UDP (\"53/udp\").",
+      "examples": [
+        22,
+        "8000-8100",
+        "53/udp"
+      ],
+      "oneOf": [
+        {
+          "maximum": 65535,
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "pattern": "^[0-9]{1,5}(-[0-9]{1,5})?(/udp)?$",
+          "type": "string"
+        }
+      ]
+    },
+    "target": {
+      "description": "What a rule covers: machine:<alias>, machine:*, tag:<name>, tunnel:<name> or env:team.",
+      "examples": [
+        "machine:web",
+        "machine:*",
+        "tag:ci",
+        "tunnel:db",
+        "env:team"
+      ],
+      "pattern": "^(machine:.+|tag:[a-z0-9][a-z0-9._-]{0,62}|tunnel:.+|env:team)$",
+      "type": "string"
+    },
+    "tunnel": {
+      "additionalProperties": false,
+      "description": "One tunnel opened on each machine.",
+      "properties": {
+        "access": {
+          "$ref": "#/$defs/accessMode",
+          "description": "Who can open the tunnel; the policy's default_access when left out.",
+          "examples": [
+            "private"
+          ]
+        },
+        "allow": {
+          "description": "The people who can also open this private web tunnel after signing in: email addresses, or *@example.com for everyone at a domain.",
+          "examples": [
+            [
+              "ana@example.com",
+              "*@example.com"
+            ]
+          ],
+          "items": {
+            "maxLength": 254,
+            "minLength": 3,
+            "type": "string"
+          },
+          "maxItems": 100,
+          "minItems": 1,
+          "type": "array"
+        },
+        "domain": {
+          "description": "A custom domain of this workspace to serve the tunnel on.",
+          "examples": [
+            "tunnel.example.test"
+          ],
+          "maxLength": 253,
+          "minLength": 1,
+          "type": "string"
+        },
+        "host_header": {
+          "description": "The host name sent to the local server in the Host header, for servers that check it, without a port.",
+          "examples": [
+            "localhost"
+          ],
+          "maxLength": 253,
+          "minLength": 1,
+          "type": "string"
+        },
+        "name": {
+          "description": "The tunnel's name: lowercase letters, digits and -, up to 63 characters.",
+          "examples": [
+            "dashboard"
+          ],
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+          "type": "string"
+        },
+        "subdomain": {
+          "description": "The name a web tunnel address starts with instead of a random one, which only the first of several machines from this recipe gets.",
+          "examples": [
+            "my-shop"
+          ],
+          "pattern": "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$",
+          "type": "string"
+        },
+        "target": {
+          "description": "What the tunnel opens: one of the machine's ports, a host and port, or an address with http, https, h2c, tcp, udp or unix in front.",
+          "examples": [
+            "8123",
+            "192.168.1.10:8080",
+            "https://localhost:8443"
+          ],
+          "maxLength": 253,
+          "minLength": 1,
+          "type": "string"
+        },
+        "ttl": {
+          "$ref": "#/$defs/durationTunnel",
+          "description": "How long the tunnel stays open; until the machine is removed when left out.",
+          "examples": [
+            "2h",
+            "7d"
+          ]
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "What happens on a machine paired with this recipe's token, in a file named <recipe name>.jsonc (lowercase letters, digits and -, up to 63) with // comments and trailing commas allowed (HuJSON).",
+  "examples": [
+    {
+      "tags": [
+        "ci"
+      ],
+      "max_machines": 20,
+      "remove_after_offline": "30m",
+      "env": {
+        "vaults": [
+          "canary-env"
+        ]
+      },
+      "tunnels": [
+        {
+          "target": "3000",
+          "ttl": "2h"
+        }
+      ]
+    },
+    {
+      "max_machines": 1,
+      "remove_after_offline": "10m",
+      "machine_lifetime": "8h",
+      "reach": [
+        {
+          "dst": [
+            "tag:ci"
+          ],
+          "allow": [
+            "exec",
+            "managed_ssh",
+            "files"
+          ]
+        }
+      ],
+      "tunnels": [
+        {
+          "target": "8123",
+          "access": "private"
+        }
+      ]
+    }
+  ],
+  "properties": {
+    "$schema": {
+      "description": "The address of this file's JSON Schema, so editors check and complete it; Paperboat ignores it.",
+      "examples": [
+        "https://example.test/recipe.schema.json"
+      ],
+      "type": "string"
+    },
+    "config": {
+      "$ref": "#/$defs/config",
+      "description": "The config sync repository these machines pull; a machine with this section only pulls, never pushes.",
+      "examples": [
+        {
+          "repository": "dotfiles"
+        }
+      ]
+    },
+    "env": {
+      "$ref": "#/$defs/env",
+      "description": "The ENV vaults machines paired from this recipe read.",
+      "examples": [
+        {
+          "vaults": [
+            "canary-env"
+          ]
+        }
+      ]
+    },
+    "exit_node": {
+      "description": "Whether each machine is offered as an exit node when it pairs; policy decides who may use it.",
+      "examples": [
+        true
+      ],
+      "type": "boolean"
+    },
+    "expires": {
+      "$ref": "#/$defs/durationExpires",
+      "default": "90d",
+      "description": "How long the recipe's token pairs new machines, counted from creation or from the last change of this value; rotate the recipe to extend it.",
+      "examples": [
+        "30d",
+        "365d"
+      ]
+    },
+    "machine_lifetime": {
+      "$ref": "#/$defs/durationLifetime",
+      "description": "How long after pairing a machine is removed, online or not; never when left out.",
+      "examples": [
+        "8h",
+        "7d"
+      ]
+    },
+    "max_machines": {
+      "description": "The most machines that may be paired from this recipe at once, with no limit beyond the plan when left out; a removed machine leaves the count.",
+      "examples": [
+        1,
+        20
+      ],
+      "maximum": 2147483647,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "reach": {
+      "description": "What a machine paired from this recipe may reach with its own pb besides itself; a tag no machine carries yet is accepted and matches once one does.",
+      "examples": [
+        [
+          {
+            "allow": [
+              "exec",
+              "files"
+            ],
+            "dst": [
+              "tag:ci"
+            ]
+          }
+        ]
+      ],
+      "items": {
+        "$ref": "#/$defs/scopeEntry"
+      },
+      "maxItems": 64,
+      "type": "array"
+    },
+    "remove_after_offline": {
+      "$ref": "#/$defs/durationOffline",
+      "description": "How long a paired machine may stay offline before it is removed; never when left out.",
+      "examples": [
+        "30m",
+        "7d"
+      ]
+    },
+    "services": {
+      "description": "Services each machine publishes when it pairs: one of its ports, a LAN host or a LAN range reached through it.",
+      "examples": [
+        [
+          {
+            "target": "192.168.1.10",
+            "name": "nas",
+            "ports": [
+              22,
+              443
+            ]
+          }
+        ]
+      ],
+      "items": {
+        "$ref": "#/$defs/service"
+      },
+      "maxItems": 16,
+      "type": "array"
+    },
+    "tags": {
+      "description": "Tags every machine paired from this recipe gets, which a reach entry or policy rule can name as tag:<name>.",
+      "examples": [
+        [
+          "ci"
+        ],
+        [
+          "homelab",
+          "vm"
+        ]
+      ],
+      "items": {
+        "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+        "type": "string"
+      },
+      "maxItems": 32,
+      "type": "array"
+    },
+    "tunnels": {
+      "description": "Tunnels opened on each machine when it pairs.",
+      "examples": [
+        [
+          {
+            "target": "8123",
+            "access": "private"
+          }
+        ]
+      ],
+      "items": {
+        "$ref": "#/$defs/tunnel"
+      },
+      "maxItems": 16,
+      "type": "array"
+    }
+  },
+  "title": "Paperboat recipe file",
+  "type": "object"
+}

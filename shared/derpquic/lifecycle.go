@@ -1,0 +1,37 @@
+package derpquic
+
+import "time"
+
+// AuthoritySubject is one endpoint this relay holds authority for: membership only. Grant
+// generations change on every peer-network refresh; the control plane fences by min_generation.
+type AuthoritySubject struct {
+	AccountID  string `json:"account_id"`
+	EndpointID string `json:"endpoint_id"`
+}
+
+func (s *Server) AuthoritySubjects() []AuthoritySubject {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]AuthoritySubject, 0, len(s.fences))
+	live := s.liveGrantsLocked()
+	now := time.Now().Unix()
+	for _, f := range s.fences {
+		g := f.Grant
+		if g.AccountID != "" && (g.ExpiresAt > now || liveIn(live, g)) {
+			out = append(out, AuthoritySubject{g.AccountID, g.EndpointID})
+		}
+	}
+	return out
+}
+func (s *Server) Ready() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.listener != nil && !s.draining
+}
+
+// Serving reports that Serve has bound its listener, drained or not: the startup check of a relay started drained.
+func (s *Server) Serving() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.listener != nil
+}

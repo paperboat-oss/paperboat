@@ -1,0 +1,4 @@
+.next
+node_modules
+# Notes and docs are wrapped by hand.
+*.md

@@ -1,0 +1,105 @@
+---
+import Feature from "../../layouts/Feature.astro"
+import Film from "../../components/front/Film.astro"
+import Shot from "../../components/front/Shot.astro"
+import Part from "../../components/front/Part.astro"
+import Cells from "../../components/front/Cells.astro"
+import Piece from "../../components/front/Piece.astro"
+import Split from "../../components/front/Split.astro"
+import Facts from "../../components/front/Facts.astro"
+import { plans } from "../../site"
+
+const basics = [
+  ["Close the laptop", "The shell runs on the machine, not in your window. Open it again and you see what you missed."],
+  ["Change screens", "Computer, browser or phone: it's the same terminal. What you type in one shows in all of them."],
+  [
+    "Lose the network",
+    "Paperboat reconnects by itself. If that takes too long, open the terminal again; it never stopped.",
+  ],
+  ["Paste a screenshot", "It is copied to the machine and its path typed for you, ready for Claude Code."],
+] as const
+const sharing = [
+  ["Send a link and a code", "Your guest needs no account. You choose whether they watch or type."],
+  ["Or name people", "Add email addresses or a whole domain. They sign in before they get in."],
+  ["End it when you're done", "Stop sharing or remove one person, and they are out within seconds."],
+] as const
+const beside = [
+  ["A way in", "An open port and a key", "UDP ports open on the server", "No port, no key"],
+  ["After a dropped connection", "You connect and attach again", "It carries on", "It carries on"],
+  ["Output you missed", "In the scrollback", "Only what is on the screen", "Shown when you come back"],
+  ["From a browser or a phone", "No", "No", "Yes"],
+  ["Share it with someone", "With a login there", "No", "With a link, or by email"],
+]
+const facts = [
+  ["Shells", "Your login shell. On Windows PowerShell or <code>cmd.exe</code>."],
+  ["When you return", "Up to 64 KiB of the latest output, then live."],
+  [
+    "How many",
+    `No limit. In the browser ${plans[0].browserTerminals} (Free), ${plans[1].browserTerminals} (Pro), ${plans[2].browserTerminals} (Team).`,
+  ],
+  ["Watching", "Up to 50 people in one terminal."],
+  ["Encryption", "End to end, from your screen to the machine."],
+]
+const faq = [
+  {
+    q: "Can I still use tmux?",
+    a: "Yes. Run it inside a Paperboat terminal as you would in any other. You no longer need it to keep a shell alive.",
+  },
+  {
+    q: "How long does a terminal run?",
+    a: "Until you close it or the machine restarts. Updates of Paperboat don't end it.",
+  },
+  {
+    q: "Can Paperboat read what I type?",
+    a: 'No. It is encrypted between your screen and the machine, also in the web console. <a href="/security/">What we can and can\'t see</a>.',
+  },
+  {
+    q: "What does someone I share with see?",
+    a: "The terminal live, and up to 64 KiB of recent output, secrets on the screen included. If they may type, their commands run as you.",
+  },
+]
+---
+
+<Feature
+  slug="terminal"
+  title="Persistent remote terminals | Paperboat"
+  description="Close the laptop, lose Wi-Fi, come back tomorrow: your shell is still running, on every machine and every screen."
+  headline="Terminals that keep running"
+  lead="Open a shell on any of your machines. Close the laptop, switch networks, come back tomorrow: it's still running."
+  docs="/terminals"
+  scene="fuji"
+  facts={facts}
+  faq={faq}
+  related={["recordings", "ssh", "files"]}
+  compare="diy"
+>
+  <Film
+    slot="visual"
+    label="One terminal of the machine homelab, open in the browser of a computer, beside a dev server and a backup, and on a phone at the same time. Claude Code works in it, and the phone shows every step."
+  />
+  <Cells slot="first" items={basics} />
+
+  <Part
+    id="list-title"
+    title="See what runs, and who is waiting for you"
+    lead="One list for all your machines. Claude Code, Codex and other programs that say so show whether they work, need an answer or are done."
+    dark
+  >
+    <div class="scene whole wide g-sage">
+      <Shot
+        name="terminals"
+        alt="Open terminals in the console: Claude Code on homelab needs an answer, Codex on macbook-pro is working, the one on vps-frankfurt is done"
+      />
+    </div>
+  </Part>
+
+  <Part id="share-title" title="Let a colleague in">
+    <Split items={sharing} scene="dunes">
+      <Piece name="share" label="Sharing a terminal: a link and a code for guests, or the people you name" />
+    </Split>
+  </Part>
+
+  <Part id="beside-title" title="Instead of tmux over SSH, or mosh">
+    <Facts heads={["", "tmux over SSH", "mosh", "Paperboat"]} rows={beside} label="tmux, mosh and Paperboat" />
+  </Part>
+</Feature>

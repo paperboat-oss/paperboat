@@ -1,0 +1,127 @@
+package environmente2ee
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/paperboat-oss/paperboat/cli/internal/peertransport/endpointidentity"
+	"github.com/paperboat-oss/paperboat/shared/envname"
+	"github.com/paperboat-oss/paperboat/shared/vaultprotocol"
+)
+
+const (
+	MaximumContractInteger = uint64(1<<53 - 1)
+	MaximumManagers        = 32
+	MaximumHosts           = 512
+	MaximumNameBytes       = envname.MaxBytes
+	MaximumValueBytes      = 32767
+	MaximumScopeBytes      = vaultprotocol.MaximumScopeBytes
+	MaximumEnrollmentBytes = 8 << 10
+	MaximumAbortBytes      = 2 << 10
+	MaximumBindingBytes    = 2 << 10
+	MaximumAuthorityBytes  = 2 << 20
+	MaximumManifestBytes   = 1 << 20
+)
+
+type SubjectKind uint64
+
+const (
+	SubjectManagerCLI SubjectKind = iota + 1
+	SubjectManagerBrowser
+	SubjectHost
+	SubjectRecovery
+)
+
+type ScopeKind uint64
+
+const (
+	ScopeGlobal ScopeKind = iota
+	ScopeMachine
+)
+
+type ScopeState uint64
+
+const (
+	ScopeActive ScopeState = iota
+	ScopeRetired
+)
+
+type MutationKind uint64
+
+const (
+	MutationInitialize MutationKind = iota
+	MutationSet
+	MutationUnset
+	MutationReauthorize
+	MutationRotate
+	MutationReset
+)
+
+type RecipientKind uint64
+
+const (
+	RecipientManager RecipientKind = iota + 1
+	RecipientHost
+	RecipientRecovery
+)
+
+type DocumentID [sha256.Size]byte
+
+func (id DocumentID) String() string { return "sha256:" + hex.EncodeToString(id[:]) }
+
+func ParseDocumentID(value string) (DocumentID, error) {
+	var result DocumentID
+	if !strings.HasPrefix(value, "sha256:") || len(value) != len("sha256:")+sha256.Size*2 {
+		return result, ErrInvalid
+	}
+	decoded, err := hex.DecodeString(value[len("sha256:"):])
+	if err != nil || hex.EncodeToString(decoded) != value[len("sha256:"):] {
+		return result, ErrInvalid
+	}
+	copy(result[:], decoded)
+	return result, nil
+}
+
+func validIdentifier(value string) bool { return endpointidentity.ValidIdentifier(value) }
+
+func validVariableName(value string) bool { return envname.Valid(value) }
+
+// ValidateVariableName applies the same bounds and reserved startup-name policy
+// used when sealing and decoding ENV scopes, with an actionable browser error.
+func ValidateVariableName(name string) error {
+	if !validVariableName(name) {
+		return fmt.Errorf("ENV variable name is invalid or reserved. Use at most %d letters, digits or underscores, starting with a letter or underscore; choose a name outside reserved Paperboat and process-startup variables.", MaximumNameBytes)
+	}
+	return nil
+}
+
+func validateNames(names []string) error {
+	if !sort.StringsAreSorted(names) {
+		return ErrInvalid
+	}
+	seenFold := make(map[string]struct{}, len(names))
+	previous := ""
+	for index, name := range names {
+		fold := strings.ToUpper(name)
+		if !validVariableName(name) || index > 0 && name == previous {
+			return ErrInvalid
+		}
+		if _, exists := seenFold[fold]; exists {
+			return ErrInvalid
+		}
+		seenFold[fold] = struct{}{}
+		previous = name
+	}
+	return nil
+}
+
+func allZero(value []byte) bool {
+	var combined byte
+	for _, item := range value {
+		combined |= item
+	}
+	return combined == 0
+}

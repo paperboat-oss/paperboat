@@ -1,0 +1,120 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/paperboat-oss/paperboat/cli/internal/api"
+	"github.com/spf13/cobra"
+)
+
+const viewerAllowFlag = "allow"
+
+// tunnelViewerAllowStage names the tunnel-create step that saves the --allow list.
+const tunnelViewerAllowStage = "saving its --allow list"
+
+// How long, and how often, saving an allow list is retried while the new tunnel is not visible yet or the server asks.
+var (
+	viewerAllowSaveBudget = 20 * time.Second
+	viewerAllowSavePause  = 500 * time.Millisecond
+)
+
+func addViewerAllowFlag(command *cobra.Command) {
+	command.Flags().StringSlice(viewerAllowFlag, nil, "let these people open it too, after signing in: email addresses or *@domain (comma-separated or repeatable; implies --private)")
+}
+
+// viewerAllowList is the checked --allow list, or nil without the flag. It is checked before anything is created, by
+// the rules the server applies.
+func viewerAllowList(command *cobra.Command) ([]string, error) {
+	flag := command.Flags().Lookup(viewerAllowFlag)
+	if flag == nil || !flag.Changed {
+		return nil, nil
+	}
+	return accessListFlag(command, viewerAllowFlag)
+}
+
+// saveViewerAllowList makes the tunnel's browser audience exactly this list. The resource is already private, so until
+// this succeeds nobody but its owner can open it.
+func saveViewerAllowList(ctx context.Context, client *api.Client, tunnelID string, list []string) error {
+	ctx, cancel := context.WithTimeout(ctx, viewerAllowSaveBudget)
+	defer cancel()
+	for {
+		err := func() error {
+			current, err := client.GetViewerPolicy(ctx, tunnelID)
+			if err != nil {
+				return err
+			}
+			if current.Configured && sameViewerAllowList(current, list) {
+				return nil // saved already: a resumed create, or an answer lost on the way back
+			}
+			saved, err := client.SetViewerPolicy(ctx, tunnelID, api.ViewerPolicyInput{Audience: api.ViewerAudienceSpecificEmails, AllowedEmails: list, ExpectedGeneration: current.Generation})
+			if err != nil {
+				return err
+			}
+			if !saved.Configured || !sameViewerAllowList(saved, list) {
+				return errors.New("the server did not answer with the saved allow list")
+			}
+			return nil
+		}()
+		if err == nil || !retryViewerAllowSave(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(viewerAllowSavePause):
+		}
+	}
+}
+
+func sameViewerAllowList(policy api.ViewerPolicy, list []string) bool {
+	if policy.Audience != api.ViewerAudienceSpecificEmails || len(policy.AllowedEmails) != len(list) {
+		return false
+	}
+	have, want := slices.Clone(policy.AllowedEmails), slices.Clone(list)
+	slices.Sort(have)
+	slices.Sort(want)
+	return slices.Equal(have, want)
+}
+
+// retryViewerAllowSave reports an answer a moment can change: a tunnel the server does not list yet, a policy saved
+// meanwhile, or an unavailable server. Every other refusal is final.
+func retryViewerAllowSave(err error) bool {
+	var refusal *api.APIError
+	if !errors.As(err, &refusal) {
+		return false
+	}
+	return refusal.Code == "not_found" || refusal.Code == "viewer_policy_conflict" || refusal.Code == "viewer_policy_unavailable"
+}
+
+// saveTemporaryViewerAllowList saves the list of a ready temporary tunnel.
+func saveTemporaryViewerAllowList(ctx context.Context, client *api.Client, tunnelID string, list []string) error {
+	lease, err := client.GetTunnelLease(ctx, tunnelID)
+	if err != nil {
+		return err
+	}
+	if lease.ID != tunnelID || lease.AccessMode != "private" {
+		return errors.New("the server did not return this private temporary tunnel")
+	}
+	return saveViewerAllowList(ctx, client, tunnelID, list)
+}
+
+// viewerAllowFailureDetail is the short, safe reason a refusal message shows.
+func viewerAllowFailureDetail(err error) string {
+	var refusal *api.APIError
+	if errors.As(err, &refusal) && safeViewerAllowCode(refusal.Code) {
+		return refusal.Code
+	}
+	return ""
+}
+
+func safeViewerAllowCode(code string) bool {
+	return code != "" && len(code) <= 64 && strings.Trim(code, "abcdefghijklmnopqrstuvwxyz0123456789_") == ""
+}
+
+func viewerAllowSentence(list []string) string {
+	return "Who can open it: you and " + strings.Join(list, ", ") + ", after signing in with a verified email"
+}

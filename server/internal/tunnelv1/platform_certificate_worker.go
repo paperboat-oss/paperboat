@@ -1,0 +1,486 @@
+package tunnelv1
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/paperboat-oss/paperboat/server/internal/db"
+	"github.com/paperboat-oss/paperboat/server/internal/tunnelcert"
+	"github.com/paperboat-oss/paperboat/server/internal/workers"
+	"github.com/paperboat-oss/paperboat/shared/certrenewal"
+)
+
+var (
+	ErrPlatformCertificateUnavailable = errors.New("platform certificate lifecycle is unavailable")
+	ErrPlatformCertificateNoEdges     = errors.New("platform certificate has no ready edge targets")
+)
+
+const defaultPlatformEdgeStaleAfter = 2 * time.Minute
+
+// PlatformEdgeTargetResolver supplies the exact current node/process and
+// assignment generations. Platform wildcards are distributed to every target
+// returned by this resolver; the worker never discovers edge DNS credentials
+// or falls back to the tunnel's native certificate store.
+type PlatformEdgeTargetResolver func(context.Context) ([]tunnelcert.EdgeTarget, error)
+
+// SQLPlatformEdgeTargetResolver selects the exact ready edge process set for
+// a platform distribution pass. The node process_epoch is the process fence;
+// platform certificates have no route assignment, so their assignment
+// generation is the stable value one. Heartbeats must not manufacture a new
+// certificate distribution generation on every reconciliation tick.
+type SQLPlatformEdgeTargetResolver struct {
+	db         *db.DB
+	staleAfter time.Duration
+	now        func() time.Time
+}
+
+func NewSQLPlatformEdgeTargetResolver(database *db.DB, staleAfter time.Duration, now func() time.Time) (*SQLPlatformEdgeTargetResolver, error) {
+	if database == nil || database.SQL() == nil {
+		return nil, fmt.Errorf("%w: database is required", ErrPlatformCertificateUnavailable)
+	}
+	if staleAfter <= 0 || staleAfter > 15*time.Minute {
+		staleAfter = defaultPlatformEdgeStaleAfter
+	}
+	if now == nil {
+		now = func() time.Time { return time.Now().UTC() }
+	}
+	return &SQLPlatformEdgeTargetResolver{db: database, staleAfter: staleAfter, now: now}, nil
+}
+
+func (r *SQLPlatformEdgeTargetResolver) Resolve(ctx context.Context) ([]tunnelcert.EdgeTarget, error) {
+	if r == nil || r.db == nil || r.db.SQL() == nil {
+		return nil, ErrPlatformCertificateUnavailable
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	now := r.now().UTC()
+	if now.IsZero() {
+		return nil, ErrPlatformCertificateUnavailable
+	}
+	rows, err := r.db.Queries().ListReadyPlatformEdgeTargetsV1(ctx, sql.NullTime{Time: now.Add(-r.staleAfter), Valid: true})
+	if err != nil {
+		return nil, err
+	}
+	result := make([]tunnelcert.EdgeTarget, 0, 8)
+	seen := make(map[string]struct{})
+	for _, row := range rows {
+		nodeID, processEpoch := row.ID, row.ProcessEpoch
+		edge := tunnelcert.EdgeTarget{NodeID: nodeID, ProcessEpoch: processEpoch, Generation: 1}
+		key := nodeID + "\x00" + processEpoch
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		if err := (tunnelcert.Domain{ID: "platform_edge_probe_v1", AccountID: "platform_edge_probe_v1", TargetKind: tunnelcert.TargetPlatformWildcard, Hostname: "*.edge.example.test", Generation: 1, Strategy: tunnelcert.StrategyPlatformDNS01, EdgeTargets: []tunnelcert.EdgeTarget{edge}}).Validate(); err != nil {
+			return nil, fmt.Errorf("%w: edge node %s returned invalid identity: %w", ErrPlatformCertificateUnavailable, nodeID, err)
+		}
+		seen[key] = struct{}{}
+		result = append(result, edge)
+	}
+	return tunnelcert.SortEdgeTargets(result), nil
+}
+
+type PlatformCertificateWorkerConfig struct {
+	Database               *db.DB
+	Bases                  tunnelcert.PlatformCertificateBases
+	EdgeTargets            PlatformEdgeTargetResolver
+	Issuer                 tunnelcert.Issuer
+	CAA                    tunnelcert.CAAInspector
+	Keys                   tunnelcert.MasterKeySource
+	MasterKeyReference     string
+	IssuerName             string
+	OwnerID                string
+	Distributor            tunnelcert.CertificateDistributor
+	Renewals               *certrenewal.Schedule
+	LockTTL                time.Duration
+	DistributionTimeout    time.Duration
+	MaxCertificateLifetime time.Duration
+	Now                    func() time.Time
+}
+
+// PlatformCertificateWorker reconciles the two built-in wildcard targets.
+// The coordinator remains the only code that issues, encrypts, stages,
+// activates, supersedes, distributes, or revokes certificate material.
+type PlatformCertificateWorker struct {
+	store       *tunnelcert.PlatformCertificateStore
+	targets     []tunnelcert.PlatformCertificateTargetDefinition
+	coordinator *tunnelcert.Coordinator
+	edgeTargets PlatformEdgeTargetResolver
+	renewals    *certrenewal.Schedule
+	issuerName  string
+	now         func() time.Time
+
+	mu        sync.Mutex
+	lastErr   error
+	observeMu sync.RWMutex
+	observe   func(context.Context, CertificateTelemetryEvent)
+}
+
+func NewPlatformCertificateWorker(config PlatformCertificateWorkerConfig) (*PlatformCertificateWorker, error) {
+	if config.Database == nil || config.Issuer == nil || config.CAA == nil || config.Keys == nil || config.MasterKeyReference == "" || config.OwnerID == "" || config.EdgeTargets == nil || config.Distributor == nil {
+		return nil, fmt.Errorf("%w: database, issuer, CAA, key source, references, owner, edge resolver, and distributor are required", ErrPlatformCertificateUnavailable)
+	}
+	definitions, err := tunnelcert.PlatformCertificateTargetDefinitions(config.Bases)
+	if err != nil {
+		return nil, fmt.Errorf("%w: target definitions: %w", ErrPlatformCertificateUnavailable, err)
+	}
+	store, err := tunnelcert.NewPlatformCertificateStore(config.Database)
+	if err != nil {
+		return nil, fmt.Errorf("%w: target store: %w", ErrPlatformCertificateUnavailable, err)
+	}
+	locks, err := tunnelcert.NewSQLIssuanceLock(config.Database)
+	if err != nil {
+		return nil, fmt.Errorf("%w: issuance lock: %w", ErrPlatformCertificateUnavailable, err)
+	}
+	now := config.Now
+	if now == nil {
+		now = func() time.Time { return time.Now().UTC() }
+	}
+	issuerName := config.IssuerName
+	if issuerName == "" {
+		issuerName = "letsencrypt"
+	}
+	coordinator, err := tunnelcert.NewCoordinator(tunnelcert.Config{
+		Store:                  store,
+		Locks:                  locks,
+		Keys:                   config.Keys,
+		Issuer:                 config.Issuer,
+		CAA:                    config.CAA,
+		Distributor:            config.Distributor,
+		MasterKeyReference:     config.MasterKeyReference,
+		IssuerName:             issuerName,
+		OwnerID:                config.OwnerID,
+		LockTTL:                config.LockTTL,
+		DistributionTimeout:    config.DistributionTimeout,
+		MaxCertificateLifetime: config.MaxCertificateLifetime,
+		Now:                    now,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: coordinator: %w", ErrPlatformCertificateUnavailable, err)
+	}
+	return &PlatformCertificateWorker{store: store, targets: definitions, coordinator: coordinator, edgeTargets: config.EdgeTargets, renewals: config.Renewals, issuerName: issuerName, now: now}, nil
+}
+
+// SetTelemetryObserver installs the same process-owned lifecycle adapter used
+// by user and tunnel certificate workers. Platform target IDs are emitted as
+// DomainID so existing certificate health and diagnostics retain one schema.
+func (w *PlatformCertificateWorker) SetTelemetryObserver(observer func(context.Context, CertificateTelemetryEvent)) error {
+	if w == nil || observer == nil {
+		return ErrInvalidInput
+	}
+	w.observeMu.Lock()
+	w.observe = observer
+	w.observeMu.Unlock()
+	return nil
+}
+
+func (w *PlatformCertificateWorker) emitTelemetry(ctx context.Context, targetID, certificateID, operation, outcome string, nextRetryAt time.Time) {
+	if w == nil {
+		return
+	}
+	w.observeMu.RLock()
+	observer := w.observe
+	w.observeMu.RUnlock()
+	if observer != nil {
+		observer(ctx, CertificateTelemetryEvent{DomainID: targetID, CertificateID: certificateID, Operation: operation, Outcome: outcome, NextRetryAt: nextRetryAt})
+	}
+}
+
+func (w *PlatformCertificateWorker) setLastError(err error) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.lastErr = err
+	w.mu.Unlock()
+}
+
+// Reconcile creates the durable target rows before reading them, then runs a
+// bounded coordinator pass. A failed renewal records a capped retry deadline
+// while leaving any active certificate and edge copies untouched.
+func (w *PlatformCertificateWorker) Reconcile(ctx context.Context, limit int) (int, error) {
+	if w == nil || w.store == nil || w.coordinator == nil || w.edgeTargets == nil || limit < 1 || limit > 500 {
+		return 0, ErrInvalidInput
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	now := w.now().UTC()
+	if err := w.store.EnsurePlatformTargets(ctx, w.targets, now); err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	edges, err := w.edgeTargets(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	edges = tunnelcert.SortEdgeTargets(edges)
+	if len(edges) == 0 {
+		return 0, ErrPlatformCertificateNoEdges
+	}
+	for _, edge := range edges {
+		if err := (tunnelcert.Domain{ID: "platform_edge_probe_v1", AccountID: "platform_edge_probe_v1", TargetKind: tunnelcert.TargetPlatformWildcard, Hostname: "*.edge.example.test", Generation: 1, Strategy: tunnelcert.StrategyPlatformDNS01, EdgeTargets: []tunnelcert.EdgeTarget{edge}}).Validate(); err != nil {
+			return 0, fmt.Errorf("%w: edge resolver returned invalid target: %w", ErrPlatformCertificateUnavailable, err)
+		}
+	}
+	platformTargets, err := w.store.ListPlatformTargets(ctx, limit)
+	if err != nil {
+		return 0, err
+	}
+	changed := 0
+	retryFailure := false
+	for _, target := range platformTargets {
+		if err := ctx.Err(); err != nil {
+			return changed, err
+		}
+		if target.DesiredState != "active" {
+			continue
+		}
+		current, found, err := w.coordinator.CurrentCertificate(ctx, target.ID)
+		if err != nil {
+			return changed, err
+		}
+		// A failed attempt is durable. Do not hammer the issuer while an active
+		// LKG remains usable, but still call Ensure with RenewalDue=false so a
+		// newly replaced edge can receive that LKG immediately.
+		usable := found && current.ExpiresAt.After(now)
+		if target.NextRetryAt.After(now) && !usable {
+			retryFailure = true
+			w.setLastError(platformRetryError(target.CertificateFailureCode))
+			continue
+		}
+		domain := platformDomain(target, edges, w.issuerName)
+		if found {
+			domain.CertificateReference = current.CertificateReference
+			domain.CertificateGeneration = current.CertificateGeneration
+			renewAt, err := w.coordinator.PlanRenewal(ctx, current, w.renewals, now)
+			if err != nil {
+				return changed, err
+			}
+			domain.RenewalDue = !usable || !renewAt.After(now) && !target.NextRetryAt.After(now)
+		} else {
+			domain.RenewalDue = true
+		}
+		hadCurrent := found
+		if err := ctx.Err(); err != nil {
+			return changed, err
+		}
+		result, ensureErr := w.coordinator.Ensure(ctx, domain)
+		if ensureErr != nil {
+			if attemptCutOff(ctx, ensureErr) {
+				return changed, ensureErr
+			}
+			operation := platformCertificateOperation(hadCurrent)
+			if !platformRetryable(ensureErr) {
+				w.emitTelemetry(ctx, target.ID, "", operation, "failed", time.Time{})
+				return changed, ensureErr
+			}
+			next := now.Add(certrenewal.RetryDelay(target.RetryCount + 1))
+			if err := w.store.MarkPlatformCertificateFailure(ctx, target.ID, platformFailureCode(ensureErr), next, now); err != nil {
+				w.emitTelemetry(ctx, target.ID, "", operation, "failed", next)
+				return changed, errors.Join(ensureErr, err)
+			}
+			retryFailure = true
+			w.setLastError(ensureErr)
+			if !expectedCertificateDeferral(ensureErr) {
+				workers.IterationFailure(ctx, "platform_certificate_reconciliation", "worker_iteration_failed", ensureErr)
+			}
+			w.emitTelemetry(ctx, target.ID, "", operation, "failed", next)
+			continue
+		}
+		certificate, found, err := w.coordinator.CurrentCertificate(ctx, target.ID)
+		if err != nil {
+			return changed, err
+		}
+		if !found || certificate.State != tunnelcert.StateActive || certificate.TargetKind != tunnelcert.TargetPlatformWildcard || certificate.Hostname != target.Hostname {
+			w.emitTelemetry(ctx, target.ID, "", platformCertificateOperation(hadCurrent), "failed", now.Add(time.Minute))
+			return changed, tunnelcert.ErrGenerationConflict
+		}
+		if !platformTargetAlreadyReady(target, certificate) {
+			if err := w.store.MarkPlatformCertificateReady(ctx, target.ID, certificate.CertificateReference, certificate.ExpiresAt, now); err != nil {
+				w.emitTelemetry(ctx, target.ID, certificate.ID, platformCertificateOperation(hadCurrent), "failed", now.Add(time.Minute))
+				return changed, err
+			}
+		}
+		w.emitTelemetry(ctx, target.ID, certificate.ID, platformCertificateOperation(hadCurrent), "success", time.Time{})
+		if result.Issued {
+			changed++
+		}
+	}
+	if !retryFailure {
+		// A pass is complete only after every target was visited and its
+		// projection was marked ready. A later success therefore clears a
+		// transient error, while a partial pass with a retryable target leaves
+		// the failure visible to health and diagnostics.
+		w.setLastError(nil)
+	}
+	return changed, nil
+}
+
+func platformCertificateOperation(hadCurrent bool) string {
+	if hadCurrent {
+		return "renew"
+	}
+	return "issue"
+}
+
+func platformDomain(target tunnelcert.PlatformCertificateTarget, edges []tunnelcert.EdgeTarget, issuerName string) tunnelcert.Domain {
+	return tunnelcert.Domain{
+		ID: target.ID, AccountID: target.AccountID, TargetKind: tunnelcert.TargetPlatformWildcard,
+		Hostname: target.Hostname, ChallengeReference: target.ChallengeReference,
+		Generation: target.Generation, Strategy: tunnelcert.StrategyPlatformDNS01, CAAState: "unknown", CertificateReference: target.CertificateReference,
+		Issuer: issuerName, EdgeTargets: append([]tunnelcert.EdgeTarget(nil), edges...),
+	}
+}
+
+func platformRetryable(err error) bool {
+	return errors.Is(err, tunnelcert.ErrIssuerUnavailable) || errors.Is(err, tunnelcert.ErrIssuerRateLimited) || errors.Is(err, tunnelcert.ErrCAAUnavailable) || errors.Is(err, tunnelcert.ErrCAABlocked) || errors.Is(err, tunnelcert.ErrDNSChallengeUnavailable) || errors.Is(err, tunnelcert.ErrDNSChallengePending) || errors.Is(err, tunnelcert.ErrCertificateNotReady) || errors.Is(err, tunnelcert.ErrDistributionUnavailable) || errors.Is(err, tunnelcert.ErrIssuanceLocked)
+}
+
+func platformFailureCode(err error) string {
+	switch {
+	case errors.Is(err, tunnelcert.ErrIssuerRateLimited):
+		return "issuer_rate_limited"
+	case errors.Is(err, tunnelcert.ErrIssuerUnavailable):
+		return "issuer_unavailable"
+	case errors.Is(err, tunnelcert.ErrCAABlocked):
+		return "caa_blocked"
+	case errors.Is(err, tunnelcert.ErrCAAUnavailable):
+		return "caa_unavailable"
+	case errors.Is(err, tunnelcert.ErrDNSChallengePending):
+		return "dns_challenge_pending"
+	case errors.Is(err, tunnelcert.ErrDNSChallengeUnavailable):
+		return "dns_challenge_unavailable"
+	case errors.Is(err, tunnelcert.ErrCertificateNotReady):
+		return "edge_not_ready"
+	case errors.Is(err, tunnelcert.ErrIssuanceLocked):
+		return "issuance_locked"
+	default:
+		return "distribution_unavailable"
+	}
+}
+
+func platformRetryError(code string) error {
+	switch code {
+	case "issuer_rate_limited":
+		return tunnelcert.ErrIssuerRateLimited
+	case "issuer_unavailable":
+		return tunnelcert.ErrIssuerUnavailable
+	case "caa_blocked":
+		return tunnelcert.ErrCAABlocked
+	case "caa_unavailable":
+		return tunnelcert.ErrCAAUnavailable
+	case "dns_challenge_pending":
+		return tunnelcert.ErrDNSChallengePending
+	case "dns_challenge_unavailable":
+		return tunnelcert.ErrDNSChallengeUnavailable
+	case "edge_not_ready":
+		return tunnelcert.ErrCertificateNotReady
+	case "issuance_locked":
+		return tunnelcert.ErrIssuanceLocked
+	case "distribution_unavailable":
+		return tunnelcert.ErrDistributionUnavailable
+	default:
+		return ErrPlatformCertificateUnavailable
+	}
+}
+
+// platformTargetAlreadyReady is true when the target row already records this certificate as ready: the worker
+// reconciles every tick and must not rewrite an unchanged row.
+func platformTargetAlreadyReady(target tunnelcert.PlatformCertificateTarget, certificate tunnelcert.StoredCertificate) bool {
+	return target.CertificateState == "ready" && target.CertificateReference == certificate.CertificateReference &&
+		target.CertificateExpiresAt.Equal(certificate.ExpiresAt) && target.CertificateFailureCode == "" &&
+		target.RetryCount == 0 && target.NextRetryAt.IsZero()
+}
+
+// Revoke revokes through the coordinator path of user certificates, then disables the target so that a background
+// renewal cannot bring it back.
+func (w *PlatformCertificateWorker) Revoke(ctx context.Context, targetID, reason string) error {
+	if w == nil || w.store == nil || w.coordinator == nil || !validPlatformTargetID(targetID) {
+		return ErrInvalidInput
+	}
+	now := w.now().UTC()
+	if reason == "" {
+		reason = "platform_certificate_revoked"
+	}
+	if _, err := w.coordinator.Revoke(ctx, targetID, reason); err != nil {
+		if markErr := w.store.MarkPlatformTargetRevoked(ctx, targetID, reason, now); markErr != nil {
+			return errors.Join(err, markErr)
+		}
+		return err
+	}
+	return w.store.MarkPlatformTargetRevoked(ctx, targetID, reason, now)
+}
+
+func (w *PlatformCertificateWorker) Worker(interval time.Duration, limit int) workers.Worker {
+	return func(ctx context.Context) error {
+		if w == nil || w.store == nil || w.coordinator == nil || w.edgeTargets == nil || interval <= 0 || limit < 1 || limit > 500 {
+			return ErrInvalidInput
+		}
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			finishProgress := workers.BeginIteration(ctx, interval)
+			cycleErr := func() error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if _, err := w.coordinator.ReconcileRevocations(ctx, limit); err != nil && !errors.Is(err, context.Canceled) {
+					workers.IterationFailure(ctx, "platform_certificate_revocations", "platform_certificate_revocation_failed", err)
+					w.setLastError(err)
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if _, err := w.coordinator.ReconcileDistributionCleanup(ctx, limit); err != nil && !errors.Is(err, context.Canceled) {
+					workers.IterationFailure(ctx, "platform_certificate_cleanup", "platform_certificate_cleanup_failed", err)
+					w.setLastError(err)
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if _, err := w.Reconcile(ctx, limit); err != nil && !errors.Is(err, context.Canceled) {
+					if !errors.Is(err, ErrPlatformCertificateNoEdges) { // the server waits for its first node
+						workers.IterationFailure(ctx, "platform_certificate_reconciliation", "platform_certificate_reconcile_failed", err)
+					}
+					w.setLastError(err)
+				}
+
+				return nil
+			}()
+			finishProgress(cycleErr)
+			if cycleErr != nil {
+				return cycleErr
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-ticker.C:
+			}
+		}
+	}
+}
+
+var _ func(*PlatformCertificateWorker, time.Duration, int) workers.Worker = (*PlatformCertificateWorker).Worker
+
+func validPlatformTargetID(id string) bool {
+	return id == tunnelcert.PlatformPublicTargetID || id == tunnelcert.PlatformRuntimeTargetID
+}

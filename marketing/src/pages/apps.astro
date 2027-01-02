@@ -1,0 +1,137 @@
+---
+import type { ImageMetadata } from "astro"
+import { Image } from "astro:assets"
+import "../styles/front.css"
+import Page from "../layouts/Page.astro"
+import Install from "../components/Install.astro"
+import MenuBarPicture from "../components/MenuBarPicture.astro"
+import NightEnd from "../components/NightEnd.astro"
+import Cells from "../components/front/Cells.astro"
+import Part from "../components/front/Part.astro"
+import Shot from "../components/front/Shot.astro"
+import Split from "../components/front/Split.astro"
+import home from "../assets/apps/android-home.png"
+import terminals from "../assets/apps/android-terminals.png"
+import { breadcrumbSchema } from "../schema"
+import { androidUrl, consoleUrl, docsUrl } from "../site"
+
+const menu = [
+  ["Every machine at hand", "Open a terminal on one, or copy its SSH command."],
+  ["Exit node", "Browse through a machine at home with one click."],
+  ["Your Inbox", "It tells you when a file has arrived."],
+] as const
+const android = [
+  ["Terminals", "The ones you left open on the computer, with the keys a phone lacks."],
+  ["Private addresses", "With its VPN on, every app on the phone opens your machines by name."],
+  ["Files", "Share from any app to a machine, or to another phone."],
+  [
+    androidUrl ? "Android 13 or newer" : "Coming with the next release",
+    "An early version, not tuned yet for tablets and foldables.",
+  ],
+] as const
+const soon = [
+  ["iPhone and iPad", "Until there is an app, the web console works in the browser."],
+  ["Desktop app", "Until then there are <code>pb</code>, the menu bar app and the web console."],
+] as const
+---
+
+<Page
+  title="Apps for every machine | Paperboat"
+  description="Install Paperboat on macOS, Linux and Windows, open the web console in any browser, or try the early Android app."
+  schema={[breadcrumbSchema(Astro.site, [["Apps", "/apps/"]])]}
+>
+  <div class="front">
+    <section class="top">
+      <div class="sheet beside">
+        <div class="page-head">
+          <div>
+            <h1>Get Paperboat</h1>
+            <p class="lead">
+              One command installs <code>pb</code> and the menu bar app. Macs with Apple silicon, Linux on amd64 and
+              arm64, Windows 11 and Windows Server 2022 or newer.
+            </p>
+            <div class="install"><Install /></div>
+          </div>
+        </div>
+        <div class="scene whole wide mac"><MenuBarPicture exitNode="homelab" /></div>
+        <Cells items={menu} />
+      </div>
+    </section>
+
+    <Part
+      id="console-title"
+      title="In any browser"
+      lead="The web console has your machines, terminals, tunnels, files, team and billing. Nothing to install."
+      link={["Open the console", consoleUrl]}
+      dark
+    >
+      <div class="scene whole wide g-sage">
+        <Shot
+          name="machines"
+          alt="The web console: seven machines with their addresses, what runs on each and its version"
+        />
+      </div>
+    </Part>
+
+    <Part
+      id="android-title"
+      title="On your Android phone"
+      link={androidUrl ? ["Download the APK", androidUrl] : ["Read about it", new URL("/phone-app", docsUrl).href]}
+    >
+      <Split items={android} scene="fuji">
+        <div class="phones">
+          {[
+            [home, "The Android app's home screen: the VPN switch, an exit node and the list of machines"],
+            [terminals, "The Android app's terminals: one needs an answer, one is working, one is done"],
+          ].map(([src, alt]) => (
+            <Image
+              src={src as ImageMetadata}
+              alt={alt as string}
+              widths={[260, 520, 780]}
+              sizes="260px"
+              format="webp"
+            />
+          ))}
+        </div>
+      </Split>
+    </Part>
+
+    <Part id="soon-title" title="Coming soon"><Cells items={soon} /></Part>
+  </div>
+  <NightEnd />
+</Page>
+
+<style>
+  .install {
+    margin-top: 28px;
+  }
+
+  .beside > .mac {
+    min-height: 460px;
+  }
+
+  .beside > :global(.cells) {
+    grid-column: 1 / -1;
+  }
+
+  .phones {
+    display: flex;
+    justify-content: center;
+    gap: clamp(12px, 3vw, 40px);
+    width: 100%;
+  }
+
+  .phones :global(img) {
+    width: min(260px, 46%);
+    height: auto;
+    border: clamp(4px, 0.6vw, 8px) solid #121212;
+    border-radius: clamp(20px, 3vw, 38px);
+    box-shadow: 0 24px 60px rgb(10 20 40 / 0.35);
+  }
+
+  @media (max-width: 960px) {
+    .beside > .mac.scene.whole {
+      min-height: 400px;
+    }
+  }
+</style>
