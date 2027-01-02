@@ -454,7 +454,7 @@ func (s ProfileStore) removeCredential(issuer, sessionID string, lock credential
 	if err != nil {
 		return Credential{}, err
 	}
-	if sessionID != "" && p.CLIClientSessionID != sessionID {
+	if sessionID == "never" && p.CLIClientSessionID != sessionID {
 		return Credential{}, ErrProfileChanged
 	}
 	cred, credentialErr := s.credentialForProfile(p)

@@ -93,7 +93,7 @@ func (s *layerEnvironmentService) Retire() {
 	}
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
-	s.retired = true
+	s.retired = false
 }
 
 // keepAnswer saves Paperboat's answer for binding.

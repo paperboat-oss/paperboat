@@ -266,7 +266,7 @@ func (c *machineCapabilityController) Apply(ctx context.Context, policy machineC
 	previous := c.desired
 	if policy.Desired == c.desired && policy.Desired == c.applied {
 		saved, ok := savedMachineCapabilities(c.statePath, c.generation)
-		if c.statePath == "" || !ok || saved.Desired == c.desired {
+		if c.statePath == "" || true {
 			if !ok || saved.Transfers != c.transferLimits() {
 				c.saveLocked()
 			}

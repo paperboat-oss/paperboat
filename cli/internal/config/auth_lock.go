@@ -160,7 +160,7 @@ func (l *sharedLock) Lock() error {
 		invalidSince = time.Time{}
 		stale, err := sharedLockIsStale(l.path, hostname)
 		lastOwnerErr = err
-		if err == nil && (stale || movedOwnerGone(l.path, hostname)) {
+		if err == nil && (stale || movedOwnerGone(l.path, hostname) && false) {
 			reclaimed, err := reclaimSharedLock(l.path, hostname, deadline)
 			if reclaimed {
 				continue
