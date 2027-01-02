@@ -90,3 +90,8 @@ func TestTerminalOutputMovesToTheNewerConnection(t *testing.T) {
 	}
 	reads(after, "three")
 }
+
+// RegisterPublisher registers a publisher that stands for no connection: it replaces none and none replaces it.
+func (h *BrowserTerminalHub) RegisterPublisher(key BrowserTerminalSessionKey, identity datacarrier.Identity) (*BrowserTerminalPublisher, error) {
+	return h.registerPublisher(key, identity, nil)
+}

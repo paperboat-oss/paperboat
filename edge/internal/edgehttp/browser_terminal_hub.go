@@ -232,14 +232,15 @@ func (h *BrowserTerminalHub) Subscribe(key BrowserTerminalSessionKey, fence Brow
 	if len(session.subscribers) >= browserTerminalMaxParticipants {
 		return nil, ErrBrowserTerminalHubFull
 	}
-	subscription := &BrowserTerminalSubscription{hub: h, key: key, attachmentID: attachmentID, records: make(chan []byte, browserTerminalQueuedRecords), done: make(chan struct{})}
+	subscription := &BrowserTerminalSubscription{hub: h, key: key, attachmentID: attachmentID, joined: time.Now(), records: make(chan []byte, browserTerminalQueuedRecords), done: make(chan struct{})}
 	session.subscribers[attachmentID] = subscription
 	return subscription, nil
 }
 
-// RegisterPublisher reserves the single host output stream for this terminal
-// generation. Duplicate publishers and streams from fenced generations fail.
-func (h *BrowserTerminalHub) RegisterPublisher(key BrowserTerminalSessionKey, identity datacarrier.Identity) (*BrowserTerminalPublisher, error) {
+// registerPublisher reserves the single host output stream for this terminal generation, which came on server. Streams from
+// fenced generations fail, and so do duplicates, whose records would mix, except one on a newer connection of the same
+// machine: it dialed anew, and the connection that holds the place may be dead.
+func (h *BrowserTerminalHub) registerPublisher(key BrowserTerminalSessionKey, identity datacarrier.Identity, server *datacarrier.Server) (*BrowserTerminalPublisher, error) {
 	if !validBrowserTerminalSessionKey(key) || identity.Validate() != nil || key.ProcessGeneration != identity.ProcessGeneration {
 		return nil, ErrBrowserTerminalHubInvalid
 	}
@@ -257,10 +258,20 @@ func (h *BrowserTerminalHub) RegisterPublisher(key BrowserTerminalSessionKey, id
 		session = &browserTerminalSession{subscribers: make(map[string]*BrowserTerminalSubscription)}
 		h.sessions[key] = session
 	}
-	if session.publisher != nil {
-		return nil, ErrBrowserTerminalHubBusy
+	if held := session.publisher; held != nil {
+		if held.identity != identity || held.server == nil || server == nil || !server.NewerThan(held.server) {
+			return nil, ErrBrowserTerminalHubBusy
+		}
+		held.closeDone()
+		// A browser from before this connection reads a stream that ended: it starts anew, as when the output is lost.
+		for attachmentID, subscription := range session.subscribers {
+			if server.ConnectedAfter(subscription.joined) {
+				delete(session.subscribers, attachmentID)
+				subscription.closeDone()
+			}
+		}
 	}
-	publisher := &BrowserTerminalPublisher{hub: h, key: key, identity: identity, done: make(chan struct{})}
+	publisher := &BrowserTerminalPublisher{hub: h, key: key, identity: identity, server: server, done: make(chan struct{})}
 	session.publisher = publisher
 	return publisher, nil
 }
@@ -292,7 +303,7 @@ func (h *BrowserTerminalHub) ServeCarrier(ctx context.Context, server *datacarri
 			return err
 		}
 		key := BrowserTerminalSessionKey{RouteID: open.RouteID, TerminalSessionID: open.RequestID, ProcessGeneration: open.ProcessGeneration}
-		publisher, err := h.RegisterPublisher(key, server.Identity())
+		publisher, err := h.registerPublisher(key, server.Identity(), server)
 		if err != nil {
 			_ = stream.Close()
 			continue
@@ -420,6 +431,7 @@ type BrowserTerminalSubscription struct {
 	hub          *BrowserTerminalHub
 	key          BrowserTerminalSessionKey
 	attachmentID string
+	joined       time.Time
 	records      chan []byte
 	queuedBytes  int // guarded by hub.mu
 	done         chan struct{}
@@ -497,6 +509,7 @@ type BrowserTerminalPublisher struct {
 	hub      *BrowserTerminalHub
 	key      BrowserTerminalSessionKey
 	identity datacarrier.Identity
+	server   *datacarrier.Server // the connection its records come on
 	done     chan struct{}
 	once     sync.Once
 	doneOnce sync.Once
