@@ -146,3 +146,49 @@ func TestARetiredWorkerFollowsTheFileTransferLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// SSH is turned off and on again while an update hands over, and only the old worker heard of the off: the new one, told on
+// both times, puts the file right and turns SSH on again, for the old one took the shared keys away.
+func TestAWorkerPutsRightWhatTheOtherOneSaved(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "machine-capabilities.json")
+	on := machineCapabilityPolicy{Schema: machineCapabilitiesSchemaV1, Desired: machineCapabilitySelection{Terminal: true, ManagedSSH: true}}
+	off := machineCapabilityPolicy{Schema: machineCapabilitiesSchemaV1, Desired: machineCapabilitySelection{Terminal: true}}
+	old := newMachineCapabilityController(nil)
+	old.Persist(path, 4)
+	type change struct{ previous, next machineCapabilitySelection }
+	var changes []change
+	failure := errors.New("not turned on yet")
+	next := newMachineCapabilityController(func(_ context.Context, previous, next machineCapabilitySelection) error {
+		changes = append(changes, change{previous, next})
+		if len(changes) == 2 {
+			return failure
+		}
+		return nil
+	})
+	next.Persist(path, 4)
+	for _, worker := range []*machineCapabilityController{old, next} {
+		if err := worker.Apply(t.Context(), on); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := old.Apply(t.Context(), off); err != nil {
+		t.Fatal(err)
+	}
+	if next.managedSSHOn() {
+		t.Fatal("the new worker does not see what the old one saved")
+	}
+	if err := next.Apply(t.Context(), on); !errors.Is(err, failure) {
+		t.Fatalf("turning SSH on again = %v", err)
+	}
+	for range 2 { // the failure is tried again, and then there is nothing left to do
+		if err := next.Apply(t.Context(), on); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !next.managedSSHOn() {
+		t.Fatal("SSH stays off")
+	}
+	if len(changes) != 3 || changes[1] != (change{off.Desired, on.Desired}) {
+		t.Fatalf("changes = %+v", changes)
+	}
+}
