@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -480,6 +481,37 @@ func TestNoSessionLoadsWhileSigningOut(t *testing.T) {
 	var u *userError
 	if !errors.As(err, &u) || u.code != "signed_out" {
 		t.Fatalf("currentSession while signing out = %v, want signed_out", err)
+	}
+}
+
+// A caller that took the core before an account switch closed it must not start the old account again in it: the VPN
+// would be served by a core that nothing stops, and take other apps' name lookups.
+func TestAClosedCoreOpensNoSessionAndNoVPN(t *testing.T) {
+	c, _ := apiCore(t, func(w http.ResponseWriter, _ *http.Request) { refuse(w, http.StatusBadRequest, "invalid_request") })
+	c.Close()
+	_, err := c.currentSession()
+	var u *userError
+	if !errors.As(err, &u) || u.code != "busy" {
+		t.Fatalf("currentSession of a closed core = %v, want busy", err)
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	fd, err := syscall.Dup(int(r.Fd()))
+	_ = r.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.StartVPN(fd); err == nil || !strings.Contains(err.Error(), `"busy"`) {
+		t.Errorf("StartVPN on a closed core = %v, want busy", err)
+	}
+	if c.vpnState()["state"] != "off" {
+		t.Error("a closed core serves a VPN")
+	}
+	if _, err := w.Write([]byte("x")); !errors.Is(err, syscall.EPIPE) {
+		t.Errorf("the TUN is still open: write = %v", err)
 	}
 }
 

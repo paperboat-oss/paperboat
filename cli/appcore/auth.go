@@ -146,6 +146,9 @@ func versionFailure(step string, err error) error {
 func (c *Core) currentSession() (*session, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.lifetime.Err() != nil { // closed: a caller that still holds this core must not start its account again
+		return nil, failure("busy", "Paperboat is switching accounts. Try again in a moment.", nil)
+	}
 	if c.session != nil {
 		return c.session, nil
 	}

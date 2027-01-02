@@ -336,12 +336,12 @@ func (c *Core) state(a arguments) (any, error) {
 // Close stops every terminal, transfer and the VPN. Kotlin calls it when the process ends.
 func (c *Core) Close() {
 	c.stopDiagnostics()
-	c.StopVPN()
+	c.stop() // first: no session is loaded again from here on
 	c.mu.Lock()
 	s := c.session
 	c.session = nil
 	c.mu.Unlock()
-	c.stop()
+	c.StopVPN() // after the session went: a VPN still starting either is stopped here or finds it gone
 	if s != nil {
 		s.close()
 	}
