@@ -313,15 +313,15 @@ func (s *Service) createSharedTerminalAccessSession(ctx context.Context, in dbsq
 			return ErrTerminalSessionNotFound
 		}
 		var team, role string
-		var tg, mg, bg, gg, pg uint64
-		err := tx.QueryRow(ctx, `SELECT d.team_id,d.role,d.team_generation,d.membership_generation,d.binding_generation,d.grant_generation,d.process_generation FROM (SELECT b.team_id,terminal_session_role($1,$2) role,t.generation team_generation,m.membership_generation,b.generation binding_generation,b.terminal_process_generation process_generation,CASE WHEN sg.account_id IS NOT NULL THEN sg.generation ELSE ag.generation END grant_generation FROM team_resource_bindings b JOIN teams t USING(team_id) JOIN team_members m ON m.team_id=b.team_id AND m.account_id=$1 LEFT JOIN team_terminal_session_grants sg ON sg.team_id=b.team_id AND sg.terminal_session_id=$2 AND sg.audience='selected_member' AND sg.account_id=$1 LEFT JOIN team_terminal_session_grants ag ON ag.team_id=b.team_id AND ag.terminal_session_id=$2 AND ag.audience='all_members' WHERE b.resource_kind='terminal_session' AND b.resource_id=$2 AND b.active AND m.active AND t.deleted_at IS NULL) d WHERE d.role IN ('viewer','interactive') ORDER BY d.team_id LIMIT 1`, in.UserID, want.SessionID).Scan(&team, &role, &tg, &mg, &bg, &gg, &pg)
+		var mg, bg, gg, pg uint64
+		err := tx.QueryRow(ctx, `SELECT d.team_id,d.role,d.membership_generation,d.binding_generation,d.grant_generation,d.process_generation FROM (SELECT b.team_id,terminal_session_role($1,$2) role,m.membership_generation,b.generation binding_generation,b.terminal_process_generation process_generation,CASE WHEN sg.account_id IS NOT NULL THEN sg.generation ELSE ag.generation END grant_generation FROM team_resource_bindings b JOIN teams t USING(team_id) JOIN team_members m ON m.team_id=b.team_id AND m.account_id=$1 LEFT JOIN team_terminal_session_grants sg ON sg.team_id=b.team_id AND sg.terminal_session_id=$2 AND sg.audience='selected_member' AND sg.account_id=$1 LEFT JOIN team_terminal_session_grants ag ON ag.team_id=b.team_id AND ag.terminal_session_id=$2 AND ag.audience='all_members' WHERE b.resource_kind='terminal_session' AND b.resource_id=$2 AND b.active AND m.active AND t.deleted_at IS NULL) d WHERE d.role IN ('viewer','interactive') ORDER BY d.team_id LIMIT 1`, in.UserID, want.SessionID).Scan(&team, &role, &mg, &bg, &gg, &pg)
 		if exactNoRows(err) {
 			return ErrTerminalSessionNotFound
 		}
 		if err != nil {
 			return err
 		}
-		if team != want.TeamID || role != want.Role || tg != want.TeamGeneration || mg != want.MembershipGeneration || bg != want.BindingGeneration || gg != want.GrantGeneration || pg != want.ProcessGeneration {
+		if team != want.TeamID || role != want.Role || mg != want.MembershipGeneration || bg != want.BindingGeneration || gg != want.GrantGeneration || pg != want.ProcessGeneration {
 			return ErrTerminalSessionNotFound
 		}
 		in.CredentialKind = machineCredentialSigned

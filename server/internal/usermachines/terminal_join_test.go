@@ -56,7 +56,8 @@ func TestPostgresTerminalJoinExactAuthorityAndIdempotency(t *testing.T) {
 		}{
 			{`ALTER TABLE paperboat.audit_events DISABLE TRIGGER audit_events_append_only`, nil},
 			{`DELETE FROM paperboat.audit_events WHERE resource_type='team' AND resource_id=$1`, []any{team}},
-			{`DELETE FROM paperboat.user_machine_access_sessions WHERE id=$1`, []any{access}},
+			{`DELETE FROM paperboat.user_machine_access_sessions WHERE user_machine_id=$1`, []any{machine}},
+			{`DELETE FROM paperboat.cli_client_sessions WHERE user_id=$1`, []any{member}},
 			{`DELETE FROM paperboat.billing_workspaces WHERE team_id=$1`, []any{team}},
 			{`DELETE FROM paperboat.teams WHERE team_id=$1`, []any{team}},
 			{`DELETE FROM paperboat.user_machine_terminal_sessions WHERE id=$1`, []any{session}},
@@ -133,6 +134,22 @@ func TestPostgresTerminalJoinExactAuthorityAndIdempotency(t *testing.T) {
 	var actor string
 	if err = database.SQL().QueryRowContext(ctx, `SELECT count(*),min(actor_user_id) FROM paperboat.audit_events WHERE resource_id=$1 AND event_type='terminal.joined'`, team).Scan(&count, &actor); err != nil || count != 1 || actor != member {
 		t.Fatalf("audit count=%d actor=%s err=%v", count, actor, err)
+	}
+	// An invitation moves only the team's number: the next attachment joins, and a session that was being opened opens.
+	cli := "cli_" + suffix
+	for _, q := range []string{`UPDATE paperboat.teams SET generation=generation+1 WHERE team_id=$1`,
+		`INSERT INTO paperboat.cli_client_sessions(id,user_id,client_id,client_label,device_type,os,scopes,state,created_at,approved_at) SELECT '` + cli + `',account_id,'` + cli + `','phone','app','ios',ARRAY['machines:connect'],'active',now(),now() FROM paperboat.team_members WHERE team_id=$1 AND account_id<>'` + owner + `'`} {
+		if _, err = database.SQL().ExecContext(ctx, q, team); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = s.RecordTerminalJoin(ctx, project, machine, TerminalJoinObservation{access, session, "att_two"}); err != nil {
+		t.Errorf("join after an invitation: %v", err)
+	}
+	params := sharedTerminalAccessParams(decision, member, cli, machine, project)
+	params.ID, params.HelperTerminalSessionID, params.ExpiresAt = access+"_two", "jti_two_"+suffix, time.Now().Add(time.Minute)
+	if err = s.createSharedTerminalAccessSession(ctx, params, "", decision, false); err != nil {
+		t.Errorf("open during an invitation: %v", err)
 	}
 	if _, err = database.SQL().ExecContext(ctx, `UPDATE paperboat.billing_workspaces SET period_end=now()-interval '1 second' WHERE team_id=$1`, team); err != nil {
 		t.Fatal(err)

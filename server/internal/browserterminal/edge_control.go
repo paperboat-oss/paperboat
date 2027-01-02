@@ -75,7 +75,7 @@ func (g *Gateway) edgeHostURL(input EdgeControlRequest, nodeID, processEpoch str
 // matchesTicket reports whether the current decision still is the one the ticket was issued for. The ticket names the
 // machine's runtime hostname, not an edge: holdsRoute decides whether the redeeming edge may serve it.
 func matchesTicket(decision Decision, ticket Ticket, urlValue *url.URL) bool {
-	return validDecision(decision, ticket.subjectID(), ticket.TerminalSessionID) && decision.Role == ticket.Role && decision.PolicyGeneration == ticket.PolicyGeneration && decision.TeamGeneration == ticket.TeamGeneration && decision.MembershipGeneration == ticket.MembershipGeneration && decision.BindingGeneration == ticket.BindingGeneration && decision.HostWSSURL == urlValue.String()
+	return validDecision(decision, ticket.subjectID(), ticket.TerminalSessionID) && decision.Role == ticket.Role && decision.PolicyGeneration == ticket.PolicyGeneration && decision.MembershipGeneration == ticket.MembershipGeneration && decision.BindingGeneration == ticket.BindingGeneration && decision.HostWSSURL == urlValue.String()
 }
 
 // holdsRoute reports whether the edge process currently holds a valid carrier for the decision's route, the only edge

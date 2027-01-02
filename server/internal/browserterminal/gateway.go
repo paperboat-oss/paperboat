@@ -227,12 +227,13 @@ func sameDecision(a, b Decision) bool {
 }
 
 // sameAccess reports whether b grants the access a did: who, which terminal, role and every generation that
-// fences it. An attached terminal is checked with it, not sameDecision: its route moving to another edge (a pb
+// fences it. The team's own number is not one: it moves with an invitation, and b was decided from the rows as they
+// are. An attached terminal is checked with it, not sameDecision: its route moving to another edge (a pb
 // update's new worker activates its own carrier) is routing, and the edge holding the terminal keeps serving it,
 // as Teleport's connection monitor ends a session for a lock or an expired certificate, never a proxy change
 // (lib/srv/monitor.go).
 func sameAccess(a, b Decision) bool {
-	return validDecision(b, a.UserID, a.TerminalSessionID) && a.GuestSessionID == b.GuestSessionID && a.Role == b.Role && a.PolicyGeneration == b.PolicyGeneration && a.TeamGeneration == b.TeamGeneration && a.MembershipGeneration == b.MembershipGeneration && a.BindingGeneration == b.BindingGeneration && a.MachineID == b.MachineID && a.Inbox == b.Inbox && a.InspectorCredentialID == b.InspectorCredentialID && a.RecordingID == b.RecordingID && a.EnvironmentID == b.EnvironmentID && a.OwnerAccountID == b.OwnerAccountID && a.WorkspaceID == b.WorkspaceID
+	return validDecision(b, a.UserID, a.TerminalSessionID) && a.GuestSessionID == b.GuestSessionID && a.Role == b.Role && a.PolicyGeneration == b.PolicyGeneration && a.MembershipGeneration == b.MembershipGeneration && a.BindingGeneration == b.BindingGeneration && a.MachineID == b.MachineID && a.Inbox == b.Inbox && a.InspectorCredentialID == b.InspectorCredentialID && a.RecordingID == b.RecordingID && a.EnvironmentID == b.EnvironmentID && a.OwnerAccountID == b.OwnerAccountID && a.WorkspaceID == b.WorkspaceID
 }
 
 func scopeForRole(role string) string {

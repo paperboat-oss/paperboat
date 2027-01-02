@@ -539,7 +539,7 @@ func sameTerminalBrowserDecision(want, got TerminalBrowserDecision) bool {
 		want.MachineAccountID == got.MachineAccountID &&
 		want.WorkspaceID == got.WorkspaceID && want.SessionID == got.SessionID && want.Role == got.Role && want.PolicyGeneration == got.PolicyGeneration &&
 		want.MachineID == got.MachineID && want.EnvironmentID == got.EnvironmentID &&
-		want.HostWSSURL == got.HostWSSURL && want.TeamID == got.TeamID && want.TeamGeneration == got.TeamGeneration &&
+		want.HostWSSURL == got.HostWSSURL && want.TeamID == got.TeamID &&
 		want.MembershipGeneration == got.MembershipGeneration && want.BindingGeneration == got.BindingGeneration
 }
 
