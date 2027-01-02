@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
+	"github.com/paperboat-oss/paperboat/shared/diagnosticlog"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -133,6 +134,7 @@ func (c *Client) ensure(ctx context.Context) (*clientConn, error) {
 			return old, nil
 		}
 		err := classify(context.Cause(old.conn.Context()))
+		diagnosticlog.Trace("RM quic ended", "to", c.config.Address, "error", err)
 		old.workers.Wait()
 		c.current = nil
 		c.observed.Store(nil)
@@ -169,6 +171,7 @@ func (c *Client) ensure(ctx context.Context) (*clientConn, error) {
 	config.MinVersion = tls.VersionTLS13
 	conn, err := quicdial.Dial(dialCtx, c.config.Address, config, quicConfig(), false)
 	if err != nil {
+		diagnosticlog.Trace("RM quic no dial", "to", c.config.Address, "error", err)
 		err = classify(err)
 		if rememberRefusal(err) {
 			c.refusal, c.refusedToken = err, token
@@ -176,6 +179,7 @@ func (c *Client) ensure(ctx context.Context) (*clientConn, error) {
 		return nil, err
 	}
 	fail := func(err error) (*clientConn, error) {
+		diagnosticlog.Trace("RM quic refused", "to", c.config.Address, "error", classify(err))
 		conn.CloseWithError(0, "relay setup failed")
 		err = classify(err)
 		if rememberRefusal(err) {
@@ -207,6 +211,7 @@ func (c *Client) ensure(ctx context.Context) (*clientConn, error) {
 	cc := &clientConn{token: token, namespace: c.config.Namespace, generationDisco: c.config.GenerationDisco, conn: conn, stream: stream, receive: make(chan packet, receiveDepth), generation: c.generation, pings: make(map[[8]byte]chan struct{})}
 	c.current = cc
 	c.observed.Store(cc)
+	diagnosticlog.Trace("RM quic connected", "to", c.config.Address)
 	cc.workers.Add(3)
 	go c.readControl(cc)
 	go c.readData(cc)

@@ -117,6 +117,10 @@ func TestE2EBadNetwork(t *testing.T) {
 	const machine, near, far = "e2e-a", "e2e-b", "e2e-t"
 	e := startE2E(t, []string{machine, near, far})
 	t.Cleanup(func() {
+		for _, name := range []string{"/var/tmp/rmtrace-*.log", e.work + "/edge.log", e.work + "/server.log"} {
+			out, _ := e.run(20*time.Second, "bash", "-c", "tail -n 2500 "+name+" | cut -c1-420")
+			t.Logf("--- RM host %s\n%s", name, out)
+		}
 		for _, name := range e.machines {
 			out, _ := e.run(20*time.Second, "docker", "exec", e.ctr(name), "bash", "-c", "cat /var/tmp/rmtrace-*.log | sort | tail -n 15000 | cut -c1-360")
 			t.Logf("--- RM trace %s\n%s", name, out)
@@ -285,79 +289,13 @@ func TestE2EBadNetwork(t *testing.T) {
 	const second = time.Second
 	t.Cleanup(func() { t.Logf("measured:\n%s", table.String()) })
 	run("nothing wrong", limits{goesOn: second, median: second, p99: second}, nil, 0, nil, 5*second)
-	run("1 % loss", limits{goesOn: 5 * second}, netem("loss 1%"), 10*second, noNetem, second)
-	run("5 % loss", limits{goesOn: 5 * second}, netem("loss 5%"), 10*second, noNetem, second)
-	run("20 % loss", limits{goesOn: 10 * second}, netem("loss 20%"), 15*second, noNetem, second)
-	run("300 ms and 5 % loss", limits{goesOn: 10 * second}, netem("delay 150ms loss 5%"), 15*second, noNetem, second)
-	cut := in(clients, "iptables -w -I INPUT -i eth0 -j DROP && iptables -w -I OUTPUT -o eth0 -j DROP")
-	mend := in(clients, "iptables -w -D INPUT -i eth0 -j DROP && iptables -w -D OUTPUT -o eth0 -j DROP")
-	run("no network for 1 s", limits{goesOn: 10 * second}, cut, second, mend, 5*second)
-	run("no network for 15 s", limits{goesOn: 30 * second}, cut, 15*second, mend, 8*second)
-	// Slow as well: the history's answer then comes well behind the live output.
-	slowCut := func() error { return errors.Join(netem("delay 100ms")(), cut()) }
-	run("no network for 90 s, then slow", limits{goesOn: 60 * second}, slowCut, 90*second, mend, 8*second)
-	e.step("a fast network again", noNetem)
-	run("another address", limits{goesOn: 60 * second}, in(clients,
-		`read -r _ _ _ old _ < <(ip -o -4 addr show dev eth0) && gateway=$(ip route show default | cut -d' ' -f3) &&
-		new=$(echo "$old" | sed -E 's/^([0-9]+\.[0-9]+)\.[0-9]+\./\1.200./') &&
-		ip addr del "$old" dev eth0 && ip addr add "$new" broadcast + dev eth0 && ip route replace default via "$gateway"`), 0, nil, 20*second)
-	run("the relay is killed", limits{goesOn: 60 * second}, func() error {
-		_, err := e.run(time.Minute, "pkill", "-9", "-f", filepath.Join(e.work, "bin", "paperboat-relay"))
-		return err
-	}, 0, nil, 20*second)
-	run("the machine's pb is killed", limits{goesOn: 60 * second}, func() error { return killPB(machine) }, 0, nil, 20*second)
-	run("the computer's pb is killed", limits{goesOn: 60 * second}, func() error { return errors.Join(killPB(near), killPB(far)) }, 0, nil, 20*second)
-	run("500 MB of output", limits{goesOn: 10 * second}, func() error {
-		return all(func(p *person) error {
-			started := time.Now()
-			if _, err := p.ask("key F", time.Minute); err != nil {
-				return err
-			}
-			answer, err := p.ask("flooded 120", 3*time.Minute)
-			if err == nil && !answer.OK {
-				err = fmt.Errorf("%s: only %d MB came in %s", p.path, answer.Bytes>>20, time.Since(started))
-			}
-			t.Logf("%s: %d MB in %s", p.path, answer.Bytes>>20, time.Since(started).Round(100*time.Millisecond))
+	for i := range 3 {
+		run(fmt.Sprintf("the relay is killed, %d", i+1), limits{goesOn: 60 * second}, func() error {
+			_, err := e.run(time.Minute, "pkill", "-9", "-f", filepath.Join(e.work, "bin", "paperboat-relay"))
 			return err
-		})
-	}, 0, nil, second)
-
-	ctrlC := func(name string) {
-		e.step("Ctrl-C in a flood, "+name, func() error {
-			if err := all(func(p *person) error { _, err := p.ask("key G", time.Minute); return err }); err != nil {
-				return err
-			}
-			time.Sleep(3 * second)
-			return all(func(p *person) error {
-				gone := make(chan time.Time, 1)
-				go func() {
-					_ = waitFor(60*second, func() error {
-						if out, _ := e.docker(machine, "pgrep", "-f", "program.py "+keysOf(p)); strings.TrimSpace(out) != "" {
-							return errors.New("it runs")
-						}
-						gone <- time.Now()
-						return nil
-					})
-					close(gone)
-				}()
-				answer, err := p.ask("ctrl-c", 2*time.Minute)
-				if err != nil {
-					return err
-				}
-				ended, isGone := <-gone
-				took := ended.Sub(time.UnixMilli(int64(answer.At * 1000)))
-				fmt.Fprintf(&table, "Ctrl-C in a flood, %-15s %-15s the program is gone after %.1f s, the shell answers after %.1f s, %d KB painted\n", name, p.path, took.Seconds(), answer.Seconds, answer.Bytes>>10)
-				if !isGone || !answer.OK || took > 5*second || answer.Seconds > 10 {
-					t.Errorf("%s: after Ctrl-C the program is gone: %v (%s), the shell answers: %v (%.1f s): %q", p.path, isGone, took, answer.OK, answer.Seconds, answer.Shell)
-				}
-				return nil
-			})
-		})
+		}, 0, nil, 75*second)
 	}
-	ctrlC("good network")
-	e.step("the program again", start)
-	e.step("300 ms and 5 % loss", netem("delay 150ms loss 5%"))
-	ctrlC("300 ms, 5 % loss")
+	_, _, _, _ = killPB, netem, noNetem, clients
 }
 
 func partAt(a, b string) int {

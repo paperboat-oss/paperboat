@@ -208,6 +208,7 @@ func (s *Server) Serve(ctx context.Context, socket net.PacketConn, config *tls.C
 			return nil, nil
 		}
 	}
+	diagnosticlog.Trace("RM relay serves", "generation", s.verifier.NodeGeneration)
 	tr := &quic.Transport{Conn: socket, VerifySourceAddress: func(net.Addr) bool { return true }}
 	ln, err := tr.Listen(tlsConfig, quicConfig())
 	if err != nil {
@@ -333,6 +334,7 @@ func (s *Server) servePeer(p *peerConn) {
 		return
 	}
 	stream.SetWriteDeadline(time.Time{})
+	diagnosticlog.Trace("RM relay admits", "endpoint", p.grant.EndpointID, "quic", c != nil, "generation", p.grant.NodeGeneration)
 	var wg sync.WaitGroup
 	wg.Add(1)
 	if c != nil {
@@ -435,6 +437,7 @@ func (s *Server) servePeer(p *peerConn) {
 }
 func (s *Server) reject(p *peerConn, err error) {
 	s.deny(RefusedSession)
+	diagnosticlog.Trace("RM relay refuses", "endpoint", p.grant.EndpointID, "error", err)
 	var e *Error
 	if !errors.As(err, &e) {
 		e = ErrAdmission
