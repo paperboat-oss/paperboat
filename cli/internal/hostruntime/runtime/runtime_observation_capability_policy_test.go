@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -48,6 +49,74 @@ func TestRuntimeObservationAppliesPolicyCapabilities(t *testing.T) {
 			}
 			if tc.ok && (!controller.Enabled("ssh.v1") || !controller.Enabled("exec.v1") || controller.Enabled("terminal.v1")) {
 				t.Fatal("the answer's policy was not applied")
+			}
+		})
+	}
+}
+
+// While an update hands over, an answer that left the server before SSH was turned off reaches one worker after the other
+// one saved the off: it does not turn SSH on again, and the server is asked again.
+func TestALateAnswerTurnsNothingOnAgain(t *testing.T) {
+	answer := func(ssh string) []byte {
+		return []byte(`{"data":{"machine_capabilities":{"schema":"paperboat.machine-capabilities/v1","desired":{"terminal":true,"managed_ssh":` + ssh + `}}}}`)
+	}
+	selection := func(ssh bool) machineCapabilityPolicy {
+		return machineCapabilityPolicy{Schema: machineCapabilitiesSchemaV1, Desired: machineCapabilitySelection{Terminal: true, ManagedSSH: ssh}}
+	}
+	for _, tc := range []struct {
+		name     string
+		answers  []string // of the server; the other worker turns SSH off while the first is on its way (SSH turned on is reported at once)
+		ssh, err bool
+	}{
+		{name: "off stays", answers: []string{"true", "false"}},
+		{name: "on again since", answers: []string{"true", "true", "true"}, ssh: true},
+		{name: "not asked again", answers: []string{"true"}, err: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "machine-capabilities.json")
+			var turned []bool
+			old := newMachineCapabilityController(func(_ context.Context, _, next machineCapabilitySelection) error {
+				turned = append(turned, next.ManagedSSH)
+				return nil
+			})
+			next := newMachineCapabilityController(nil)
+			for _, worker := range []*machineCapabilityController{old, next} {
+				worker.Persist(path, 4)
+				if err := worker.Apply(t.Context(), selection(true)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			turned = nil
+			calls := 0
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if calls > len(tc.answers) {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				if calls == 1 {
+					if err := next.Apply(r.Context(), selection(false)); err != nil {
+						t.Error(err)
+					}
+				}
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write(answer(tc.answers[calls-1]))
+			}))
+			defer backend.Close()
+			sender := &runtimeObservationSender{endpoint: backend.URL + "/v1/runtime-observations", tokens: livenessObservationTokenSource{}, proofs: livenessObservationProofSource{}, operationID: func() (string, error) { return "operation_capabilities", nil }, environmentID: "environment_fixture", machineID: "machine_fixture", reporterVersion: "test", workerGeneration: 1, client: backend.Client(), capabilitiesController: old}
+			if err := sender.Send(t.Context()); (err != nil) != tc.err {
+				t.Fatalf("send = %v", err)
+			}
+			saved, _ := savedMachineCapabilities(path, 4)
+			if old.Enabled("ssh.v1") != tc.ssh || saved.Desired.ManagedSSH != tc.ssh || !old.Enabled("terminal.v1") {
+				t.Fatalf("SSH here %v, saved %v, want %v", old.Enabled("ssh.v1"), saved.Desired.ManagedSSH, tc.ssh)
+			}
+			want := []bool{false}
+			if tc.ssh {
+				want = append(want, true)
+			}
+			if !slices.Equal(turned, want) {
+				t.Fatalf("SSH was turned %v, want %v", turned, want)
 			}
 		})
 	}

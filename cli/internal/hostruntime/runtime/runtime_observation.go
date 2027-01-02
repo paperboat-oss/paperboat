@@ -555,7 +555,13 @@ func dropTimestamps(value any) any {
 }
 
 func (s *runtimeObservationSender) send(ctx context.Context) error {
-	return s.sendObservation(ctx, true)
+	var err error
+	for range 3 { // after that the next observation, an interval later, asks again
+		if err = s.sendObservation(ctx, true); !errors.Is(err, errCapabilitiesAskAgain) {
+			return err
+		}
+	}
+	return err
 }
 
 // sendObservation sends one observation and applies the answer; resendForOrders allows one more send right after
@@ -571,6 +577,7 @@ func (s *runtimeObservationSender) sendObservation(ctx context.Context, resendFo
 		return err
 	}
 	body := snapshot.body
+	asked := s.capabilitiesController.Asked()
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, s.endpoint, bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -643,7 +650,7 @@ func (s *runtimeObservationSender) sendObservation(ctx context.Context, resendFo
 	}
 	if s.capabilitiesController != nil {
 		sshBefore := s.capabilitiesController.Enabled("ssh.v1")
-		if err := applyRuntimeMachineCapabilities(ctx, responseBody, s.capabilitiesController); err != nil {
+		if err := applyRuntimeMachineCapabilities(ctx, responseBody, s.capabilitiesController, asked); err != nil {
 			return err
 		}
 		// The observation reports ssh_host while managed SSH is on: send the changed one now, not at the next poll
