@@ -588,6 +588,25 @@ func TestRequestToAnUnreachableMachineIsNotNotFound(t *testing.T) {
 			}
 		}
 	}
+	// lose attaches a connection that ends, redial one that stays.
+	lose := func(t *testing.T, e *runtimeEdge) {
+		only, _ := namedMachine(t, "only")
+		e.attach(t, only)
+		_ = only.Close()
+		waitFor(t, "the ended connection to leave", func() bool { _, ok := e.registry.Lookup(e.route.Hostname); return !ok })
+	}
+	redial := func(t *testing.T, e *runtimeEdge) *datacarrier.Server {
+		live, _ := namedMachine(t, "live")
+		e.attach(t, live)
+		return live
+	}
+	withdraw := func(t *testing.T, e *runtimeEdge, servers ...*datacarrier.Server) {
+		for _, server := range servers {
+			if err := e.detach(server); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	for name, test := range map[string]struct {
 		prepare func(*testing.T, *runtimeEdge)
 		want    int
@@ -595,18 +614,27 @@ func TestRequestToAnUnreachableMachineIsNotNotFound(t *testing.T) {
 	}{
 		"dead connection": {attached(0), http.StatusServiceUnavailable, carrierReattachWait + 3*time.Second},
 		"dead connection that ends during the wait": {attached(300 * time.Millisecond), http.StatusServiceUnavailable, carrierReattachWait + 3*time.Second},
-		"connection that just ended": {func(t *testing.T, e *runtimeEdge) {
-			only, _ := namedMachine(t, "only")
-			e.attach(t, only)
-			_ = only.Close()
-			waitFor(t, "the ended connection to leave", func() bool { _, ok := e.registry.Lookup(e.route.Hostname); return !ok })
+		"connection that just ended":                {lose, http.StatusServiceUnavailable, carrierReattachWait + 3*time.Second},
+		"connection that ended and is not taken off yet": {func(t *testing.T, e *runtimeEdge) {
+			ended, _ := namedMachine(t, "ended")
+			_ = ended.Close()
+			entry := &runtimeRouteEntry{route: e.route, host: e.route.Hostname, done: make(chan struct{})}
+			entry.route.Server = ended
+			e.registry.byRoute[e.route.RouteID], e.registry.byHost[entry.host] = entry, entry
 		}, http.StatusServiceUnavailable, carrierReattachWait + 3*time.Second},
-		"withdrawn route": {func(t *testing.T, e *runtimeEdge) {
-			only, _ := namedMachine(t, "only")
-			e.attach(t, only)
-			if err := e.detach(only); err != nil {
-				t.Fatal(err)
-			}
+		"connection lost again after the redial": {func(t *testing.T, e *runtimeEdge) {
+			lose(t, e)
+			lose(t, e)
+		}, http.StatusServiceUnavailable, carrierReattachWait + 3*time.Second},
+		"withdrawn route": {func(t *testing.T, e *runtimeEdge) { withdraw(t, e, redial(t, e)) }, http.StatusNotFound, carrierReattachWait / 2},
+		"route withdrawn after a redial": {func(t *testing.T, e *runtimeEdge) {
+			lose(t, e)
+			withdraw(t, e, redial(t, e))
+		}, http.StatusNotFound, carrierReattachWait / 2},
+		"route withdrawn from two connections after a redial": {func(t *testing.T, e *runtimeEdge) {
+			lose(t, e)
+			older, newer := redial(t, e), redial(t, e)
+			withdraw(t, e, newer, older)
 		}, http.StatusNotFound, carrierReattachWait / 2},
 		"name that never was here": {func(*testing.T, *runtimeEdge) {}, http.StatusNotFound, carrierReattachWait / 2},
 	} {
