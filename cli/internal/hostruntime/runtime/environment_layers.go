@@ -379,7 +379,7 @@ func (s *layerEnvironmentService) runLayerLookup(launch context.Context, budget 
 	}
 	s.lookupMu.Unlock()
 	if answered {
-		s.saveAnswers()
+		s.keepAnswer(binding, lookup.err != nil)
 	}
 	s.lookupMu.Lock()
 	defer s.lookupMu.Unlock()

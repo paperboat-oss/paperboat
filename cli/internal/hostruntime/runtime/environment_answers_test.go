@@ -89,3 +89,41 @@ func TestLastAnswerOutlivesARestart(t *testing.T) {
 		t.Fatal("a changed file was believed")
 	}
 }
+
+// After an update the old worker still looks ENV up for its open connections: that leaves the new worker's answers as they
+// are, and a refusal the old one gets still takes the answer away.
+func TestARetiredWorkerLeavesTheKeptAnswers(t *testing.T) {
+	plane := newLayerControlPlane(t)
+	const values = "[VALUE=one] <nil>"
+	if got := plane.launched(); got != values {
+		t.Fatal(got)
+	}
+	old := plane.service
+	next := newLayerEnvironmentService(old.stateRoot, old.base, old.transport, old.registration, old.credentials, old.observationCredentials)
+	old.Retire()
+	plane.set("two")
+	plane.service = next
+	if got := plane.launched(); got != "[VALUE=two] <nil>" {
+		t.Fatal(got)
+	}
+	saved, err := os.ReadFile(old.answersFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.saveAnswers()
+	old.savedLayers = nil
+	old.saveAnswers()
+	if after, err := os.ReadFile(old.answersFile()); err != nil || !bytes.Equal(after, saved) {
+		t.Fatalf("the retired worker wrote the file: %v", err)
+	}
+	plane.mu.Lock()
+	plane.withdrawn = true
+	plane.mu.Unlock()
+	plane.service = old
+	if got := plane.launched(); got == values {
+		t.Fatal("a refused machine got its values")
+	}
+	if _, err := os.Stat(old.answersFile()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the refused answer is still kept: %v", err)
+	}
+}
