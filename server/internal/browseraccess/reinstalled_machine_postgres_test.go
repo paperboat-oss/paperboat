@@ -13,7 +13,7 @@ import (
 )
 
 // A kept machine joins with another key. Its automatic port addresses open again, as new ones, for whoever may reach the machine
-// now. A saved one ends and can be saved again; one that somebody removed stays removed.
+// now. A saved one refuses until it is saved again; one that somebody removed stays removed.
 func TestPortAddressesOfAReinstalledMachineOpenAgainPostgres(t *testing.T) {
 	dsn := os.Getenv("PAPERBOAT_TEST_DATABASE_DSN")
 	if dsn == "" {
@@ -85,8 +85,8 @@ func TestPortAddressesOfAReinstalledMachineOpenAgainPostgres(t *testing.T) {
 	}
 	for range 2 { // and once more
 		exec(`UPDATE paperboat.user_machines SET installation_generation=installation_generation+1 WHERE id=$1`, machine)
-		if n := count(`machine_id=$1 AND deleted_at IS NULL`, machine); n != 0 {
-			t.Errorf("%d port addresses of the old installation stand in the way", n)
+		if n := count(`machine_id=$1 AND authorization_source='machine_service' AND deleted_at IS NULL`, machine); n != 0 {
+			t.Errorf("%d automatic port addresses of the old installation stand in the way", n)
 		}
 		after, err := open(owner, hosts["automatic"])
 		if err != nil || after.id == before["automatic"].id || after.machine != machine {
