@@ -101,6 +101,9 @@ watcher=$!
 step "India: a real relay+edge node under pbh, in a throwaway systemd host (tools/release/fresh-host.sh), reached over ssh"
 docker=docker base=ubuntu:24.04 platform='' name=rh-india; mkdir -p "$work/india"; work_saved=$work; work=$work/india
 . "$repo/tools/release/fresh-host.sh"; fresh_host_up; work=$work_saved
+# Docker names a local image by another ID in its containerd store, the default of a new Docker 29: use the store of the Docker outside.
+store=false; docker info -f '{{.DriverStatus}}' | grep -q io.containerd && store=true
+inside "mkdir -p /etc/docker && echo '{\"features\":{\"containerd-snapshotter\":$store}}' > /etc/docker/daemon.json"
 inside 'apt-get update -qq && apt-get install -y -qq --no-install-recommends docker.io openssh-server >/dev/null && systemctl start docker ssh'
 ssh-keygen -q -t ed25519 -N '' -f "$work/india-key"
 docker cp "$work/india-key.pub" rh-india:/root/india-key.pub
