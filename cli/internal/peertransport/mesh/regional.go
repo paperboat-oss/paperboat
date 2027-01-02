@@ -21,6 +21,7 @@ import (
 	//paperboat:allow-source-policy tailscale-import owner=peer-networking reason=upstream-engine-assembly
 	"tailscale.com/util/mak"
 
+	"github.com/paperboat-oss/paperboat/shared/diagnosticlog"
 	"github.com/paperboat-oss/paperboat/shared/peernetwork"
 )
 
@@ -81,6 +82,10 @@ func (b *locoBackend) setRelayRegions(regions []*tailcfg.DERPRegion) {
 		b.mu.Unlock()
 		return
 	}
+	for _, r := range regions {
+		diagnosticlog.Trace("RM regions", "id", r.RegionID, "ip", r.Nodes[0].IPv4, "host", r.Nodes[0].HostName, "home", home, "was", b.homeDERP)
+	}
+	diagnosticlog.Trace("RM regions set", "n", len(regions))
 	redefined := redefinedPinnedRegions(b.dm, dm, b.clients)
 	b.dm = dm
 	previousHome := b.homeDERP

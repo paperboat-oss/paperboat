@@ -415,6 +415,7 @@ func (s *Server) prepareAuthorizedPeer(ctx context.Context, peer key.NodePublic,
 // and its addresses stay that one's.
 func (s *Server) answerMeow(src key.NodePublic, regionID tailcfg.DERPRegionID, question meowPing) {
 	lb := s.lb
+	diagnosticlog.Trace("RM question", "from", src.ShortString(), "region", regionID, "left", question.left)
 	if question.left {
 		s.peerLeft(src, question)
 		return
@@ -465,6 +466,7 @@ func (s *Server) answerMeow(src key.NodePublic, regionID tailcfg.DERPRegionID, q
 func (s *Server) meowed(src key.NodePublic, regionID tailcfg.DERPRegionID, answer meowed) {
 	// The waiter is claimed under peerReadyMu and the region set without it: setPeerRelayRegion takes policyMu,
 	// which SetPeerContacts and InvalidateAuthorizedPeer hold while they take peerReadyMu (ABBA).
+	diagnosticlog.Trace("RM answered", "from", src.ShortString(), "region", regionID, "lives", answer.lives)
 	s.peerReadyMu.Lock()
 	// An open stream decides, not an answer. One asked before the stream to the noted process was there does not say that this one is
 	// dead; and a stream that a direct answer let open before any process was noted may be another one's. The question is repeated.
@@ -737,7 +739,7 @@ func (s *Server) awaitProbe(ctx context.Context, peer key.NodePublic, nonce [meo
 		if err == nil {
 			err = mc.SendDERPPacketToRegion(peer, region, packet)
 		}
-		diagnosticlog.TryInfo("native underlay session", "stage", "meow_probe_send", "attempt", attempt, "failed", err != nil)
+		diagnosticlog.TryInfo("native underlay session", "stage", "meow_probe_send", "attempt", attempt, "region", int64(region), "why", fmt.Sprint(err), "connected", mc.DERPConnected(region), "failed", err != nil)
 		select {
 		case <-ack:
 			diagnosticlog.TryInfo("native underlay session", "stage", "meow_acked", "probe", true)

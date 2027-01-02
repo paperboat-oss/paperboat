@@ -188,6 +188,12 @@ func (e *e2eCore) readyDomain(database *db.DB, account, region, hostname string)
 // startOwnNode runs a node of region home, not added to any account yet, in a container called own.
 func (e *e2eCore) startOwnNode(own string) error {
 	e.t.Cleanup(func() {
+		for _, name := range append([]string{own}, e.machines...) {
+			out, _ := e.run(20*time.Second, "docker", "exec", e.ctr(name), "bash", "-c", "cat /var/tmp/rmtrace-*.log | sort | tail -n 4000 | cut -c1-420")
+			e.t.Logf("--- RM trace %s\n%s", name, out)
+		}
+		out, _ := e.run(20*time.Second, "bash", "-c", "grep -hE 'selfhost_ingress|ingress_recheck' "+e.work+"/server.log | cut -c1-400")
+		e.t.Logf("--- RM server\n%s", out)
 		if e.t.Failed() {
 			out, _ := e.run(20*time.Second, "bash", "-c", "docker logs --tail 200 "+e.ctr(own)+" 2>&1") // the node logs to stderr, which run leaves out
 			e.t.Logf("--- the own edge\n%s", out)

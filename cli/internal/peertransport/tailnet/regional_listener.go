@@ -6,6 +6,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/paperboat-oss/paperboat/shared/diagnosticlog"
 )
 
 // prepareListener establishes the initial rendezvous connections. A listener cannot receive a dial on another
@@ -67,7 +69,9 @@ func (r *regionalRecovery) keepRelays(lifetime context.Context) {
 				continue
 			}
 			ctx, cancel := context.WithTimeout(lifetime, regionalProbeTimeout)
-			if r.engine.PrepareRelay(ctx, regionalID(node.NodeID)) == nil {
+			err := r.engine.PrepareRelay(ctx, regionalID(node.NodeID))
+			diagnosticlog.Trace("RM keep", "node", node.NodeID, "dial", node.DialHost(), "error", err)
+			if err == nil {
 				pinged[node.NodeID] = time.Now()
 			}
 			cancel()

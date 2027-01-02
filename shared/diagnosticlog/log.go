@@ -100,6 +100,7 @@ func tryLog(level slog.Level, message string, args ...any) {
 	if carriesQuietFailure(args) {
 		return
 	}
+	Trace(message, args...)
 	ensureWorker()
 	if len(message) > 512 {
 		message = message[:512]
