@@ -40,19 +40,23 @@ func (s ProfileStore) AbandonLocalSignIn(issuer string) error {
 	if err := lock.Lock(); err != nil {
 		return errors.Join(append(errs, err)...)
 	}
+	s = s.under(lock)
 	defer func() { _ = lock.Unlock() }()
 	for _, path := range []string{s.profilePath(normalized), s.authTransactionPath(normalized), s.refreshAttemptPath(normalized)} {
-		errs = append(errs, removeOrMoveAside(path))
+		errs = append(errs, s.removeOrMoveAside(path))
 	}
 	return errors.Join(errs...)
 }
 
 // removeOrMoveAside removes a file of Paperboat's own state; what cannot be removed (a directory in its
 // place, an entry left by another owner) is moved aside so a new one can be written.
-func removeOrMoveAside(path string) error {
-	err := os.Remove(path)
+func (s ProfileStore) removeOrMoveAside(path string) error {
+	err := s.removeFile(path)
 	if err == nil || credentialAbsenceOnly(err) {
 		return nil
+	}
+	if lost := s.stillHeld(); lost != nil {
+		return lost
 	}
 	//paperboat:allow-source-policy atomic-replacement owner=config reason=move-aside-unusable-own-credential-state
 	if renameErr := os.Rename(path, fmt.Sprintf("%s.replaced-%d", path, time.Now().UnixNano())); renameErr != nil {
