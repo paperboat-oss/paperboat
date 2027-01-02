@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -32,6 +34,67 @@ func (p *recordingProofs) Proof(_ context.Context, _, _, path string, _ []byte) 
 	return []byte("proof"), nil
 }
 
+// fill makes events the backlog.
+func fill(t *testing.T, q *Queue, events []Event) {
+	t.Helper()
+	if err := writeAtomic(q.path, events); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Reload(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// During an update two workers hold the backlog: neither loses what the other recorded, nor brings back what it uploaded.
+func TestTwoWorkersShareTheBacklog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "offline-audit.json")
+	open := func() *Queue {
+		t.Helper()
+		q, err := Open(path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return q
+	}
+	record := func(q *Queue, id string) {
+		t.Helper()
+		if err := q.Record(Event{EventID: id, Kind: KindSSHEnded}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids := func(q *Queue) (ids []string) {
+		for _, event := range q.Oldest(MaxEvents) {
+			ids = append(ids, event.EventID)
+		}
+		return ids
+	}
+	old := open()
+	record(old, "uploaded")
+	next := open()
+	record(old, "ended_in_old")
+	record(next, "started_in_new")
+	if err := next.Remove(next.Oldest(1)); err != nil {
+		t.Fatal(err)
+	}
+	record(old, "last_of_old")
+	record(next, "later_in_new")
+	want := []string{"ended_in_old", "started_in_new", "last_of_old", "later_in_new"}
+	if got := ids(open()); !slices.Equal(got, want) {
+		t.Fatalf("backlog on disk = %v, want %v", got, want)
+	}
+	// What the old worker recorded at its very end reaches the new one's uploader without another event.
+	record(old, "at_the_end")
+	for len(next.Changed()) > 0 {
+		<-next.Changed()
+	}
+	if err := next.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if got := ids(next); !slices.Equal(got, append(want, "at_the_end")) || len(next.Changed()) != 1 {
+		t.Fatalf("after a reload the new worker holds %v, signalled %d", got, len(next.Changed()))
+	}
+}
+
 // Every decision is on disk before Record returns, survives a restart, and a full backlog refuses
 // the next session instead of dropping events.
 func TestQueueRecordsDurablyAndRefusesWhenFull(t *testing.T) {
@@ -51,14 +114,15 @@ func TestQueueRecordsDurablyAndRefusesWhenFull(t *testing.T) {
 	if events := reopened.Oldest(10); len(events) != 1 || events[0].EventID == "" || events[0].OperationID != "op_1" {
 		t.Fatalf("after restart the backlog holds %+v", events)
 	}
-	q.events = make([]Event, MaxEvents)
-	for i := range q.events {
-		q.events[i].OccurredAt = now
+	full := make([]Event, MaxEvents)
+	for i := range full {
+		full[i].OccurredAt = now
 	}
+	fill(t, q, full)
 	if err := q.Record(Event{Kind: KindStarted}); !errors.Is(err, ErrFull) {
 		t.Fatalf("a full backlog accepted another event: %v", err)
 	}
-	q.events = []Event{{OccurredAt: now.Add(-MaxAge)}}
+	fill(t, q, []Event{{OccurredAt: now.Add(-MaxAge)}})
 	if err := q.Record(Event{Kind: KindStarted}); !errors.Is(err, ErrFull) {
 		t.Fatalf("a backlog whose oldest event is 7 days old accepted another event: %v", err)
 	}
@@ -104,9 +168,11 @@ func TestUploaderSendsBatchesAndKeepsEventsOnFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for range 1200 {
-		q.events = append(q.events, Event{EventID: "e", Kind: KindRefused, Capability: "terminal", PeerEndpointID: "cli_1", PeerAccountID: "acct", OperationID: "op", OccurredAt: time.Now(), Reason: ReasonNoScope})
+	var queued []Event
+	for i := range 1200 {
+		queued = append(queued, Event{EventID: fmt.Sprintf("e%d", i), Kind: KindRefused, Capability: "terminal", PeerEndpointID: "cli_1", PeerAccountID: "acct", OperationID: "op", OccurredAt: time.Now(), Reason: ReasonNoScope})
 	}
+	fill(t, q, queued)
 	proofs := &recordingProofs{}
 	uploader := &Uploader{Queue: q, ServerURL: server.URL, MachineID: "machine_1", Client: server.Client(), Tokens: fixedTokens{}, Proofs: proofs, OperationID: func() (string, error) { return "operation_test", nil }}
 	mu.Lock()
@@ -236,9 +302,11 @@ func TestUploaderBatchesStayUnderTheBodyLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	sealed := make([]byte, recording.MaxCommandSealedBytes)
-	for range MaxBatch {
-		q.events = append(q.events, Event{EventID: "e", Kind: KindRefused, OccurredAt: time.Now(), Recording: &recording.Report{RecordingID: "rec_00000000-0000-4000-8000-000000000001", CommandSealed: sealed}})
+	var queued []Event
+	for i := range MaxBatch {
+		queued = append(queued, Event{EventID: fmt.Sprintf("e%d", i), Kind: KindRefused, OccurredAt: time.Now(), Recording: &recording.Report{RecordingID: "rec_00000000-0000-4000-8000-000000000001", CommandSealed: sealed}})
 	}
+	fill(t, q, queued)
 	uploader := &Uploader{Queue: q, ServerURL: server.URL, MachineID: "machine_1", Client: server.Client(), Tokens: fixedTokens{}, Proofs: &recordingProofs{}, OperationID: func() (string, error) { return "operation_test", nil }}
 	if err := uploader.Flush(t.Context()); err != nil {
 		t.Fatal(err)

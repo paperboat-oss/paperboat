@@ -175,6 +175,7 @@ type Store struct {
 	policies     map[string]ResourcePolicy
 	policyPath   string      // set by RestorePolicies; empty keeps policies in memory only
 	running      func() bool // set by SaveWhile; nil saves always
+	retired      bool        // set by StopSaving
 	policyEpochs map[string]uint64
 	pending      map[string]*Pending
 	records      map[string]*Record

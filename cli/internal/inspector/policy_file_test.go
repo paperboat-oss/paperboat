@@ -125,3 +125,23 @@ func TestRevokeRemovesPolicyFromDisk(t *testing.T) {
 		t.Fatalf("policy file = %+v, want only tunnel_b", file)
 	}
 }
+
+// After an update the old worker still ends its tunnels: that does not take a setting made in the new worker since.
+func TestRetiredWorkerLeavesThePolicyFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tunnel", "inspector-policies.json")
+	old := reloaded(t, path)
+	if err := old.SetPolicy("tunnel_a", ResourcePolicy{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	next := reloaded(t, path)
+	old.StopSaving()
+	if err := next.SetPolicy("tunnel_b", ResourcePolicy{Enabled: true, CaptureRequestBody: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Forget("tunnel_a"); err != nil {
+		t.Fatal(err)
+	}
+	if restarted := reloaded(t, path); !restarted.Enabled("tunnel_a") || !restarted.Enabled("tunnel_b") {
+		t.Fatal("the retired worker wrote its old settings over the new worker's")
+	}
+}

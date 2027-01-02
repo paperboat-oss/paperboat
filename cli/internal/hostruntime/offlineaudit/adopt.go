@@ -56,12 +56,17 @@ func (a *Adopter) Run(ctx context.Context) {
 		case <-a.Queue.Changed():
 		case <-a.Wake:
 		case <-retry:
+		case <-time.After(recheckInterval):
 		}
 	}
 }
 
 // Pass registers the queued sessions, oldest first; it reports whether one is left for a later try.
 func (a *Adopter) Pass(ctx context.Context) (retry bool) {
+	if err := a.Queue.Reload(); err != nil {
+		diagnosticlog.TryWarn("could not read the offline terminal sessions to register", "error", err)
+		return true
+	}
 	for a.Queue.Len() > 0 {
 		event := a.Queue.Oldest(1)[0]
 		permanent, err := a.send(ctx, event)
@@ -74,7 +79,7 @@ func (a *Adopter) Pass(ctx context.Context) (retry bool) {
 		if err != nil {
 			diagnosticlog.TryWarn("an offline terminal session cannot be registered with Paperboat and was dropped", "error", err)
 		}
-		if removeErr := a.Queue.Remove(1); removeErr != nil {
+		if removeErr := a.Queue.Remove([]Event{event}); removeErr != nil {
 			diagnosticlog.TryWarn("could not remove a registered offline terminal session from the queue", "error", removeErr)
 			return true
 		}

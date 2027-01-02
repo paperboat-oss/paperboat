@@ -1,6 +1,7 @@
 package recipeenroll
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -25,12 +26,16 @@ import (
 type memorySecrets struct {
 	mu     sync.Mutex
 	values map[string]string
+	onSet  func()
 }
 
 func (m *memorySecrets) Set(ref, value string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.values[ref] = value
+	if m.onSet != nil {
+		m.onSet()
+	}
 	return nil
 }
 
@@ -206,6 +211,51 @@ func TestUndoLeavesAChangedSignInAlone(t *testing.T) {
 	if active, err := store.Load(issuer); err != nil || active.CLIClientSessionID != "cls_other" {
 		t.Fatalf("the newer sign-in changed: %+v %v", active, err)
 	}
+}
+
+// A sign-in that ends while Undo queues the revocation stays too: Undo removes only its own.
+func TestUndoLeavesASignInMadeMeanwhile(t *testing.T) {
+	dir := t.TempDir()
+	secrets := &memorySecrets{values: map[string]string{}}
+	store := config.ProfileStore{Path: filepath.Join(dir, "profiles"), Secrets: secrets}
+	issuer := "https://api.example.test"
+	credential := config.Credential{AccessToken: "at", RefreshToken: "rt", TokenType: "Bearer", ExpiresAt: time.Now().Add(time.Hour)}
+	if err := store.Save(config.Profile{Issuer: issuer, CLIClientSessionID: "cls_recipe", Account: config.Account{ID: "usr_1"}}, credential); err != nil {
+		t.Fatal(err)
+	}
+	secrets.onSet = func() {
+		secrets.onSet = nil
+		profiles, _ := filepath.Glob(filepath.Join(store.Path, "*.json"))
+		for _, profile := range profiles {
+			raw, err := os.ReadFile(profile)
+			if err == nil {
+				err = os.WriteFile(profile, bytes.ReplaceAll(raw, []byte("cls_recipe"), []byte("cls_newer")), 0o600)
+			}
+			if err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	signIn := &SignIn{store: store, issuer: issuer, session: "cls_recipe", accountID: "usr_1", credential: credential}
+	offline := &http.Client{Transport: offlineTransport{}}
+	if err := signIn.Undo(t.Context(), offline); !errors.Is(err, config.ErrProfileChanged) {
+		t.Errorf("undo = %v, want it to say the sign-in changed", err)
+	}
+	if secrets.onSet != nil {
+		t.Fatal("no sign-in was made meanwhile")
+	}
+	if active, err := store.Load(issuer); err != nil || active.CLIClientSessionID != "cls_newer" {
+		t.Fatalf("the newer sign-in is gone: %+v %v", active, err)
+	}
+	if _, err := store.CredentialFor(issuer); err != nil {
+		t.Fatalf("the newer sign-in lost its credential: %v", err)
+	}
+}
+
+type offlineTransport struct{}
+
+func (offlineTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("offline")
 }
 
 // The host child reads the refusal setup wrote last, on one line and bounded; anything else gets a general sentence.

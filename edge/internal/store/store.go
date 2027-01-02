@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/paperboat-oss/paperboat/edge/internal/usage"
 	"github.com/paperboat-oss/paperboat/shared/strictjson"
@@ -94,6 +95,53 @@ func Save(path string, state State) error {
 		return fmt.Errorf("sync edge store directory: %w", err)
 	}
 	return nil
+}
+
+const (
+	leftMark = ".left-"
+	taken    = ".taken"
+)
+
+// LeftPath is where the process with that counter epoch keeps its state once a replacement writes path.
+func LeftPath(path, epoch string) string { return path + leftMark + epoch }
+
+// TakeLeft passes on what replaced processes left beside path. A file goes once take has stored its state; one that take
+// refuses stays for the next call. Each is renamed first: its process may still write a newer one.
+func TakeLeft(path string, take func(State) error) error {
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read edge store directory: %w", err)
+	}
+	var result error
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), filepath.Base(path)+leftMark) {
+			continue
+		}
+		left := filepath.Join(filepath.Dir(path), entry.Name())
+		claimed := strings.TrimSuffix(left, taken) + taken
+		if err := os.Rename(left, claimed); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				result = errors.Join(result, fmt.Errorf("take a replaced edge's store: %w", err))
+			}
+			continue
+		}
+		state, err := Load(claimed)
+		if err == nil {
+			if err = take(state); err != nil {
+				result = errors.Join(result, err)
+				continue
+			}
+		} else { // it never gets readable: said once
+			result = errors.Join(result, fmt.Errorf("read a replaced edge's store: %w", err))
+		}
+		if err := os.Remove(claimed); err != nil && !errors.Is(err, os.ErrNotExist) {
+			result = errors.Join(result, fmt.Errorf("remove a replaced edge's store: %w", err))
+		}
+	}
+	return result
 }
 
 func Load(path string) (State, error) {

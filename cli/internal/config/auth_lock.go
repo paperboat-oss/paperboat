@@ -32,12 +32,15 @@ type sharedLockOwner struct {
 	Hostname  string    `json:"hostname"`
 	CreatedAt time.Time `json:"created_at"`
 	Token     string    `json:"token"`
+	// Kernel is set while the owner also holds the file lock beside the directory (holdKernelLock).
+	Kernel string `json:"kernel,omitempty"`
 }
 
 type sharedLock struct {
 	path  string
 	token string
 	local *sync.Mutex
+	held  func() // gives the file lock back; nil without one
 }
 
 var sharedLockMu sync.Map
@@ -106,17 +109,19 @@ func (l *sharedLock) Lock() error {
 	hostname, _ := os.Hostname()
 	l.token = strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(time.Now().UnixNano(), 10)
 	owner := sharedLockOwner{PID: os.Getpid(), Hostname: hostname, CreatedAt: time.Now().UTC(), Token: l.token}
-	encoded, err := json.Marshal(owner)
-	if err != nil {
-		return safeConfigCause("shared credential lock owner could not be encoded", err)
-	}
 	// Longer than a holder's 30 s refresh request plus its keychain writes, so waiters outlast a slow holder.
 	deadline := time.Now().Add(sharedLockWait)
 	var lastOwnerErr error
 	var invalidSince time.Time // since when every inspection of the other process's lock directory failed
 	for {
 		if err := createSharedLockDirectory(l.path); err == nil {
-			if err := writeSharedLockOwner(filepath.Join(l.path, "owner.json"), append(encoded, '\n')); err != nil {
+			owner.Kernel = l.holdKernelLock()
+			encoded, err := json.Marshal(owner)
+			if err == nil {
+				err = writeSharedLockOwner(filepath.Join(l.path, "owner.json"), append(encoded, '\n'))
+			}
+			if err != nil {
+				defer l.releaseKernelLock()
 				writeErr := safeConfigCause("shared credential lock owner could not be written", err)
 				if cleanupErr := cleanupNewSharedLock(l.path); cleanupErr != nil {
 					writeErr = errors.Join(writeErr, safeConfigCause("failed shared credential lock could not be cleaned up", cleanupErr))
@@ -155,7 +160,7 @@ func (l *sharedLock) Lock() error {
 		invalidSince = time.Time{}
 		stale, err := sharedLockIsStale(l.path, hostname)
 		lastOwnerErr = err
-		if err == nil && stale {
+		if err == nil && (stale || movedOwnerGone(l.path, hostname)) {
 			reclaimed, err := reclaimSharedLock(l.path, hostname, deadline)
 			if reclaimed {
 				continue
@@ -183,7 +188,7 @@ func reclaimSharedLock(path, hostname string, deadline time.Time) (reclaimed boo
 	}
 	defer func() { resultErr = errors.Join(resultErr, release()) }()
 	stale, err := sharedLockIsStale(path, hostname)
-	if err != nil || !stale {
+	if err != nil || !stale && !movedOwner(path, hostname) { // this process holds the file lock of a moved owner now
 		return false, err
 	}
 	_, ownerErr := os.Lstat(filepath.Join(path, "owner.json"))
@@ -200,6 +205,57 @@ func reclaimSharedLock(path, hostname string, deadline time.Time) (reclaimed boo
 		return false, safeConfigCause("stale shared credential lock could not be reclaimed", err)
 	}
 	return true, nil
+}
+
+// holdKernelLock takes the file lock beside the directory, which the kernel gives back however its holder ends, and returns
+// this kernel's id. Without the lock it returns nothing, and the owner's record alone counts.
+func (l *sharedLock) holdKernelLock() string {
+	kernel := kernelID()
+	if kernel == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sharedLockInspectGrace) // another waiter tries it for a moment
+	defer cancel()
+	path := strings.TrimSuffix(l.path, ".d")
+	release, err := filelock.Lock(ctx, path)
+	if err != nil {
+		return ""
+	}
+	l.held = func() {
+		_ = os.Remove(path) // while it is held: a waiter then opens the next one
+		_ = release()
+	}
+	return kernel
+}
+
+func (l *sharedLock) releaseKernelLock() {
+	if l.held != nil {
+		l.held()
+		l.held = nil
+	}
+}
+
+// movedOwner reports whether the owner held the file lock on this kernel under another host name: another container on the
+// same volume, or this computer before it was renamed. Its process number says nothing here, the file lock does.
+func movedOwner(path, hostname string) bool {
+	var owner sharedLockOwner
+	b, err := os.ReadFile(filepath.Join(path, "owner.json"))
+	return err == nil && json.Unmarshal(b, &owner) == nil && owner.Hostname != hostname && owner.Kernel != "" && owner.Kernel == kernelID()
+}
+
+// movedOwnerGone reports whether that owner's file lock is free, so it ended without releasing the directory.
+func movedOwnerGone(path, hostname string) bool {
+	if !movedOwner(path, hostname) {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond) // one try
+	defer cancel()
+	release, err := filelock.Lock(ctx, strings.TrimSuffix(path, ".d"))
+	if err != nil {
+		return false
+	}
+	_ = release()
+	return true
 }
 
 func sharedLockIsStale(path, hostname string) (bool, error) {
@@ -233,6 +289,7 @@ func sharedLockIsStale(path, hostname string) (bool, error) {
 
 func (l *sharedLock) Unlock() error {
 	defer func() {
+		l.releaseKernelLock()
 		if l.local != nil {
 			l.local.Unlock()
 		}

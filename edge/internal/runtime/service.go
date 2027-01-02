@@ -135,6 +135,8 @@ type Handover struct {
 	// ReleaseMesh hands the forward mesh to the replacement once it serves: no new link from this process, whose open
 	// links keep forwarding until it exits (forward.Mesh.Release; nil: the node does not forward).
 	ReleaseMesh func()
+	// LeaveUsage gives the usage state file to the replacement (UsageState.Leave).
+	LeaveUsage func() error
 	// Warm is closed once this process has applied its first admissions (runtime and endpoint pulls) and its first
 	// ingress decisions.
 	Warm <-chan struct{}

@@ -723,6 +723,7 @@ type loginDeviceFixture struct {
 	forbidTeam       bool
 	unconfirmed      bool // the login's poll answers 403 confirm_email_first; polls counts them
 	polls            int
+	onPoll           func() // runs while the login waits for its approval
 	canceled         bool
 }
 
@@ -737,6 +738,9 @@ func loginDeviceServer(t *testing.T, f *loginDeviceFixture) *httptest.Server {
 			_ = json.NewDecoder(r.Body).Decode(&f.authorize)
 			writeAPIData(t, w, map[string]any{"device_code": code, "user_code": "ABCD-EFGH", "verification_uri": srv.URL + "/cli/authorize", "verification_uri_complete": srv.URL + "/cli/authorize?code=ABCD-EFGH", "expires_in": 600, "interval": 1})
 		case "/v1/auth/device/token", "/v1/auth/api-token-sessions": // an API-token sign-in issues the same session
+			if f.onPoll != nil {
+				f.onPoll()
+			}
 			if f.polls++; f.unconfirmed {
 				w.WriteHeader(403)
 				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "confirm_email_first", "message": "SERVER_TEXT", "details": map[string]any{"email": "ada@example.test"}}})
@@ -1097,5 +1101,38 @@ func TestBrowserLoginResumedFromSavedStatePairsWithoutTheAccount(t *testing.T) {
 	}
 	if len(accounts) != 2 || accounts[0] != "usr_browser" || accounts[1] != "" {
 		t.Fatalf("paired with accounts %q; want the approved account first, none after the resume", accounts)
+	}
+}
+
+// A setting changed while the approval was open is still changed after the login.
+func TestBrowserLoginKeepsASettingChangedMeanwhile(t *testing.T) {
+	f := &loginDeviceFixture{}
+	srv := loginDeviceServer(t, f)
+	path, _ := browserLoginFixture(t, srv.URL)
+	f.onPoll = func() {
+		cfg, err := config.Load(path)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		bar := config.DefaultStatusBarConfig()
+		bar.Mode = "off"
+		cfg.SetStatusBar(bar)
+		if err := cfg.Save(); err != nil {
+			t.Error(err)
+		}
+	}
+	ctx := loginDeviceContext(t, srv, func(d *authDependencies) {
+		d.localMachineID = func(*config.Config) (string, error) { return "machine_added", nil }
+	})
+	if out, err := runBrowserLogin(t, ctx, path, "login", "--no-browser"); err != nil {
+		t.Fatalf("login: %v\n%s", err, out)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.StatusBar.Mode != "off" || cfg.ServerURL != srv.URL {
+		t.Fatalf("after the login: status bar %q, server %q", cfg.StatusBar.Mode, cfg.ServerURL)
 	}
 }

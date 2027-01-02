@@ -411,3 +411,60 @@ func TestUsageIntervalsAreOnTheServerClock(t *testing.T) {
 		t.Fatal("nothing was metered")
 	}
 }
+
+// During an update the old and the new worker count into one file. What the old one counted last, with the server
+// unreachable, is delivered by the new one, and nothing is counted twice.
+func TestTwoRecordersShareTheStateFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.json")
+	oldSink, sink := &testSink{}, &testSink{}
+	open := func(sink Sink) *Recorder {
+		t.Helper()
+		r, err := Open(path, sink, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	flush := func(r *Recorder) {
+		t.Helper()
+		if err := r.Flush(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now().UTC().Truncate(time.Minute)
+	session := Binding{AccessSessionID: "old", StreamID: "session", Consumer: "terminal"}
+	late := Binding{AccessSessionID: "old", StreamID: "late", Consumer: "terminal"}
+	fresh := Binding{AccessSessionID: "new", StreamID: "session", Consumer: "terminal"}
+	old := open(oldSink)
+	old.add(session, Path{Mode: "direct"}, 100, true, now)
+	flush(old)
+	next := open(sink)
+	next.add(fresh, Path{Mode: "direct"}, 7, true, now)
+	flush(next)
+
+	oldSink.mu.Lock()
+	oldSink.fail = true
+	oldSink.mu.Unlock()
+	old.add(session, Path{Mode: "direct"}, 50, true, now)
+	old.add(late, Path{Mode: "direct"}, 30, true, now)
+	if err := old.Close(t.Context()); err == nil {
+		t.Fatal("the unreachable server took the last report")
+	}
+	next.add(fresh, Path{Mode: "direct"}, 3, true, now)
+	flush(next)
+	if err := next.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	after := open(sink)
+	flush(after)
+	if err := after.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int64{}
+	for _, report := range sink.reports {
+		got[report.AccessSessionID+" "+report.StreamID] += report.UploadBytes
+	}
+	if len(got) != 3 || got["old session"] != 150 || got["old late"] != 30 || got["new session"] != 10 {
+		t.Fatalf("delivered %v, want the old worker's 150 and 30 and the new one's 10", got)
+	}
+}

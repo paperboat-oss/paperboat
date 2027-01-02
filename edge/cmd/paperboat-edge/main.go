@@ -248,6 +248,9 @@ func runContext(processCtx context.Context, args []string, reporters ...*reporti
 		replaced = true
 		// The replacement accepts and reports from now on; this process only drains.
 		service.Handover.SetSilent(true)
+		if err := service.Handover.LeaveUsage(); err != nil { // saved again when this process ends
+			fmt.Fprintln(os.Stderr, "handover: saving the undelivered usage reports failed:", err)
+		}
 		if service.Handover.ReleaseMesh != nil {
 			service.Handover.ReleaseMesh()
 		}
@@ -496,9 +499,7 @@ func buildServiceAssembly(cfg config.Config, deployment config.Deployment, carri
 	if err != nil {
 		return nil, fmt.Errorf("create durable carrier admission registry: %w", err)
 	}
-	snapshotState := func() store.State {
-		return store.State{Version: store.CurrentVersion, CounterEpoch: epoch, PendingUsage: queue.Snapshot()}
-	}
+	usageState := &edgeruntime.UsageState{Path: cfg.StatePath, Epoch: epoch, Queue: queue}
 	verifier := &auth.Verifier{Issuer: deployment.CredentialIssuer, NodeID: cfg.NodeID, Keys: trust.Snapshot, Revocations: trust.Snapshot, ClockSkew: 30 * time.Second}
 	runtimeExpected, err := datacarrier.NewExpectedAdmissionRegistry(datacarrier.ExpectedAdmissionRegistryConfig{NodeID: cfg.NodeID, ProcessEpoch: processEpoch})
 	if err != nil {
@@ -593,7 +594,7 @@ func buildServiceAssembly(cfg config.Config, deployment config.Deployment, carri
 		}
 		publicTCP.Wake()
 	})
-	persistence := edgeruntime.Persistence{Path: cfg.StatePath, Restore: func(store.State) error { return nil }, Snapshot: snapshotState}
+	persistence := edgeruntime.Persistence{Path: cfg.StatePath, Restore: func(store.State) error { return nil }, Save: usageState.Save}
 	carrierEndpoint, err := carrierEndpointFromDeployment(deployment)
 	if err != nil {
 		return nil, fmt.Errorf("parse carrier endpoints: %w", err)
@@ -630,7 +631,7 @@ func buildServiceAssembly(cfg config.Config, deployment config.Deployment, carri
 		return durableRoutes.SetIngressLimits(*answer.IngressLimits)
 	}}
 	routeWorker := &edgeruntime.RouteWorker{Quiet: client.Silent, NodeReady: nodeReady, Unavailable: unavailableRoutes, Reporter: reporter, Certificates: certificateRegistry, Registry: canonicalRoutes, Source: client, Observer: client, InvalidateIngressAuthority: func() { ingressAuthority.Invalidate(); publicTCP.Wake() }, State: state, NodeID: cfg.NodeID, ProcessEpoch: processEpoch, Carrier: durableRoutes, Wake: durableRoutes.Connected(), TunnelWake: tunnelWake, PublicTCP: publicTCP, DurableAdmissions: durableAdmissions, AccessorSource: client, AccessorAdmissions: accessorAdmissions, Interval: deployment.ControlInterval, DrainTimeout: deployment.ControlTimeout}
-	usageWorker := &edgeruntime.UsageWorker{Reporter: reporter, Queue: queue, Sink: client, Prepare: meter, Persist: func() error { return store.Save(cfg.StatePath, snapshotState()) }, Interval: time.Second}
+	usageWorker := &edgeruntime.UsageWorker{Reporter: reporter, Queue: queue, Sink: client, Prepare: meter, Persist: usageState.Save, TakeLeft: usageState.TakeLeft, Interval: time.Second}
 	trust.Snapshot.SetKeyRefresher(func(ctx context.Context) error {
 		keys, err := client.JWKS(ctx)
 		if err != nil {
@@ -876,7 +877,7 @@ func buildServiceAssembly(cfg config.Config, deployment config.Deployment, carri
 	}
 	service := edgeruntime.New(cfg, state, telemetryLifecycle, assembly, carrierTrustLifetime, telemetryReady{lifecycle: telemetryLifecycle})
 	service.Reporter = reporter
-	service.Handover = edgeruntime.Handover{Epoch: processEpoch, Drain: assembly.Drain, MoveTerminals: browserTerminalHub.HandOver, SetSilent: client.SetSilent, Warm: edgeruntime.AllClosed(runtimeWorker.Pulled(), ingressAuthority.Warm(), routeWorker.Admitted()),
+	service.Handover = edgeruntime.Handover{Epoch: processEpoch, Drain: assembly.Drain, MoveTerminals: browserTerminalHub.HandOver, SetSilent: client.SetSilent, LeaveUsage: usageState.Leave, Warm: edgeruntime.AllClosed(runtimeWorker.Pulled(), ingressAuthority.Warm(), routeWorker.Admitted()),
 		ExportCertificates: func() ([][]byte, error) {
 			certificateWorker.Pause()
 			return certificateRegistry.ExportEncoded()

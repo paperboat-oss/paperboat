@@ -408,7 +408,12 @@ func browserLogin(c *command.Context, resume *config.BrowserLoginState) error {
 				return fmt.Errorf("sign-in saved; retry `pb login` to finish: %w", err)
 			}
 		}
-		if err = cfg.Save(); err != nil {
+		// Read again: the approval can take minutes, and settings changed meanwhile stay.
+		if cfg, err = config.Load(c.String("config")); err == nil {
+			cfg.SetServer(issuer)
+			err = cfg.Save()
+		}
+		if err != nil {
 			return fmt.Errorf("sign-in saved; retry `pb login` to finish configuration: %w", err)
 		}
 		err = refreshSignedInDaemon(c.Context, cfg, e == nil && !activated && signInChanged(old.Account.ID, old.CLIClientSessionID, state.Profile.Account.ID, state.Profile.CLIClientSessionID))

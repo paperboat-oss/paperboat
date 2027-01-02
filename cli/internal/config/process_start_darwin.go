@@ -8,6 +8,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// kernelID names this boot of the kernel.
+func kernelID() string {
+	id, _ := unix.Sysctl("kern.bootsessionuuid")
+	return id
+}
+
 // processStartedAfter reports whether pid started after t (plus processStartSlack). Unknown is false: the
 // caller then trusts the PID.
 func processStartedAfter(pid int, t time.Time) bool {

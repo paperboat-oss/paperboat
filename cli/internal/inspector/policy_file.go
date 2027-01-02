@@ -74,9 +74,16 @@ func (s *Store) SaveWhile(running func() bool) {
 	s.running = running
 }
 
+// StopSaving leaves the policy file to the next worker: what this one holds may be older than a setting changed there.
+func (s *Store) StopSaving() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.retired = true
+}
+
 // savePoliciesLocked writes the enabled policies; no file is kept when none is enabled.
 func (s *Store) savePoliciesLocked() error {
-	if s.policyPath == "" || (s.running != nil && !s.running()) {
+	if s.policyPath == "" || s.retired || (s.running != nil && !s.running()) {
 		return nil
 	}
 	file := policyFile{Schema: policyFileSchema, Policies: map[string]persistedPolicy{}}

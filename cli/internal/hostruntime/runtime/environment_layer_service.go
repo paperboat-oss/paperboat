@@ -53,6 +53,7 @@ type layerEnvironmentService struct {
 	restore     sync.Once  // of lastLayers from the disk
 	saveMu      sync.Mutex // one write of the kept answers at a time
 	savedLayers []byte     // what the file holds
+	retired     bool       // the file is the next worker's now (Retire); guarded by saveMu
 }
 
 func newLayerEnvironmentService(stateRoot string, base *url.URL, transport http.RoundTripper, registration runtimeidentity.Registration, credentials, observationCredentials managedSSHIdentitySource) *layerEnvironmentService {
