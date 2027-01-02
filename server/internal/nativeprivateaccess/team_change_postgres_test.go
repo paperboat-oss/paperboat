@@ -1,6 +1,7 @@
 package nativeprivateaccess
 
 import (
+	"cmp"
 	"context"
 	"testing"
 	"time"
@@ -156,8 +157,9 @@ func TestALostRightIsCutWithAnyOtherTeamChangePostgres(t *testing.T) {
 		name     string
 		to       func(*savedTeam) []destination // what is lost with it; forMembers when nil
 		do       func(*savedTeam, context.Context, *db.Tx) error
-		unlocked bool // the writer does not take the team's lock
-		everyone bool // the others lose it too
+		unlocked bool   // the writer does not take the team's lock
+		everyone bool   // the others lose it too
+		reason   string // why the sessions end; machine_permission_revoked when empty
 	}{
 		{name: "the member is removed", do: func(f *savedTeam, ctx context.Context, tx *db.Tx) error {
 			return teams.RemoveMemberTx(ctx, tx, f.team, f.loses)
@@ -186,7 +188,9 @@ func TestALostRightIsCutWithAnyOtherTeamChangePostgres(t *testing.T) {
 		{name: "the team is suspended", do: sql(`UPDATE teams SET suspended=true,suspended_at=now(),suspended_by=owner_account WHERE team_id=$1`), everyone: true},
 		{name: "the company sign-in is due", do: sql(`UPDATE teams SET sso_required=true,sso_session_seconds=3600 WHERE team_id=$1`), everyone: true},
 		{name: "the plan ends", do: sql(`UPDATE billing_workspaces SET state='canceled' WHERE team_id=$1`), unlocked: true, everyone: true},
-		{name: "the team is deleted", do: func(f *savedTeam, ctx context.Context, tx *db.Tx) error { return teams.DeleteTeamTx(ctx, tx, f.team) }, everyone: true},
+		// Its machine goes first.
+		{name: "the team is deleted", do: func(f *savedTeam, ctx context.Context, tx *db.Tx) error { return teams.DeleteTeamTx(ctx, tx, f.team) }, everyone: true,
+			reason: "user_machine_revoked"},
 	} {
 		for order, run := range map[string]func(f *savedTeam, loss, number func(context.Context, *db.Tx) error){
 			"the number first, in one": func(f *savedTeam, loss, number func(context.Context, *db.Tx) error) {
@@ -239,9 +243,10 @@ func TestALostRightIsCutWithAnyOtherTeamChangePostgres(t *testing.T) {
 				}
 				run(f, loss, locked(f.number))
 
+				want := cmp.Or(lost.reason, "machine_permission_revoked")
 				for d, session := range sessions {
-					if state, reason := f.ended(session); state != "revoked" || reason != "machine_permission_revoked" {
-						t.Errorf("the session to %+v is %s %q", d, state, reason)
+					if state, reason := f.ended(session); state != "revoked" || reason != want {
+						t.Errorf("the session to %+v is %s %q, want revoked %q", d, state, reason, want)
 					}
 				}
 				for endpoint, was := range map[string]generations{f.loses: person, f.machine: host} {
