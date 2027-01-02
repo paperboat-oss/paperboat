@@ -971,9 +971,6 @@ func (r *regionalRecovery) run(ctx context.Context) {
 		}
 		stopSweep()
 		if outdated { // it says nothing about a relay that had no time to answer
-			clear(retries)
-			timer.Reset(0)
-			continue
 		}
 		close(results)
 		var scores []regionalScore
