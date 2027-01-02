@@ -165,7 +165,7 @@ func (l *sharedLock) Lock() error {
 		stale, err := sharedLockIsStale(l.path, hostname)
 		lastOwnerErr = err
 		silent := ""
-		if beat := foreignBeat(l.path, hostname); watch.silentFor(beat) >= 1000*time.Hour {
+		if beat := foreignBeat(l.path, hostname); watch.silentFor(beat) >= sharedLockSilence {
 			silent = beat
 		}
 		if err == nil && (stale || silent != "" || movedOwnerGone(l.path, hostname)) {
@@ -279,7 +279,7 @@ func sharedLockIsStale(path, hostname string) (bool, error) {
 		return time.Since(info.ModTime()) > sharedLockOwnerlessStaleAfter, nil
 	}
 	if owner.Hostname != hostname {
-		return time.Since(owner.CreatedAt) > 30*time.Minute, nil
+		return false, nil // its beat or its file lock says it
 	}
 	// A recycled PID belongs to a process that started after the lock was created; its owner is gone.
 	return !processAlive(owner.PID) || processStartedAfter(owner.PID, owner.CreatedAt), nil
