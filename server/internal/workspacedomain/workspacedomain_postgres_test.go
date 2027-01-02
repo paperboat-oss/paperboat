@@ -134,6 +134,63 @@ func TestADeadNameServerHoldsUpOnlyItsOwnDomainOnPostgres(t *testing.T) {
 	}
 }
 
+// Someone corrects the record and presses "Check now" while a check that saw the old answer still runs: that check's result would put
+// the next one off by up to half an hour, or give the domain up.
+func TestCheckNowOutlivesACheckThatRunsOnPostgres(t *testing.T) {
+	ctx, database := t.Context(), openTestDB(t)
+	suffix := fmt.Sprint(time.Now().UnixNano())
+	owner, host := "usr_now_"+suffix, "now-"+suffix+".example.com"
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := database.SQL().ExecContext(context.Background(), query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO paperboat.users(id,workos_subject,primary_email,status) VALUES($1,$1,$1||'@example.test','active')`, owner)
+	t.Cleanup(func() { exec(`DELETE FROM paperboat.workspace_domains WHERE account_id=$1`, owner) })
+	id := testutil.VerifiedWorkspaceDomain(t, database.SQL(), owner, "", host)
+	exec(`UPDATE paperboat.workspace_domains SET ownership_state='pending',verified_at=NULL,verification_attempts=7,dns_next_check_at=now()-interval '1 day' WHERE id=$1`, id)
+
+	cfg := Config{ChallengeZone: "challenges.example.test", RoutingBase: "tunnels.example.test"}
+	service := New(database, cfg)
+	personal := workspace.WithContext(ctx, workspace.Scope{ID: "personal"})
+	pressed := false
+	worker, err := NewWorker(database, cfg, WorkerConfig{Keys: tunnelcert.ReferenceKeySource{Keys: map[string][]byte{"master/test": make([]byte, 32)}},
+		MasterKeyReference: "master/test", OwnerID: "wsd-now",
+		Lookup: func(_ context.Context, name string, _ uint16) ([]string, error) {
+			if strings.HasSuffix(name, host) && !pressed {
+				pressed = true
+				if _, err := service.Check(personal, owner, id); err != nil {
+					t.Errorf("check now: %v", err)
+				}
+			}
+			return nil, nil // the answer from before the correction
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func() (state string, attempts int, due bool) {
+		t.Helper()
+		if err := database.SQL().QueryRowContext(ctx, `SELECT ownership_state,verification_attempts,dns_next_check_at<=now() FROM paperboat.workspace_domains WHERE id=$1`, id).Scan(&state, &attempts, &due); err != nil {
+			t.Fatal(err)
+		}
+		return state, attempts, due
+	}
+	if err := worker.CheckDNS(ctx, 500); err != nil || !pressed {
+		t.Fatalf("the running check: %v, pressed %v", err, pressed)
+	}
+	if state, attempts, due := read(); state != "pending" || attempts != 0 || !due {
+		t.Fatalf("after \"Check now\" the running check left the domain %s with %d attempts, due now: %v", state, attempts, due)
+	}
+	// The requested check runs in the next pass, and its own result counts.
+	if err := worker.CheckDNS(ctx, 500); err != nil {
+		t.Fatal(err)
+	}
+	if state, attempts, due := read(); state != "pending" || attempts != 1 || due {
+		t.Fatalf("after the requested check: %s with %d attempts, due now: %v", state, attempts, due)
+	}
+}
+
 // The whole user path on PostgreSQL: add, DNS records, verification by the _acme-challenge CNAME, use by a
 // tunnel hostname, removal refused while used, team roles, and takeover of an unverified claim.
 func TestWorkspaceDomainLifecycleOnPostgres(t *testing.T) {
