@@ -1,4 +1,4 @@
-package resolver
+package inputqueue
 
 import (
 	"context"
@@ -7,12 +7,12 @@ import (
 )
 
 func TestTerminalInputQueueBoundsAndCompletion(t *testing.T) {
-	queue := NewTerminalInputQueue(1)
+	queue := New(1)
 	first, err := queue.Enqueue([]byte("one"))
 	if err != nil || first != 1 {
 		t.Fatalf("first=%d err=%v", first, err)
 	}
-	if _, err := queue.Enqueue([]byte("two")); !errors.Is(err, ErrTerminalInputQueueFull) {
+	if _, err := queue.Enqueue([]byte("two")); !errors.Is(err, ErrFull) {
 		t.Fatalf("overflow err=%v", err)
 	}
 	queue.Complete(first)
@@ -25,7 +25,7 @@ func TestTerminalInputQueueBoundsAndCompletion(t *testing.T) {
 // A reattach delivers each keystroke exactly once and never blocks later input: what the host has
 // passed is decided (not sent again), its last sequence and everything after it go again in order.
 func TestTerminalInputQueueReconcileResendsWhatTheHostHasNotAnswered(t *testing.T) {
-	queue := NewTerminalInputQueue(8)
+	queue := New(8)
 	for _, data := range []string{"one", "two", "three", "four"} {
 		if _, err := queue.Enqueue([]byte(data)); err != nil {
 			t.Fatal(err)
@@ -53,7 +53,7 @@ func TestTerminalInputQueueReconcileResendsWhatTheHostHasNotAnswered(t *testing.
 // A host that does not know the numbering (a new attachment) cannot match unanswered input; it is
 // unconfirmed (never resent, the user is told) and numbering continues from the host's sequence, so the next keystroke is contiguous.
 func TestTerminalInputQueueReconcileFollowsANewAttachment(t *testing.T) {
-	queue := NewTerminalInputQueue(8)
+	queue := New(8)
 	for range 3 {
 		if _, err := queue.Enqueue([]byte("x")); err != nil {
 			t.Fatal(err)
@@ -70,7 +70,7 @@ func TestTerminalInputQueueReconcileFollowsANewAttachment(t *testing.T) {
 }
 
 func TestTerminalInputQueueMoveWaitRequiresEveryDecision(t *testing.T) {
-	q := NewTerminalInputQueue(2)
+	q := New(2)
 	first, err := q.Enqueue([]byte("one"))
 	if err != nil {
 		t.Fatal(err)

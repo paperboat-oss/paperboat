@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/paperboat-oss/paperboat/cli/internal/config"
+	"github.com/paperboat-oss/paperboat/cli/internal/inputqueue"
 	"github.com/paperboat-oss/paperboat/cli/internal/resolver"
 	"github.com/paperboat-oss/paperboat/cli/internal/tunnel"
 	"github.com/paperboat-oss/paperboat/shared/terminaldetails"
@@ -50,7 +51,7 @@ type terminal struct {
 	rows         uint16
 	lastSeq      atomic.Int64
 	ended        bool
-	queue        *resolver.TerminalInputQueue
+	queue        *inputqueue.Queue
 	pending      []byte // input typed while no connection was attached
 	pendingAt    time.Time
 	unsentAt     time.Time // when keys typed during a gap were last dropped
@@ -145,7 +146,7 @@ func (c *Core) terminalOpen(a arguments) (any, error) {
 		}
 		sessionID, name, named = created.ID, created.Name, created.Named
 	}
-	t := &terminal{core: c, handle: "t_" + uuid.NewString(), machineID: machine.ID, machineName: machine.Alias, sessionID: sessionID, sessionName: name, generation: uint64(max(machine.InstallationGeneration, 0)), kick: make(chan struct{}, 1), wrote: make(chan struct{}, 1), cols: 80, rows: 24, queue: resolver.NewTerminalInputQueue(256)}
+	t := &terminal{core: c, handle: "t_" + uuid.NewString(), machineID: machine.ID, machineName: machine.Alias, sessionID: sessionID, sessionName: name, generation: uint64(max(machine.InstallationGeneration, 0)), kick: make(chan struct{}, 1), wrote: make(chan struct{}, 1), cols: 80, rows: 24, queue: inputqueue.New(256)}
 	t.ctx, t.cancel = context.WithCancel(c.lifetime)
 	c.mu.Lock()
 	if c.session != s { // signed out while the terminal was being created

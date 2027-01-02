@@ -4,6 +4,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/paperboat-oss/paperboat/cli/internal/inputqueue"
 	"github.com/paperboat-oss/paperboat/cli/internal/resolver"
 )
 
@@ -59,7 +60,7 @@ func (o *inputOwners) adopt(owner, machineID string, target *resolver.TerminalTa
 		}
 	}
 	if target.InputQueue == nil {
-		target.InputQueue = resolver.NewTerminalInputQueue(256)
+		target.InputQueue = inputqueue.New(256)
 	}
 	if _, ok := o.entries[key]; !ok && len(o.entries) >= inputOwnerMax {
 		return

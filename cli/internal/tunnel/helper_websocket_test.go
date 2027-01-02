@@ -19,6 +19,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/protocol"
+	"github.com/paperboat-oss/paperboat/cli/internal/inputqueue"
 	"github.com/paperboat-oss/paperboat/cli/internal/resolver"
 	"github.com/paperboat-oss/paperboat/shared/terminaldetails"
 )
@@ -891,7 +892,7 @@ func TestHelperTerminalIgnoresEventsItDoesNotUse(t *testing.T) {
 // Every keyed input gets a terminal_input_result from the host. Results only complete the input queue: none may pile up
 // in a buffer nobody reads and close the connection.
 func TestManyInputResultsDoNotEndTheTerminal(t *testing.T) {
-	target := &resolver.TerminalTarget{SessionID: "ses_1", InputQueue: resolver.NewTerminalInputQueue(512)}
+	target := &resolver.TerminalTarget{SessionID: "ses_1", InputQueue: inputqueue.New(512)}
 	connection := newHelperTerminalConn(&capturedHelperMessageConnection{}, target, 1)
 	connection.streamID = 7
 	for sequence := 1; sequence <= 1000; sequence++ {
@@ -914,7 +915,7 @@ func TestManyInputResultsDoNotEndTheTerminal(t *testing.T) {
 // attachment sends the host's last sequence and everything after it again, in order and before
 // new input, and reports what the host had already passed as decided without its answer.
 func TestReattachResendsUnansweredInputExactlyOnce(t *testing.T) {
-	target := &resolver.TerminalTarget{SessionID: "ses_1", InputQueue: resolver.NewTerminalInputQueue(8)}
+	target := &resolver.TerminalTarget{SessionID: "ses_1", InputQueue: inputqueue.New(8)}
 	for _, key := range []string{"a", "b", "c"} {
 		if _, err := target.InputQueue.Enqueue([]byte(key)); err != nil {
 			t.Fatal(err)
@@ -955,7 +956,7 @@ func TestReattachResendsUnansweredInputExactlyOnce(t *testing.T) {
 // A probe attaches beside the link it replaces, so a key can still arrive on the old link after the new one reconciled.
 // It went out on the dead link only: lost, and every later key was refused as out of order.
 func TestInputOnAReplacedLinkIsSentByTheNewLink(t *testing.T) {
-	target := &resolver.TerminalTarget{SessionID: "ses_1", InputQueue: resolver.NewTerminalInputQueue(8)}
+	target := &resolver.TerminalTarget{SessionID: "ses_1", InputQueue: inputqueue.New(8)}
 	attached := helperFrame{Payload: json.RawMessage(`{"result":{"stream_id":7,"attachment_lease":1,"attachment_id":"att_1","input_sequence":0,"session":{"snapshot":{"generation":1}}}}`)}
 	replaced := newHelperTerminalConn(&capturedHelperMessageConnection{}, target, 1)
 	if err := replaced.finishAttachment(attached, true, 0, 0); err != nil {
@@ -1070,7 +1071,7 @@ func TestHelperTerminalSilenceIgnoresTimeThisProcessWasFrozen(t *testing.T) {
 // shell, so nothing is resent and the client is told once that its last keys may not have arrived.
 func TestReattachToHostWithoutOurNumberingResendsNothingAndSaysSo(t *testing.T) {
 	var notices [][]string
-	target := &resolver.TerminalTarget{SessionID: "ses_1", InputQueue: resolver.NewTerminalInputQueue(8),
+	target := &resolver.TerminalTarget{SessionID: "ses_1", InputQueue: inputqueue.New(8),
 		LaunchWarningSink: func(codes []string) { notices = append(notices, codes) }}
 	for _, key := range []string{"a", "b", "c", "d"} {
 		if _, err := target.InputQueue.Enqueue([]byte(key)); err != nil {

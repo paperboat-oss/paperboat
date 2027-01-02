@@ -3,12 +3,13 @@ package main
 import (
 	"testing"
 
+	"github.com/paperboat-oss/paperboat/cli/internal/inputqueue"
 	"github.com/paperboat-oss/paperboat/cli/internal/resolver"
 )
 
 // Without an owner pb's service gives every redial an empty queue, and what was typed during a gap is gone.
 func TestSharedJoinOwnsItsInputAcrossRedials(t *testing.T) {
-	queue := resolver.NewTerminalInputQueue(1)
+	queue := inputqueue.New(1)
 	var first, redial resolver.TerminalTarget
 	ownSharedInput(&first, "attachment_one", queue)
 	ownSharedInput(&redial, "attachment_one", queue)

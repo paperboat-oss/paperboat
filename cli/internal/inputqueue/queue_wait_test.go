@@ -1,4 +1,4 @@
-package resolver
+package inputqueue
 
 import (
 	"errors"
@@ -9,7 +9,7 @@ import (
 // Typing faster than the host answers backs up instead of failing; nothing is lost or reordered, and a terminal that
 // ends stops the wait.
 func TestInputQueueWaitsForRoomInsteadOfFailing(t *testing.T) {
-	q := NewTerminalInputQueue(2)
+	q := New(2)
 	done := make(chan struct{})
 	for _, key := range []string{"a", "b"} {
 		if _, err := q.EnqueueWait(done, []byte(key)); err != nil {
@@ -43,7 +43,7 @@ func TestInputQueueWaitsForRoomInsteadOfFailing(t *testing.T) {
 	close(done)
 	select {
 	case err := <-failed:
-		if !errors.Is(err, ErrTerminalInputQueueFull) {
+		if !errors.Is(err, ErrFull) {
 			t.Fatalf("an ended terminal returned %v", err)
 		}
 	case <-time.After(2 * time.Second):

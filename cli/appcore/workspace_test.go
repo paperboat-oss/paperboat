@@ -33,8 +33,8 @@ import (
 	"github.com/paperboat-oss/paperboat/cli/internal/auth"
 	"github.com/paperboat-oss/paperboat/cli/internal/config"
 	hostserver "github.com/paperboat-oss/paperboat/cli/internal/hostruntime/server"
+	"github.com/paperboat-oss/paperboat/cli/internal/inputqueue"
 	"github.com/paperboat-oss/paperboat/cli/internal/privatedomain"
-	"github.com/paperboat-oss/paperboat/cli/internal/resolver"
 	"github.com/paperboat-oss/paperboat/cli/internal/splitdns"
 	clientapi "github.com/paperboat-oss/paperboat/shared/client/api"
 )
@@ -463,7 +463,7 @@ func TestWorkspaceSwitchClosesTerminalsAndTransfersWithAMessage(t *testing.T) {
 	stallingInbox(t)
 	// A terminal on Personal's machine, retrying its attach.
 	term := &terminal{core: c, handle: "t_old", machineID: "mch_p", machineName: "mac", sessionID: "ts_1", kick: make(chan struct{}, 1),
-		cols: 80, rows: 24, queue: resolver.NewTerminalInputQueue(256)}
+		cols: 80, rows: 24, queue: inputqueue.New(256)}
 	term.ctx, term.cancel = context.WithCancel(c.lifetime)
 	c.mu.Lock()
 	c.terminals[term.handle] = term

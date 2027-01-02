@@ -29,10 +29,10 @@ import (
 	"github.com/paperboat-oss/paperboat/cli/internal/api"
 	"github.com/paperboat-oss/paperboat/cli/internal/config"
 	"github.com/paperboat-oss/paperboat/cli/internal/errorreport"
+	"github.com/paperboat-oss/paperboat/cli/internal/inputqueue"
 	"github.com/paperboat-oss/paperboat/cli/internal/lanroute"
 	"github.com/paperboat-oss/paperboat/cli/internal/peertransport/networkmonitor"
 	"github.com/paperboat-oss/paperboat/cli/internal/peertransport/tailnet"
-	"github.com/paperboat-oss/paperboat/cli/internal/resolver"
 	"github.com/paperboat-oss/paperboat/cli/internal/tunnel"
 	wire "github.com/paperboat-oss/paperboat/shared/machineservices"
 	"github.com/paperboat-oss/paperboat/shared/supportref"
@@ -539,7 +539,7 @@ func TestTypedAheadInputOnlyReplaysIntoAQuickResume(t *testing.T) {
 		{"late resume", true, 2 * pendingInputAge, ""},
 	} {
 		// Keys a silent link already took are in the queue, and the next link sends them: they are not "not sent".
-		term.queue = resolver.NewTerminalInputQueue(4)
+		term.queue = inputqueue.New(4)
 		if _, err := term.queue.Enqueue([]byte("sent by the next link")); err != nil {
 			t.Fatal(err)
 		}

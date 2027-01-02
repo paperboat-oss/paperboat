@@ -14,6 +14,7 @@ import (
 
 	"github.com/paperboat-oss/paperboat/cli/internal/api"
 	"github.com/paperboat-oss/paperboat/cli/internal/hostruntimecmd"
+	"github.com/paperboat-oss/paperboat/cli/internal/inputqueue"
 	"github.com/paperboat-oss/paperboat/cli/internal/resolver"
 	"github.com/paperboat-oss/paperboat/cli/internal/session"
 	"github.com/paperboat-oss/paperboat/cli/internal/tunnel"
@@ -207,7 +208,7 @@ func terminalSharingCommand(action string) *cobra.Command {
 
 // ownSharedInput gives every redial of one join the same input. A direct link takes the queue; the local API carries
 // none, so pb's service keeps one for the owner. attachment is made for this join alone, so no two share an owner.
-func ownSharedInput(target *resolver.TerminalTarget, attachment string, queue *resolver.TerminalInputQueue) {
+func ownSharedInput(target *resolver.TerminalTarget, attachment string, queue *inputqueue.Queue) {
 	target.InputAttachmentID, target.InputOwner, target.InputQueue = attachment, attachment, queue
 }
 
@@ -245,7 +246,7 @@ func joinSharedTerminal(c *cobra.Command, args []string) error {
 	}
 	var cursor atomic.Int64
 	attachment := "attachment_" + uuid.NewString()
-	inputQueue := resolver.NewTerminalInputQueue(256)
+	inputQueue := inputqueue.New(256)
 	resolve := func(ctx context.Context) (resolver.ConnectInfo, error) {
 		_, err = d.auth.Credential()
 		if err != nil {

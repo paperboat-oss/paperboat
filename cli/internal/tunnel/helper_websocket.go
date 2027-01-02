@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	hostconfig "github.com/paperboat-oss/paperboat/cli/internal/hostruntime/config"
 	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/protocol"
+	"github.com/paperboat-oss/paperboat/cli/internal/inputqueue"
 	"github.com/paperboat-oss/paperboat/cli/internal/resolver"
 	"github.com/paperboat-oss/paperboat/shared/diagnosticlog"
 	wire "github.com/paperboat-oss/paperboat/shared/recording"
@@ -211,7 +212,7 @@ type helperTerminalConn struct {
 	finalSequence             atomic.Uint64
 	ackNotify                 chan struct{}
 	ackMu                     sync.Mutex
-	inputQueue                *resolver.TerminalInputQueue
+	inputQueue                *inputqueue.Queue
 	sendMu                    sync.Mutex // orders input on this link; held by one sender
 	sentSequence              uint64     // last queued input sent on this link; sendMu
 	closing                   atomic.Bool
@@ -241,9 +242,9 @@ func newHelperTerminalConn(message helperMessageConnection, target *resolver.Ter
 		queue = terminalOutputQueueChunks
 	}
 	if target != nil && target.InputQueue == nil {
-		target.InputQueue = resolver.NewTerminalInputQueue(256)
+		target.InputQueue = inputqueue.New(256)
 	}
-	var inputQueue *resolver.TerminalInputQueue
+	var inputQueue *inputqueue.Queue
 	if target != nil {
 		inputQueue = target.InputQueue
 	}
@@ -897,7 +898,7 @@ func (c *helperTerminalConn) Write(p []byte) (int, error) {
 		return 0, errors.New("terminal input frame is invalid")
 	}
 	if c.inputQueue == nil {
-		c.inputQueue = resolver.NewTerminalInputQueue(256)
+		c.inputQueue = inputqueue.New(256)
 	}
 	// Every chunk is queued first: what is not answered before a transport loss
 	// is sent again by the next attachment, so nothing typed is lost.
@@ -921,13 +922,13 @@ func (c *helperTerminalConn) Write(p []byte) (int, error) {
 		return written, err
 	}
 	if written < len(p) {
-		return written, resolver.ErrTerminalInputQueueFull
+		return written, inputqueue.ErrFull
 	}
 	return written, nil
 }
 
 // enqueueInput queues p in records of at most helperInputChunkBytes; it fails only when none could be queued.
-func (c *helperTerminalConn) enqueueInput(p []byte, enqueue func(<-chan struct{}, []byte) (uint64, error)) (chunks []resolver.TerminalInput, err error) {
+func (c *helperTerminalConn) enqueueInput(p []byte, enqueue func(<-chan struct{}, []byte) (uint64, error)) (chunks []inputqueue.Input, err error) {
 	for rest := p; len(rest) > 0; {
 		size := min(len(rest), helperInputChunkBytes)
 		// Ctrl-C goes in a record of its own: the host delivers a lone interrupt ahead of input the program has not
@@ -944,13 +945,13 @@ func (c *helperTerminalConn) enqueueInput(p []byte, enqueue func(<-chan struct{}
 			}
 			break
 		}
-		chunks = append(chunks, resolver.TerminalInput{Sequence: sequence, Data: rest[:size]})
+		chunks = append(chunks, inputqueue.Input{Sequence: sequence, Data: rest[:size]})
 		rest = rest[size:]
 	}
 	return chunks, nil
 }
 
-// SendPending implements resolver.TerminalInputSender.
+// SendPending implements inputqueue.Sender.
 func (c *helperTerminalConn) SendPending() (uint64, error) {
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
@@ -968,7 +969,7 @@ func (c *helperTerminalConn) SendPending() (uint64, error) {
 }
 
 // inputFrame is one sequenced terminal input message.
-func (c *helperTerminalConn) inputFrame(input resolver.TerminalInput) []byte {
+func (c *helperTerminalConn) inputFrame(input inputqueue.Input) []byte {
 	message := make([]byte, 13+len(input.Data))
 	message[0] = 1
 	binary.BigEndian.PutUint32(message[1:5], c.streamID)

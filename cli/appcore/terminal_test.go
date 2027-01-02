@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/paperboat-oss/paperboat/cli/internal/resolver"
+	"github.com/paperboat-oss/paperboat/cli/internal/inputqueue"
 	"github.com/paperboat-oss/paperboat/cli/internal/tunnel"
 	"github.com/paperboat-oss/paperboat/shared/terminalprotocol"
 )
@@ -142,7 +142,7 @@ func TestSilentLinkShowsReconnectingAndRecovers(t *testing.T) {
 			}
 			c, p := apiCore(t, func(w http.ResponseWriter, r *http.Request) { refuse(w, status, code) })
 			term := &terminal{core: c, handle: "t_silent", machineID: "mch_p", machineName: "mac", sessionID: "ts_1",
-				kick: make(chan struct{}, 1), cols: 80, rows: 24, queue: resolver.NewTerminalInputQueue(256)}
+				kick: make(chan struct{}, 1), cols: 80, rows: 24, queue: inputqueue.New(256)}
 			term.ctx, term.cancel = context.WithCancel(c.lifetime)
 			defer term.cancel()
 			raw := &stallingConn{streamConn: newStreamConn()}
@@ -194,7 +194,7 @@ func TestAttachedTerminalShowsTheCarrierItMovesTo(t *testing.T) {
 	defer func() { carrierOf = previous }()
 	c, p := apiCore(t, func(w http.ResponseWriter, r *http.Request) { refuse(w, http.StatusServiceUnavailable, "unavailable") })
 	term := &terminal{core: c, handle: "t_path", machineID: "mch_p", machineName: "mac", sessionID: "ts_1",
-		kick: make(chan struct{}, 1), cols: 80, rows: 24, queue: resolver.NewTerminalInputQueue(256)}
+		kick: make(chan struct{}, 1), cols: 80, rows: 24, queue: inputqueue.New(256)}
 	term.ctx, term.cancel = context.WithCancel(c.lifetime)
 	defer term.cancel()
 	raw := &stallingConn{streamConn: newStreamConn()}
@@ -239,7 +239,7 @@ func TestFailedTerminalTriesAgainOnReconnect(t *testing.T) {
 		refuse(w, http.StatusForbidden, "forbidden")
 	})
 	term := &terminal{core: c, handle: "t_refused", machineID: "mch_p", machineName: "mac", sessionID: "ts_1", kick: make(chan struct{}, 1),
-		cols: 80, rows: 24, queue: resolver.NewTerminalInputQueue(256)}
+		cols: 80, rows: 24, queue: inputqueue.New(256)}
 	term.ctx, term.cancel = context.WithCancel(c.lifetime)
 	c.mu.Lock()
 	c.terminals[term.handle] = term
