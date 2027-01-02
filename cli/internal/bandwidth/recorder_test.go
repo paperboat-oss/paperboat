@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/paperboat-oss/paperboat/cli/internal/api"
+	"github.com/paperboat-oss/paperboat/cli/internal/filelock"
 	"github.com/paperboat-oss/paperboat/shared/nativeflow"
 	"github.com/paperboat-oss/paperboat/shared/serverclock"
 )
@@ -233,6 +234,13 @@ func TestConcurrentBoundedCountersAndExplicitLoss(t *testing.T) {
 	r.mu.Unlock()
 }
 
+// kill ends a recorder as the end of its process does: nothing more is saved, and the system gives its file lock back.
+func kill(r *Recorder) {
+	r.cancel()
+	<-r.done
+	_ = r.flowsRelease()
+}
+
 func TestUncleanRestartAndCorruptStateMarkIncomplete(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.json")
 	sink := &testSink{}
@@ -244,9 +252,7 @@ func TestUncleanRestartAndCorruptStateMarkIncomplete(t *testing.T) {
 	if err = r.Flush(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	// Simulate process termination after durable persistence, without clean drain.
-	r.cancel()
-	<-r.done
+	kill(r) // after durable persistence, without clean drain
 	r, err = Open(path, sink, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -311,6 +317,11 @@ func TestFlushAndCloseRespectDeadlineBehindActiveFlush(t *testing.T) {
 	}
 	if err := r.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("waiting close: %v", err)
+	}
+	if release, err := filelock.Try(r.flowsPath + ".lock"); err != nil {
+		t.Errorf("the flow file is still locked after Close: %v", err)
+	} else {
+		_ = release()
 	}
 	r.mu.Lock()
 	markedClean := r.state.CleanShutdown
