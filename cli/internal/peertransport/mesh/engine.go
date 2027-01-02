@@ -754,9 +754,10 @@ func (s *Server) askElsewhere(peer key.NodePublic, region tailcfg.DERPRegionID, 
 
 // awaitProbe sends a restart probe to an answered peer until it is answered or probeRetries run out. An unanswered
 // probe does not fail the dial: the peer answered this engine before and its session may well be alive. It is asked on the other relays
-// only when its own cannot be used, or is a guess and brought no answer in all that time.
+// only after all that time: when its own could not be connected to and still is not, or is a guess.
 func (s *Server) awaitProbe(ctx context.Context, peer key.NodePublic, nonce [meowNonceLen]byte, ack <-chan struct{}) error {
 	mc := s.lb.sys.MagicSock.Get()
+	var failed error // of the last send; another handshake's connect says nothing yet
 	for attempt, wait := range probeRetries {
 		packet := s.question(peer, nonce, attempt == len(probeRetries)-1)
 		region := s.lb.peerDERPRegion(peer)
@@ -765,8 +766,8 @@ func (s *Server) awaitProbe(ctx context.Context, peer key.NodePublic, nonce [meo
 			err = mc.SendDERPPacketToRegion(peer, region, packet)
 		}
 		diagnosticlog.TryInfo("native underlay session", "stage", "meow_probe_send", "attempt", attempt, "failed", err != nil)
-		if err != nil && ctx.Err() == nil && !errors.Is(err, errRelayConnectBusy) {
-			s.askElsewhere(peer, region, packet)
+		if !errors.Is(err, errRelayConnectBusy) {
+			failed = err
 		}
 		select {
 		case <-ack:
@@ -778,7 +779,8 @@ func (s *Server) awaitProbe(ctx context.Context, peer key.NodePublic, nonce [meo
 		}
 	}
 	diagnosticlog.TryInfo("native underlay session", "stage", "meow_probe_unanswered")
-	if region, guess := s.lb.guessedRegion(peer); guess {
+	// A healthy relay far away takes longer to connect to than a try may: by now it is connected.
+	if region, guess := s.lb.guessedRegion(peer); guess || failed != nil && !mc.DERPConnected(region) {
 		s.askElsewhere(peer, region, s.question(peer, nonce, true))
 	}
 	return nil
