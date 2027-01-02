@@ -22,8 +22,8 @@ const readers = [
   ["Recordings", "Yes", "The machine, and who you let play them"],
   ["Request inspector", "Yes", "Your machine, and your browser"],
   ["An AI agent using pb mcp", "Yes, to your computer", "The agent, and the AI service it uses"],
-  ["Tunnels and custom domains", "No", "Our edge, which reads each request"],
-  ["TCP and UDP tunnels", "No", "Our edge, unless your app encrypts"],
+  ["Tunnels and custom domains", "With TLS passthrough", "Our edge, or only your app with TLS passthrough"],
+  ["TCP and UDP tunnels", "If your app encrypts", "Our edge, unless your app encrypts"],
   ["Config sync", "No", "Whoever can read your Git repository"],
 ]
 
@@ -171,7 +171,7 @@ const faq = [
     <Top title="Your work stays yours">
       <p>
         Terminals, commands, files, ENV values and recordings are end-to-end encrypted. Our servers connect your
-        machines and hold no key to any of it. A tunnel is different: its HTTPS ends at our edge.
+        machines and hold no key to any of it. Tunnels use HTTPS, like any public website.
       </p>
       <a slot="actions" class="line-button" href="#report">Report a vulnerability</a>
       <a slot="actions" class="line-button" href="/features/self-hosting/">Run it yourself</a>
