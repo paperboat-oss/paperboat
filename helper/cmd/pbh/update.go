@@ -165,7 +165,7 @@ func updateApply(ctx context.Context, o updateApplyOptions, out io.Writer) error
 	if err != nil {
 		return err
 	}
-	steps, err := updateStepsFor(feed, dir, unfinishedUpdate{To: target, Request: request, WayBack: o.wayBack, Args: installArgs(dir), Limit: installReleaseTimeout}, report)
+	steps, err := updateStepsFor(ctx, feed, dir, unfinishedUpdate{To: target, Request: request, WayBack: o.wayBack, Args: installArgs(dir), Limit: installReleaseTimeout}, report, out)
 	if err != nil {
 		return err
 	}
@@ -288,20 +288,31 @@ func releaseWanted(version string) (string, error) {
 }
 
 // updateStepsFor is the one update path: update-apply (the console's Update button), update-task and `pbh update` run it. report
-// receives each step; the caller decides where it goes.
-func updateStepsFor(feed releaseFeed, dir string, u unfinishedUpdate, report func(state, detail, reference string)) (updateSteps, error) {
+// receives each step; the caller decides where it goes. From backup until settled or restored no other command changes this machine:
+// going back would undo what that one did.
+func updateStepsFor(ctx context.Context, feed releaseFeed, dir string, u unfinishedUpdate, report func(state, detail, reference string), out io.Writer) (updateSteps, error) {
 	steps, err := updateStepsIn(feed, filepath.Join(dir, "update"), u.To)
 	u.From = version
 	steps.report = report
+	var unlock func()
 	steps.backup = func() (func() error, error) {
-		files, err := installedFiles(dir)
-		if err != nil {
+		var err error
+		if unlock, err = lockMachine(ctx, dir, "pbh update", out); err != nil {
 			return nil, err
 		}
-		return func() error { return restorePrevious(dir) }, keepInstallation(dir, u, files)
+		files, err := installedFiles(dir)
+		if err == nil {
+			err = keepInstallation(dir, u, files)
+		}
+		if err != nil {
+			unlock()
+			return nil, err
+		}
+		return func() error { defer unlock(); return restorePrevious(dir) }, nil
 	}
 	steps.install = func(ctx context.Context, binary string) error { return installRelease(ctx, binary, u) }
 	steps.settled = func(succeeded bool) error {
+		defer unlock()
 		if succeeded {
 			return u.succeeded(dir)
 		}
@@ -502,6 +513,7 @@ func takeOver(ctx context.Context, args []string, timeout time.Duration) error {
 	cmd := exec.CommandContext(install, filepath.Join(defaultBinaries, "pbh"), args...)
 	cmd.Stdout = io.MultiWriter(os.Stdout, &output)
 	cmd.Stderr = cmd.Stdout
+	passMachineLock(cmd)
 	if err := cmd.Run(); err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && exit.ExitCode() == servedExitCode {

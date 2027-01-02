@@ -376,7 +376,7 @@ func updateTask(ctx context.Context, o updateTaskOptions, out io.Writer) error {
 			u.Args = append(u.Args, "--short-stop")
 		}
 	}
-	steps, err := updateStepsFor(feed, dir, u, say)
+	steps, err := updateStepsFor(ctx, feed, dir, u, say, out)
 	if err != nil {
 		return fail(err)
 	}

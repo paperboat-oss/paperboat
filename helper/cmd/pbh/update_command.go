@@ -162,12 +162,12 @@ func updateCommand(ctx context.Context, src flagSource, out io.Writer) error {
 	}
 	defer unlock()
 	u := unfinishedUpdate{To: target, Args: append(installArgs(dir), install...), Limit: installReleaseTimeout + upgrade.Duration()}
-	steps, err := updateStepsFor(feed, dir, u, func(state, detail, reference string) {
+	steps, err := updateStepsFor(ctx, feed, dir, u, func(state, detail, reference string) {
 		if reference != "" {
 			reference = "(support reference " + reference + ")"
 		}
 		fmt.Fprintf(out, "update %s: %s %s %s\n", target, state, detail, reference)
-	})
+	}, out)
 	if err != nil {
 		return err
 	}

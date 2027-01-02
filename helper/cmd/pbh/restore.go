@@ -79,6 +79,11 @@ func restoreCommand(ctx context.Context, o restoreOptions, out io.Writer) error 
 	if err := servicePackageReady(filepath.Join(defaultBinaries, "pbh")); err != nil {
 		return err
 	}
+	unlock, err := lockMachine(ctx, defaultState, "pbh restore", out)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if o.undo {
 		return undoRestore(ctx, defaultState, out)
 	}
@@ -534,6 +539,7 @@ func (r *restore) finish(ctx context.Context) error {
 var runApply = func(ctx context.Context, out io.Writer, flags ...string) error {
 	cmd := exec.CommandContext(ctx, filepath.Join(defaultBinaries, "pbh"), append([]string{"apply"}, flags...)...)
 	cmd.Stdout, cmd.Stderr = out, os.Stderr
+	passMachineLock(cmd)
 	return cmd.Run()
 }
 

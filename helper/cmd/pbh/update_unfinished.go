@@ -245,6 +245,11 @@ func updateSettle(ctx context.Context, dir string, out io.Writer) error {
 		return err
 	}
 	defer unlock()
+	free, err := lockMachine(ctx, dir, "pbh update", out)
+	if err != nil {
+		return err
+	}
+	defer free()
 	u, err := readUnfinished(dir)
 	if err != nil || u == nil {
 		return err

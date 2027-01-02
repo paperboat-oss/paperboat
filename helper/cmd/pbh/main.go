@@ -54,6 +54,7 @@ const defaultState = "/var/lib/paperboat-selfhost"
 const defaultBinaries = "/usr/local/lib/paperboat-selfhost"
 
 func main() {
+	takePassedLock(machineLockPath(defaultState))
 	useOwnEnvironment()
 	containers.ReleaseHost = strings.TrimSuffix(strings.TrimPrefix(defaultReleaseURL, "https://"), "/tuf")
 	reporter, err := reporting.NewOnNode("paperboat-selfhost", reportName(defaultState))
@@ -312,6 +313,11 @@ func install(ctx context.Context, o installOptions, out io.Writer) (err error) {
 	if !noService && dir != defaultState {
 		return commandError("system service requires default state directory")
 	}
+	unlock, err := lockMachine(ctx, dir, "pbh install", out)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if containers.ServerInstalled(dir) {
 		return commandError("this machine runs Paperboat from " + settingsPath + ": change the file and run pbh apply")
 	}

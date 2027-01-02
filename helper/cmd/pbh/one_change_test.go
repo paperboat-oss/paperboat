@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -12,6 +15,7 @@ import (
 
 	"github.com/paperboat-oss/paperboat/helper/internal/containers"
 	"github.com/paperboat-oss/paperboat/shared/installation"
+	"golang.org/x/sys/unix"
 )
 
 // useMachineLock gives the test a lock file of its own, which another command, holder, has until release.
@@ -65,7 +69,13 @@ func TestOnlyOneCommandChangesTheMachine(t *testing.T) {
 			return uninstall(t.Context(), false, true, out)
 		}},
 		"the files an update keeps": {"pbh update", func(t *testing.T, dir string, out io.Writer) error {
-			err := backupForUpdate(t.Context(), dir, out)
+			err := func() error {
+				steps, err := updateStepsFor(t.Context(), releaseFeed{}, dir, unfinishedUpdate{To: "2026.12.02.1"}, func(string, string, string) {}, out)
+				if err == nil {
+					_, err = steps.backup()
+				}
+				return err
+			}()
 			if u, _ := readUnfinished(dir); u != nil {
 				t.Error("the update kept files that another command was changing")
 			}
@@ -169,4 +179,70 @@ func TestAWaitingCommandCanBeStopped(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "Nothing was changed") {
 		t.Fatalf("stopped while it waited: %v", err)
 	}
+}
+
+// TestChildThatNeedsTheMachine is the pbh of the next test: it says whether it may change the machine and then works until it is killed.
+func TestChildThatNeedsTheMachine(t *testing.T) {
+	path := os.Getenv("PBH_TEST_MACHINE_LOCK")
+	if path == "" {
+		return
+	}
+	machineLockPath, machineLockWait = func(string) string { return path }, 300*time.Millisecond
+	takePassedLock(path)
+	if _, err := lockMachine(t.Context(), defaultState, "pbh apply", io.Discard); err != nil {
+		fmt.Println("refused:", err)
+		return
+	}
+	flags, err := unix.FcntlInt(machineLock.Fd(), unix.F_GETFD, 0)
+	fmt.Println("works, closed for its own programs:", err == nil && flags&unix.FD_CLOEXEC != 0)
+	time.Sleep(time.Minute)
+}
+
+// An update runs the new pbh's apply while it holds the lock: that one goes on, everybody else waits. When the update dies, the apply
+// that is left still keeps others out; when that dies too, nothing stays locked.
+func TestTheLockGoesToTheChildAndEndsWithIt(t *testing.T) {
+	useMachineLock(t, "", 300*time.Millisecond)()
+	unlock, err := lockMachine(t.Context(), defaultState, "pbh update", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := func(pass bool) (*exec.Cmd, string) {
+		t.Helper()
+		cmd := exec.Command(os.Args[0], "-test.run=^TestChildThatNeedsTheMachine$")
+		cmd.Env = append(os.Environ(), "PBH_TEST_MACHINE_LOCK="+machineLockPath(""))
+		if pass {
+			passMachineLock(cmd)
+		}
+		out, err := cmd.StdoutPipe()
+		if err == nil {
+			err = cmd.Start()
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+		line, err := bufio.NewReader(out).ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cmd, line
+	}
+	if _, said := start(false); !strings.Contains(said, "refused: pbh update is still changing this machine") {
+		t.Fatalf("a command of somebody else: %s", said)
+	}
+	child, said := start(true)
+	if said != "works, closed for its own programs: true\n" {
+		t.Fatalf("the update's own apply: %s", said)
+	}
+	unlock() // as when the update dies
+	if _, err := lockMachine(t.Context(), defaultState, "pbh apply", io.Discard); err == nil {
+		t.Fatal("another command started beside the apply that is left")
+	}
+	_ = child.Process.Kill()
+	_ = child.Wait()
+	unlock, err = lockMachine(t.Context(), defaultState, "pbh apply", io.Discard)
+	if err != nil {
+		t.Fatalf("a killed command left its lock: %v", err)
+	}
+	unlock()
 }
