@@ -144,7 +144,7 @@ func TestGuardPACHandoverDoesNotWithdraw(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("pac")) }))
 	defer server.Close()
 	var calls []string
-	g := newGuardPAC(func(_ context.Context, body string) error { calls = append(calls, body); return nil }, func() error { calls = append(calls, "left"); return nil }, 0)
+	g := newGuardPAC(func(_ context.Context, body string) error { calls = append(calls, body); return nil }, func(context.Context) error { calls = append(calls, "left"); return nil }, 0)
 	if err := errors.Join(g.Install(t.Context(), server.URL), g.Release(t.Context())); err != nil {
 		t.Fatal(err)
 	}
