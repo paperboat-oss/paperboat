@@ -667,6 +667,14 @@ try {
             [...track.children].map((bar) => bar.offsetHeight - track.offsetHeight),
           ),
         ),
+        // The funnel's placeholders, and the shares it says are lost.
+        waits: [...document.querySelectorAll("main main ol [data-slot=skeleton]")].map((s) => {
+          const { x, y } = s.getBoundingClientRect()
+          return `${Math.round(x)},${Math.round(y)}`
+        }),
+        lost: [...document.querySelectorAll("main main ol span")]
+          .map((s) => s.textContent)
+          .filter((t) => /^\d+% lost$/.test(t)),
       }))
     // Once at full speed, so that the lists know their length.
     await open("/analytics")
@@ -675,13 +683,16 @@ try {
       ["site", "297"],
       ["console", "/pricing"],
     ]) {
-      const answer = Promise.withResolvers()
-      const address = `**/api/v1/admin/analytics/${held}?*`
+      const [first, answer] = [Promise.withResolvers(), Promise.withResolvers()]
+      const address = "**/api/v1/admin/analytics/*"
       await p.route(address, async (route) => {
-        await answer.promise
+        await (route.request().url().includes(`/analytics/${held}?`) ? answer : first).promise
         await route.fallback()
       })
       await p.goto(`${ORIGIN}/analytics`)
+      await main().locator("ol [data-slot=skeleton]").first().waitFor()
+      const none = await look()
+      first.resolve()
       await has(other)
       const early = await look()
       answer.resolve()
@@ -691,6 +702,11 @@ try {
       expect(
         early.over === 0 && loaded.over === 0 && String(early.tops) === String(loaded.tops),
         `${held} held: ${JSON.stringify({ early, loaded })}`,
+      )
+      expect(
+        early.waits.every((place) => none.waits.includes(place)) &&
+          early.lost.every((share) => loaded.lost.includes(share)),
+        `${held} held, the funnel: ${JSON.stringify({ none, early, loaded })}`,
       )
     }
   })

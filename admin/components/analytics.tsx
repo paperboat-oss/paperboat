@@ -103,9 +103,11 @@ export function Steps({
     <Panel title={title} info={info}>
       <ol className="grid gap-x-6 gap-y-5 sm:grid-cols-4">
         {steps.map((step, index) => {
-          const before = steps[index - 1]?.count ?? 0
+          const before = steps[index - 1]?.count
           const reached = step.count ?? 0
-          const lost = index > 0 && before > 0 ? Math.round((1 - reached / before) * 100) : undefined
+          // Both counts make it: until they are here its placeholder stays.
+          const known = step.count !== undefined && before !== undefined
+          const lost = known && before > 0 ? Math.round((1 - reached / before) * 100) : 0
           return (
             <li key={step.title} className="flex flex-col gap-1.5">
               <div className="flex h-24 items-end rounded-md bg-surface max-sm:h-2">
@@ -128,8 +130,8 @@ export function Steps({
                 ) : (
                   <span className="text-lg font-semibold tabular-nums">{formatCount(step.count)}</span>
                 )}
-                {step.count === undefined && index > 0 && <TextSkeleton line="text-xs" className="w-12" />}
-                {lost !== undefined && lost > 0 && <span className="text-xs text-muted-foreground">{lost}% lost</span>}
+                {index > 0 && !known && <TextSkeleton line="text-xs" className="w-12" />}
+                {lost > 0 && <span className="text-xs text-muted-foreground">{lost}% lost</span>}
               </span>
               <span className="text-sm text-muted-foreground">{step.title}</span>
             </li>
