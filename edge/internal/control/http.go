@@ -40,6 +40,8 @@ var (
 	// ErrNodeRefused: register got 409. The server holds this node out (retired, its region disabled, or an endpoint
 	// other than the enrolled one); registering again changes nothing until an operator acts.
 	ErrNodeRefused = errors.New("the control plane refused this edge node: it is retired, its region is disabled, or its endpoint differs from its enrolment; re-enrol the node (pbh install) or enable its region, then restart it")
+	// ErrNodeReplaced is the cause of an ErrNodeRefused: another process with this node's identity serves now.
+	ErrNodeReplaced = errors.New("another edge runs with this node's identity and serves in its place; stop one of the two, or set this machine up as a node of its own (pbh install)")
 	// ErrCredentialRefused: register or heartbeat got 401. The server does not accept this node's credential, whatever
 	// the request; it is the cause of an ErrControlUnavailable failure, so the edge keeps serving what it holds.
 	ErrCredentialRefused = errors.New("the control plane refused this edge node's credential; re-enrol the node (pbh install), or restart it if its credential was just replaced")

@@ -57,6 +57,8 @@ type Service struct {
 	DB *db.DB
 	// Issuer is this server's public address, ConsoleOrigin where the person decides, Resource what the tokens are for.
 	Issuer, ConsoleOrigin, Resource string
+	// Key derives the next refresh token from the one before (Refresh).
+	Key []byte
 }
 
 // Register stores an agent that introduced itself. Nobody has said yes to it, so it can do nothing yet; one that nobody
