@@ -85,6 +85,7 @@ ORDER BY dns_next_check_at, id
 LIMIT sqlc.arg(row_limit);
 
 -- A private domain that failed for good is no longer given to the workspace's computers (workspace.Service.List).
+-- checked_for is the time this check was due: another one means that somebody asked for a new check, or another worker did this one.
 -- name: ApplyWorkspaceDomainDNSObservation :exec
 UPDATE workspace_domains
 SET ownership_state = sqlc.arg(ownership_state),
@@ -97,7 +98,7 @@ SET ownership_state = sqlc.arg(ownership_state),
     verified_at = CASE WHEN sqlc.arg(ownership_state) = 'verified' THEN coalesce(verified_at, sqlc.arg(now))
                        WHEN sqlc.arg(ownership_state) = 'failed' AND purpose = 'private' THEN NULL ELSE verified_at END,
     updated_at = sqlc.arg(now)
-WHERE id = sqlc.arg(id);
+WHERE id = sqlc.arg(id) AND dns_next_check_at = sqlc.arg(checked_for);
 
 -- name: ListDueWorkspaceDomainCertificates :many
 SELECT * FROM workspace_domains

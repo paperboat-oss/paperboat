@@ -97,6 +97,32 @@ func TestATasksLastWordReachesTheServer(t *testing.T) {
 	}
 }
 
+// A task may end while the service looks at it: its last word counts, not that it has just stopped.
+func TestATaskThatEndsWhileItIsLookedAtHasNotDied(t *testing.T) {
+	dir := t.TempDir()
+	if err := writeTask(dir, installation.TaskReport{ID: "one", State: installation.TaskRunning}); err != nil {
+		t.Fatal(err)
+	}
+	f := &updateFollower{dir: dir, out: io.Discard, active: func(context.Context) bool {
+		if err := writeTask(dir, installation.TaskReport{ID: "one", State: installation.TaskSucceeded}); err != nil {
+			t.Error(err)
+		}
+		return false
+	}}
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	away := httptest.NewServer(http.NotFoundHandler()) // what the task said stays until a server took it
+	defer away.Close()
+	if _, err := f.ask(t.Context(), containers.Machine{ID: "machine", Key: key, ServerURL: away.URL}); err == nil {
+		t.Fatal("the server that is away took it")
+	}
+	if task, err := readTask(dir); err != nil || task == nil || task.State != installation.TaskSucceeded {
+		t.Fatalf("its last word is now %+v %v", task, err)
+	}
+}
+
 // The server gives this machine as long as its settings make the update take.
 func TestTheServerHearsHowLongAnUpdateIsWatched(t *testing.T) {
 	useSettings(t, "PAPERBOAT_UPGRADE_HOLD=23h\nPAPERBOAT_UPGRADE_STEPS=10,50\n")

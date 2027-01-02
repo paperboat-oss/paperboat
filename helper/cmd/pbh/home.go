@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -481,6 +482,13 @@ func settingsUnapplied(dir, text string) bool {
 
 // applyCommand is `pbh apply`: it makes this machine what the settings file says, and remembers which file that was.
 func applyCommand(ctx context.Context, o applyOptions, out io.Writer) error {
+	if !srcBool(o.src, "check") {
+		unlock, err := lockMachine(ctx, cmp.Or(o.src.flagValue("state-dir"), defaultState), "pbh apply", out)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	before, readErr := os.ReadFile(settingsPath)
 	if err := applySettings(ctx, o, out); err != nil {
 		return err

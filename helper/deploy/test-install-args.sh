@@ -65,6 +65,12 @@ grep -q 'free disk space' "$tmp/full.out" || fail "the full disk is not named: $
 ! grep -qE '^systemctl (stop|restart|disable)' "$tmp/full.log" || fail "a full disk stopped the service: $(cat "$tmp/full.log")"
 grep -q '^rm .*pbh.new' "$tmp/full.log" || fail "half-written files stay: $(cat "$tmp/full.log")"
 
+# While another pbh command changes the machine, nothing is written and the service runs on.
+printf '#!/bin/sh\nexit 75\n' > "$tmp/full/flock"; chmod +x "$tmp/full/flock"; : > "$tmp/full.log"
+full_log=$tmp/full.log PATH="$tmp/full:$PATH" PB_VERSION=2026.12.24.1 setsid sh "$installer" --relay < /dev/null > "$tmp/full.out" 2>&1 && fail "the installer went on beside another pbh command"
+grep -q 'Another pbh command is changing this machine' "$tmp/full.out" || fail "the other command is not named: $(cat "$tmp/full.out")"
+! grep -qE '^(install|systemctl (stop|restart|disable))' "$tmp/full.log" || fail "the installer changed something beside another pbh command: $(cat "$tmp/full.log")"
+
 # The command alone. Files the installer looks for on this machine are the ones in $kept; everything it runs is a stub that says so.
 mkdir -p "$tmp/alone"; cp "$tmp"/join/* "$tmp/alone"
 printf '#!/bin/sh\n[ "$1" = -tzf ] && exit 0\nfor last; do :; done\nprintf "#!/bin/sh\\necho pbh \\"\\$@\\" >> $alone_log\\n" > "$last/pbh"\nchmod +x "$last/pbh"\necho "{}" > "$last/images.json"\n' > "$tmp/alone/tar"

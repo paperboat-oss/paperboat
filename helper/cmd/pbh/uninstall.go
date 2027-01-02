@@ -82,6 +82,11 @@ func uninstall(ctx context.Context, removeData, yes bool, out io.Writer) error {
 		fmt.Fprintln(out, "Nothing changed.")
 		return nil
 	}
+	unlock, err := lockMachineAndUpdates(ctx, defaultState, "pbh uninstall", out)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	ctx, cancel := context.WithTimeout(ctx, serviceCommandTimeout+45*time.Second) // the stop drains the edge
 	defer cancel()
 	return runUninstall(ctx, uninstallEnvFor(), removeData, out)
