@@ -420,6 +420,7 @@ func TestAConfirmedRelayEndsTheProvisionalRoutes(t *testing.T) {
 		guess(peer, two.RegionID)
 	}
 	guess(right, three.RegionID)
+	time.Sleep(20 * time.Millisecond) // Windows' clock moves in steps of up to 15.6 ms
 	before := time.Now()
 	guess(fresh, two.RegionID)
 	s.lb.heardOn(other, three.RegionID)
@@ -431,10 +432,11 @@ func TestAConfirmedRelayEndsTheProvisionalRoutes(t *testing.T) {
 	for peer, want := range map[key.NodePublic]tailcfg.DERPRegionID{answered: three.RegionID, other: one.RegionID, heard: two.RegionID, real: two.RegionID, fresh: two.RegionID, right: three.RegionID} {
 		awaitRegion(t, s, peer, want, time.Second)
 	}
-	s.SettleProvisionalRelays(answered, three.RegionID, time.Now()) // the next sweep
+	later := time.Now().Add(time.Second)
+	s.SettleProvisionalRelays(answered, three.RegionID, later) // the next sweep
 	awaitRegion(t, s, fresh, one.RegionID, time.Second)
 	awaitRegion(t, s, right, three.RegionID, time.Second)
-	s.SettleProvisionalRelays(answered, two.RegionID, time.Now()) // another relay is confirmed after it
+	s.SettleProvisionalRelays(answered, two.RegionID, later) // another relay is confirmed after it
 	awaitRegion(t, s, right, one.RegionID, time.Second)
 }
 

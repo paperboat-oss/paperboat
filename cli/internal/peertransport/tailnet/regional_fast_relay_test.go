@@ -308,6 +308,7 @@ func TestAnUnprovenRouteIsSetBackToTheSelectedRelayOnce(t *testing.T) {
 			t.Fatalf("a healthy route was set again: %v", got)
 		}
 		e.set("relay_used", false)
+		time.Sleep(regionalProbeTimeout) // a sweep under way may have its answer already
 		e.guess()
 		if got := routes(time.Minute); len(got) != 0 {
 			t.Fatalf("a route was set to a relay that does not answer: %v", got)

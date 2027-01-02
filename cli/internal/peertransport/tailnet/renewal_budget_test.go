@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/paperboat-oss/paperboat/cli/internal/api"
+	"github.com/paperboat-oss/paperboat/shared/diagnosticlog"
 )
 
 // Tests in this package exercise the triggers themselves; the shared budget is tested on its own below.
@@ -22,6 +23,7 @@ func productionBudget() *tokenBucket {
 func TestMain(m *testing.M) {
 	renewalBudget = &tokenBucket{refill: time.Nanosecond, burst: 1e9}
 	regionalWarningDelay = 0 // tests read the reasons as soon as they are set
+	_ = diagnosticlog.Flush(context.Background()) // starts its worker, which would hold the synctest bubble of the first line logged
 	os.Exit(m.Run())
 }
 
