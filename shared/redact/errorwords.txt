@@ -1735,6 +1735,7 @@ credential_malformed
 credential_not_current
 credential_not_yet_valid
 credential_reference
+credential_refused
 credential_replayed
 credential_revocation_unavailable
 credential_revoked
@@ -4804,6 +4805,7 @@ node_not_edge
 node_not_verified
 node_observation_stale
 node_prefix
+node_refused
 node_replaced
 nodeauth
 nodedrain

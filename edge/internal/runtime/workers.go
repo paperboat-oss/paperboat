@@ -406,15 +406,15 @@ const maxCredentialWait = 30 * time.Second
 // refused holds heartbeats back after a refusal, for a wait that doubles per refusal, from one interval up to
 // maxRefusedWait, or less when it is the credential or another process. The caller records the error.
 func (w *NodeWorker) refused(ctx context.Context, err error, at time.Time) {
-	longest, reason := maxRefusedWait, control.ErrNodeRefused
+	longest, reason := maxRefusedWait, "node_refused" // a code of ours: the field may leave the machine
 	if errors.Is(err, control.ErrCredentialRefused) {
-		longest, reason = maxCredentialWait, control.ErrCredentialRefused
+		longest, reason = maxCredentialWait, "credential_refused"
 	} else if errors.Is(err, control.ErrNodeReplaced) {
-		longest, reason = maxReplacedWait, control.ErrNodeReplaced
+		longest, reason = maxReplacedWait, "node_replaced"
 	}
 	w.refusedWait = min(max(2*w.refusedWait, w.Interval, time.Second), longest)
 	w.refusedUntil = at.Add(w.refusedWait)
-	slog.ErrorContext(ctx, "edge node refused; asking again later", "node_id", w.Registration.NodeID, "retry_in", w.refusedWait.String(), "reason", reason.Error(), "error", err.Error())
+	slog.ErrorContext(ctx, "edge node refused; asking again later", "node_id", w.Registration.NodeID, "retry_in", w.refusedWait.String(), "reason", reason, "error", err.Error())
 }
 
 func (w *NodeWorker) LastError() error {
