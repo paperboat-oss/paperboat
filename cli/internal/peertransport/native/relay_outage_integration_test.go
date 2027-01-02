@@ -209,7 +209,7 @@ func outageFleet(t *testing.T, count int, first ...[]string) (client *tailnet.Au
 	for _, m := range machines {
 		machineOwner, region := owner(m)
 		startRelayEchoServer(t, machineOwner, m.authority, region)
-		terminals = append(terminals, &updatedMachine{t: t, machine: m.binding, clientAuthority: computer.authority, clientOwner: clientOwner})
+		terminals = append(terminals, &updatedMachine{t: t, machine: m.binding, clientAuthority: computer.authority, clientOwner: clientOwner, served: m.authority})
 	}
 	return computer.authority, terminals, sockets["home-relay"], renew
 }

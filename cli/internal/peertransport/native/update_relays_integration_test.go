@@ -104,6 +104,7 @@ type updatedMachine struct {
 	store                   config.ProfileStore    // both processes', as on a machine
 	self                    tailnet.NetworkBinding
 	clientAuthority         *tailnet.Authority
+	served                  *tailnet.Authority // the machine's, in outageFleet
 	clientOwner             *native.Owner
 	issued                  time.Time // of the generation being told: both processes get the same answer
 	home                    string    // the machine's home relay; empty is the first of its relays

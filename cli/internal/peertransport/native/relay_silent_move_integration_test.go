@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/paperboat-oss/paperboat/cli/internal/peertransport/tailnet"
+
 	"tailscale.com/envknob"
 )
 
@@ -13,6 +15,21 @@ const (
 	commandLimit = 20 * time.Second // of a command that brings no deadline (native.Owner.Dial)
 	noticed      = 5 * time.Second  // a command that takes longer than this counts as not working
 )
+
+const (
+	settled = 8 * time.Second   // a first look at the relays is over: it takes up to 5 s, and the next one sees a move
+	rested  = 130 * time.Second // both ends have stopped looking at each other, 2 minutes after the last command
+)
+
+// onOther waits until a machine's home is the other relay. Without it a machine that has not moved yet passes for one that is found.
+func onOther(t *testing.T, machine *tailnet.Authority) {
+	t.Helper()
+	for began := time.Now(); machine.HomeRelay().NodeID != "other-relay"; time.Sleep(50 * time.Millisecond) {
+		if time.Since(began) > 15*time.Second {
+			t.Fatalf("fixture: the machine has not moved, its home is %q", machine.HomeRelay().NodeID)
+		}
+	}
+}
 
 // commandTook is how long one command takes, from its dial to the answer.
 func commandTook(m *updatedMachine) (time.Duration, error) {
@@ -51,11 +68,11 @@ func TestNativeCommandAfterASilentMove(t *testing.T) {
 		told  bool          // the computer gets the new home
 		steer bool          // the machine has both relays and changes its home; its idle connection to the old one ends by itself
 	}{
-		"the new home arrives":                            {told: true},
-		"nothing arrives":                                 {},
-		"nothing arrives, long after the last command":    {rest: 130 * time.Second},
-		"nothing arrives, the nearest relay is another":   {rest: 130 * time.Second, steer: true},
-		"the new home arrives, long after a last command": {rest: 130 * time.Second, told: true},
+		"the new home arrives":                            {rest: settled, told: true},
+		"nothing arrives":                                 {rest: settled},
+		"nothing arrives, long after the last command":    {rest: rested},
+		"nothing arrives, the nearest relay is another":   {rest: rested, steer: true},
+		"the new home arrives, long after a last command": {rest: rested, told: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("IN_TS_TEST", "true")
@@ -107,7 +124,8 @@ func TestNativeCommandAfterASilentMove(t *testing.T) {
 				m.home = "other-relay"
 			}
 			renew()
-			time.Sleep(3 * time.Second) // until the machine is connected there
+			onOther(t, machine)
+			time.Sleep(time.Second) // until it is connected there
 			t.Logf("connections: %d on the old relay, %d on the new one", relays["home-relay"].Snapshot().Connections, relays["other-relay"].Snapshot().Connections)
 			measured(t, name, m, renew)
 		})
@@ -121,26 +139,39 @@ func TestNativeCommandsAfterSeveralMachinesMovedSilently(t *testing.T) {
 		t.Skip("real DERP QUIC integration")
 	}
 	home, other := []string{"home-relay"}, []string{"other-relay"}
-	setup := func(t *testing.T) ([]*updatedMachine, func()) {
+	setup := func(t *testing.T, rest time.Duration) ([]*updatedMachine, func()) {
+		t.Helper()
 		_, terminals, _, renew := outageFleet(t, 3, home, home, home)
 		for i, m := range terminals {
 			if took, err := commandTook(m); err != nil {
 				t.Fatalf("before the move: machine %d after %s: %v", i+1, took, err)
 			}
 		}
+		for until := time.Now().Add(rest); time.Now().Before(until); time.Sleep(min(20*time.Second, max(0, time.Until(until)))) {
+			renew(home, home, home)
+		}
 		moved := func() { renew(other, other, other) }
 		moved()
-		time.Sleep(3 * time.Second)
+		for _, m := range terminals {
+			onOther(t, m.served)
+		}
+		time.Sleep(time.Second)
 		return terminals, moved
 	}
+	for name, rest := range map[string]time.Duration{"soon after the last command": settled, "long after the last command": rested} {
+		t.Run(name, func(t *testing.T) { testSeveralMoved(t, rest, setup) })
+	}
+}
+
+func testSeveralMoved(t *testing.T, rest time.Duration, setup func(*testing.T, time.Duration) ([]*updatedMachine, func())) {
 	t.Run("one after the other", func(t *testing.T) {
-		terminals, renew := setup(t)
+		terminals, renew := setup(t, rest)
 		for i, m := range terminals {
 			measured(t, fmt.Sprintf("machine %d of 3", i+1), m, renew)
 		}
 	})
 	t.Run("all at once", func(t *testing.T) {
-		terminals, _ := setup(t)
+		terminals, _ := setup(t, rest)
 		type result struct {
 			machine int
 			took    time.Duration
@@ -182,7 +213,7 @@ func TestNativeOpenTerminalDuringASilentMove(t *testing.T) {
 					t.Fatalf("the other machine after %s: %v", took, err)
 				}
 			}
-			time.Sleep(4 * time.Second) // one look at the pair
+			time.Sleep(settled)
 			renew(other, home)
 			moved := time.Now()
 			back := make(chan error, 1)
@@ -202,6 +233,7 @@ func TestNativeOpenTerminalDuringASilentMove(t *testing.T) {
 				select {
 				case err := <-back:
 					took := time.Since(moved).Round(100 * time.Millisecond)
+					onOther(t, terminals[0].served)
 					t.Logf("MEASURED open terminal, %s: the echo of a key pressed 2s after the move came after %s, error: %v; the computer's relay is %q", name, took, err, client.RegionalStatus().NodeID)
 					if err != nil || took > 2*time.Second+noticed {
 						t.Errorf("the open terminal stood still for %s: %v", took, err)
