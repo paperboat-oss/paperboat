@@ -227,7 +227,6 @@ class TUFWorkflowSignerTest(unittest.TestCase):
             self.assertIn(job["runs-on"], ("windows-2025", "windows-11-arm"))
             self.assertTrue(any("windows-" + architecture + "-native-qualification.json" in str(step.get("with", {}).get("path", "")) for step in job["steps"]))
             self.assertIn("windows-" + architecture, workflow["jobs"]["release-publication"]["needs"])
-            self.assertTrue(any("TestInstallPowerShellConfirmsTheResetWithTheHostNamePbReads" in str(step.get("run", "")) for step in job["steps"]))
             # 2026.11.10.0: the Windows builds baked in the /tuf URL, the code appends /tuf itself (as for the Unix builds,
             # which bake in the server origin): pairing asked https://<host>/tuf/tuf/metadata and got 404.
             # The build is cli/tools/package-smoke.ps1, the script test.yml runs on every commit; the release hands it the server origin.

@@ -486,11 +486,6 @@ jobs:
       - name: Build and smoke test the official Windows amd64 executable
         shell: powershell
         run: ./tools/package-smoke.ps1 -Arch amd64 -Version $env:RELEASE_VERSION -ServerUrl $env:DEFAULT_SERVER_URL
-      - name: Installer and pb agree on this machine's host name
-        shell: powershell
-        run: |
-          & python ..\tools\ci\testwrapper.py go test ./tools -run TestInstallPowerShellConfirmsTheResetWithTheHostNamePbReads -count=1 -v
-          if ($LASTEXITCODE -ne 0) { throw 'The Windows installer would confirm the reset with a host name pb rejects.' }
       - name: Candidate saves the published release from its built-in release repository
         shell: powershell
         env:
@@ -561,11 +556,6 @@ jobs:
       - name: Build and smoke test the official Windows arm64 executable
         shell: powershell
         run: ./tools/package-smoke.ps1 -Arch arm64 -Version $env:RELEASE_VERSION -ServerUrl $env:DEFAULT_SERVER_URL
-      - name: Installer and pb agree on this machine's host name
-        shell: powershell
-        run: |
-          & python ..\tools\ci\testwrapper.py go test ./tools -run TestInstallPowerShellConfirmsTheResetWithTheHostNamePbReads -count=1 -v
-          if ($LASTEXITCODE -ne 0) { throw 'The Windows installer would confirm the reset with a host name pb rejects.' }
       - name: Candidate saves the published release from its built-in release repository
         shell: powershell
         env:

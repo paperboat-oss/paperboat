@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = re.compile(r"(?<![\w./\\-])(?:\.{1,2}[/\\])*((?:tools|helper|e2e|status|\.github)[/\\][\w./\\-]+\.(?:py|sh|ps1|mjs))\b")
+SCRIPT = re.compile(r"(?<![\w./\\-])(?:\.{1,2}[/\\])*((?:tools|cli|app|server|console|helper|e2e|status|\.github)[/\\][\w./\\-]+\.(?:py|sh|ps1|mjs))\b")
 
 
 class WorkflowPaths(unittest.TestCase):
@@ -17,7 +17,7 @@ class WorkflowPaths(unittest.TestCase):
                 for name in SCRIPT.findall(line):
                     seen += 1
                     path = name.replace("\\", "/")
-                    if not any((ROOT / folder / path).is_file() for folder in ("", "cli", "app", "server")):
+                    if not any((ROOT / folder / path).is_file() for folder in ("", "cli", "app", "server", "console")):
                         missing.append(f"{file.relative_to(ROOT)}:{number}: {name}")
         self.assertGreater(seen, 20)
         self.assertEqual(missing, [])
