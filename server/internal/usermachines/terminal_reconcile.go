@@ -3,7 +3,6 @@ package usermachines
 import (
 	"context"
 	"errors"
-	"math"
 	"sync"
 	"time"
 
@@ -43,10 +42,6 @@ const (
 // terminalSnapshotClosedReasonSQL is the closed_reason a host snapshot ($2 = its state) leaves: a session already
 // closed keeps its reason, a live state clears it. Used where $2 is the snapshot state.
 const terminalSnapshotClosedReasonSQL = `CASE WHEN $2 IN ('closed','exited','deleted') THEN coalesce(closed_reason,CASE WHEN $2='exited' THEN 'exited' ELSE 'host_closed' END) ELSE NULL END`
-
-// terminalNotEndedMeanwhileSQL keeps a live look from reopening a session that ended while the host was asked: only a
-// newer process ($3 = the look's generation) runs again after an end.
-const terminalNotEndedMeanwhileSQL = `(runtime_state NOT IN ('closed','exited','deleted') OR coalesce(runtime_generation<$3::bigint,false))`
 
 // terminalLiveStatePredicate is the one definition of "a live terminal session" (it counts toward nothing but
 // the sweep and the detail views). Columns are unqualified: it runs against user_machine_terminal_sessions.
@@ -197,7 +192,7 @@ func (s *Service) checkTerminalSession(ctx context.Context, o terminalOrphan, ho
 	snapshot, observeErr := s.controlRuntime.Terminal(probeCtx, host.ingress, token, "snapshot", o.sessionID, newID("operation"))
 	switch {
 	case observeErr == nil:
-		_, err = s.db.SQL().ExecContext(ctx, `UPDATE user_machine_terminal_sessions SET runtime_state=$2,closed_at=CASE WHEN $2 IN ('closed','exited','deleted') THEN coalesce(closed_at,now()) ELSE NULL END,closed_reason=`+terminalSnapshotClosedReasonSQL+`,last_runtime_sync_at=now(),updated_at=now() WHERE id=$1 AND `+terminalNotEndedMeanwhileSQL, o.sessionID, snapshot.State, int64(min(snapshot.Generation, math.MaxInt64)))
+		_, err = s.db.SQL().ExecContext(ctx, `UPDATE user_machine_terminal_sessions SET runtime_state=$2,closed_at=CASE WHEN $2 IN ('closed','exited','deleted') THEN coalesce(closed_at,now()) ELSE NULL END,closed_reason=`+terminalSnapshotClosedReasonSQL+`,last_runtime_sync_at=now(),updated_at=now() WHERE id=$1`, o.sessionID, snapshot.State)
 		return err
 	case helperruntime.IsSessionUnknown(observeErr):
 		return s.markTerminalSessionAbsent(ctx, o.sessionID)

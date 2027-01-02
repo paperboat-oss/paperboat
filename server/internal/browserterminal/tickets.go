@@ -21,7 +21,7 @@ var ErrTicketInvalid = errors.New("browser terminal ticket is invalid or expired
 var ErrSessionInactive = errors.New("browser terminal sign-in is no longer active")
 
 // TooManyPendingTicketsError means the browser session already holds the most unredeemed tickets it may. A ticket
-// that is not redeemed gives its place up after ticketUnusedFor, so the caller can retry after RetryAfter.
+// that is not redeemed lapses after TicketLifetime, so the caller can retry after RetryAfter.
 type TooManyPendingTicketsError struct{ RetryAfter time.Duration }
 
 func (e TooManyPendingTicketsError) Error() string {
@@ -32,10 +32,6 @@ const TicketLifetime = 30 * time.Second
 
 // maxPendingTickets bounds the unredeemed tickets one browser session may hold.
 const maxPendingTickets = 8
-
-// ticketUnusedFor is how long an unredeemed ticket keeps its place when its sign-in is at the limit: a browser redeems
-// its ticket at once, so an older one went to an edge that did not answer. One that comes after all asks for another.
-const ticketUnusedFor = 5 * time.Second
 
 // A shared recording is read by people without an account over its owner's machine. These bound one share: its
 // unredeemed tickets, and how many visitors read it at the same moment (each only until the recording is downloaded).
@@ -93,9 +89,9 @@ func (s TicketStore) Issue(ctx context.Context, in Ticket) (result Ticket, resul
 		result = Ticket{}
 		resultErr = ticketTransactionCleanupError{operation: resultErr, cleanup: rollbackErr}
 	}()
-	pendingLimit, unusedFor := maxPendingTickets, ticketUnusedFor
+	pendingLimit := maxPendingTickets
 	if in.shareVisitor() {
-		pendingLimit, unusedFor = maxPendingShareTickets, TicketLifetime // strangers share it: none takes another's place
+		pendingLimit = maxPendingShareTickets
 		// Serialize issue requests on the share, as below on the browser session.
 		var live bool
 		err = tx.QueryRowContext(ctx, `SELECT expires_at IS NULL OR expires_at>now() FROM recording_shares WHERE id=$1 AND recording_id=$2 FOR UPDATE`, in.RecordingShareID, in.RecordingID).Scan(&live)
@@ -147,22 +143,8 @@ func (s TicketStore) Issue(ctx context.Context, in Ticket) (result Ticket, resul
 	}
 	var pending int
 	var retryAfterSeconds float64
-	if err := tx.QueryRowContext(ctx, `SELECT count(*), coalesce(extract(epoch FROM min(created_at) + make_interval(secs=>$2) - now()), 0)::float8 FROM browser_terminal_tickets WHERE (browser_session_id=$1 OR cli_client_session_id=$1 OR guest_session_id=$1 OR (user_id IS NULL AND recording_share_id=$1)) AND consumed_at IS NULL AND expires_at>now()`, in.principalSessionID(), unusedFor.Seconds()).Scan(&pending, &retryAfterSeconds); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT count(*), coalesce(extract(epoch FROM min(expires_at) - now()), 0)::float8 FROM browser_terminal_tickets WHERE (browser_session_id=$1 OR cli_client_session_id=$1 OR guest_session_id=$1 OR (user_id IS NULL AND recording_share_id=$1)) AND consumed_at IS NULL AND expires_at>now()`, in.principalSessionID()).Scan(&pending, &retryAfterSeconds); err != nil {
 		return Ticket{}, err
-	}
-	if pending >= pendingLimit && unusedFor < TicketLifetime {
-		// consumed_at is asked again outside: a ticket redeemed at this moment stays.
-		replaced, err := tx.ExecContext(ctx, `DELETE FROM browser_terminal_tickets WHERE consumed_at IS NULL AND token_hash=(SELECT token_hash FROM browser_terminal_tickets
-		WHERE (browser_session_id=$1 OR cli_client_session_id=$1 OR guest_session_id=$1) AND consumed_at IS NULL AND expires_at>now() AND created_at<=now()-make_interval(secs=>$2)
-		ORDER BY created_at LIMIT 1)`, in.principalSessionID(), unusedFor.Seconds())
-		if err != nil {
-			return Ticket{}, err
-		}
-		gone, err := replaced.RowsAffected()
-		if err != nil {
-			return Ticket{}, err
-		}
-		pending -= int(gone)
 	}
 	if pending >= pendingLimit {
 		return Ticket{}, TooManyPendingTicketsError{RetryAfter: max(time.Second, time.Duration(math.Ceil(retryAfterSeconds))*time.Second)}
