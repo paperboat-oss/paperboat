@@ -181,11 +181,12 @@ go_module() {
   clean_tree
 }
 
-# lint_steps: shared imports, gofmt, vet and policy checks for one module (no tests).
+# lint_steps: shared imports, gofmt, vet, go.mod and policy checks for one module (no tests).
 lint_steps() {
   [ "$module" != shared ] || check ../tools/checks/check-shared-imports.sh
   step "gofmt"; unformatted=$(gofmt -l .); [ -z "$unformatted" ] || { echo "gofmt: $unformatted"; failed=1; }
   step "go vet"; check go vet ./...
+  step "go.mod names what the module imports, without go.work"; check env GOWORK=off go mod tidy -diff
   if [ -z "$RUN" ]; then
     if [ "$module" = server ]; then
       step "server policy checks, static analysis, reproducible build, binary size, vulnerabilities, licenses"

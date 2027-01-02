@@ -4,19 +4,21 @@ package e2e
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"net"
+	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
-	"github.com/paperboat-oss/paperboat/cli/appcore"
+	"github.com/paperboat-oss/paperboat/server/internal/devstack"
 )
 
 // TestE2EAppCore drives the phone app's own core against the real server and a real paired computer, as the app does:
@@ -38,16 +40,7 @@ func TestE2EAppCore(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(e.work, "phone-roots.pem"), roots, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("SSL_CERT_FILE", filepath.Join(e.work, "phone-roots.pem"))
-
-	phone := &e2ePhone{t: t, secrets: map[string]string{}, events: make(chan map[string]any, 4096)}
-	core, err := appcore.New(t.TempDir(), e.serverURL(), "E2E Phone", phone)
-	if err != nil {
-		t.Fatal(err)
-	}
-	phone.core = core
-	t.Cleanup(core.Close)
-	core.SetDevice("Pixel 9", "16", "dev-e2e")
+	phone := startPhone(e, filepath.Join(e.work, "phone-roots.pem"))
 
 	e.step("sign in as the app does", func() error {
 		started, err := phone.call("signIn.start", map[string]any{"deviceName": "E2E Phone"})
@@ -95,14 +88,14 @@ func TestE2EAppCore(t *testing.T) {
 			return err
 		}
 		handle, _ := opened["handle"].(string)
-		if err := core.TerminalVisible(handle, true); err != nil {
+		if err := phone.do(phoneRequest{Op: "visible", Handle: handle, Visible: true}); err != nil {
 			return err
 		}
 		if err := phone.await("terminal", "attached"); err != nil {
 			return err
 		}
 		typed := func(line, want string) error {
-			if err := core.TerminalWrite(handle, []byte(line+"\n")); err != nil {
+			if err := phone.do(phoneRequest{Op: "write", Handle: handle, Data: []byte(line + "\n")}); err != nil {
 				return err
 			}
 			return waitFor(30*time.Second, func() error { return phone.shows(want) })
@@ -110,14 +103,14 @@ func TestE2EAppCore(t *testing.T) {
 		if err := typed("printf 'typed-%s\\n' $((40+2))", "typed-42"); err != nil {
 			return err
 		}
-		if err := core.TerminalResize(handle, 91, 33); err != nil {
+		if err := phone.do(phoneRequest{Op: "resize", Handle: handle, Cols: 91, Rows: 33}); err != nil {
 			return err
 		}
 		if err := typed("sleep 1; stty size", "33 91"); err != nil {
 			return err
 		}
 		for _, on := range []bool{false, true} {
-			if err := core.TerminalVisible(handle, on); err != nil {
+			if err := phone.do(phoneRequest{Op: "visible", Handle: handle, Visible: on}); err != nil {
 				return err
 			}
 			if _, err := phone.call("app.foreground", map[string]any{"foreground": on}); err != nil {
@@ -189,12 +182,7 @@ func TestE2EAppCore(t *testing.T) {
 		if err := os.WriteFile(source, []byte(content), 0o600); err != nil {
 			return err
 		}
-		fd, err := syscall.Open(source, syscall.O_RDONLY, 0)
-		if err != nil {
-			return err
-		}
-		files, _ := json.Marshal([]map[string]any{{"fd": fd, "name": name, "size": len(content)}})
-		if _, err := core.SendFiles(machineID, string(files)); err != nil {
+		if err := phone.do(phoneRequest{Op: "send", MachineID: machineID, Path: source, Name: name, Size: len(content)}); err != nil {
 			return err
 		}
 		if err := phone.await("transfer", "done"); err != nil {
@@ -233,79 +221,125 @@ func TestE2EAppCore(t *testing.T) {
 	})
 }
 
-// e2ePhone is what Android gives the core: a secret store, the events and the terminals' screen.
+// e2ePhone drives cli/tools/appcore-phone, the app's core as a program of its own (that file says what the lines are).
 type e2ePhone struct {
-	t      *testing.T
-	core   *appcore.Core
-	mu     sync.Mutex
-	screen bytes.Buffer
-	// secrets is the Android keystore.
-	secrets map[string]string
+	in      *json.Encoder
+	replies chan phoneAnswer // closed when the program's output ends
+	mu      sync.Mutex
+	screen  bytes.Buffer
 	events  chan map[string]any
 }
 
-func (p *e2ePhone) SecretGet(ref string) (string, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.secrets[ref], nil
+type phoneRequest struct {
+	Op        string `json:"op"`
+	Method    string `json:"method,omitempty"`
+	Args      string `json:"args,omitempty"`
+	Handle    string `json:"handle,omitempty"`
+	Data      []byte `json:"data,omitempty"`
+	Cols      int    `json:"cols,omitempty"`
+	Rows      int    `json:"rows,omitempty"`
+	Visible   bool   `json:"visible,omitempty"`
+	MachineID string `json:"machineId,omitempty"`
+	Path      string `json:"path,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Size      int    `json:"size,omitempty"`
 }
 
-func (p *e2ePhone) SecretSet(ref, value string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.secrets[ref] = value
-	return nil
+type phoneAnswer struct {
+	Reply  bool   `json:"reply"`
+	Result string `json:"result"`
+	Error  string `json:"error"`
+	Event  string `json:"event"`
+	Output []byte `json:"output"`
 }
 
-func (p *e2ePhone) SecretDelete(ref string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	delete(p.secrets, ref)
-	return nil
-}
-
-func (p *e2ePhone) Event(line string) {
-	var event map[string]any
-	if json.Unmarshal([]byte(line), &event) == nil {
-		select {
-		case p.events <- event:
-		default:
+// startPhone builds and starts the phone, trusting the CAs in roots.
+func startPhone(e *e2eCore, roots string) *e2ePhone {
+	t := e.t
+	t.Helper()
+	program := filepath.Join(e.work, "appcore-phone")
+	if err := devstack.Build(context.Background(), e.root, "cli", "./tools/appcore-phone", program, "", "GOOS=linux"); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(program, t.TempDir(), e.serverURL())
+	cmd.Env, cmd.Stderr = append(os.Environ(), "SSL_CERT_FILE="+roots), os.Stderr
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	p := &e2ePhone{in: json.NewEncoder(in), replies: make(chan phoneAnswer, 1), events: make(chan map[string]any, 4096)}
+	read := make(chan struct{})
+	go func() {
+		defer close(read)
+		defer close(p.replies)
+		p.read(out)
+	}()
+	t.Cleanup(func() {
+		kill := time.AfterFunc(time.Minute, func() { _ = cmd.Process.Kill() })
+		defer kill.Stop()
+		_ = in.Close()
+		<-read
+		if err := cmd.Wait(); err != nil {
+			t.Errorf("the phone ended: %v", err)
 		}
-	}
+	})
+	return p
 }
 
-func (p *e2ePhone) TerminalOutput(_ string, data []byte) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.screen.Write(data)
-}
-
-func (p *e2ePhone) TerminalReset(string)           {}
-func (p *e2ePhone) TerminalHistory(string, []byte) {}
-func (p *e2ePhone) OpenFile(path string) (int, error) {
-	return syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
-}
-
-func (p *e2ePhone) Interfaces() (string, error) {
-	type address struct {
-		IP        string `json:"ip"`
-		PrefixLen int    `json:"prefixLen"`
-	}
-	list, err := net.Interfaces()
-	var out []map[string]any
-	for _, i := range list {
-		addresses := []address{}
-		found, _ := i.Addrs()
-		for _, a := range found {
-			if n, ok := a.(*net.IPNet); ok {
-				ones, _ := n.Mask.Size()
-				addresses = append(addresses, address{n.IP.String(), ones})
+func (p *e2ePhone) read(out io.Reader) {
+	for lines := json.NewDecoder(out); ; {
+		var a phoneAnswer
+		if err := lines.Decode(&a); err != nil {
+			if !errors.Is(err, io.EOF) {
+				fmt.Fprintf(os.Stderr, "the phone's output: %v\n", err)
+				_, _ = io.Copy(io.Discard, out) // the phone must never block on a full pipe
 			}
+			return
 		}
-		out = append(out, map[string]any{"name": i.Name, "index": i.Index, "mtu": i.MTU, "up": i.Flags&net.FlagUp != 0, "loopback": i.Flags&net.FlagLoopback != 0, "addrs": addresses})
+		switch {
+		case a.Reply:
+			p.replies <- a
+		case a.Event != "":
+			var event map[string]any
+			if json.Unmarshal([]byte(a.Event), &event) == nil {
+				select {
+				case p.events <- event:
+				default:
+				}
+			}
+		default:
+			p.mu.Lock()
+			p.screen.Write(a.Output)
+			p.mu.Unlock()
+		}
 	}
-	raw, _ := json.Marshal(out)
-	return string(raw), err
+}
+
+// ask sends one request and waits for its answer; the test sends one at a time.
+func (p *e2ePhone) ask(request phoneRequest) (string, error) {
+	if err := p.in.Encode(request); err != nil {
+		return "", fmt.Errorf("the phone is gone: %w", err)
+	}
+	a, ok := <-p.replies
+	if !ok {
+		return "", errors.New("the phone ended before it answered")
+	}
+	if a.Error != "" {
+		return "", errors.New(a.Error)
+	}
+	return a.Result, nil
+}
+
+func (p *e2ePhone) do(request phoneRequest) error {
+	_, err := p.ask(request)
+	return err
 }
 
 func (p *e2ePhone) call(method string, args map[string]any) (map[string]any, error) {
@@ -313,7 +347,7 @@ func (p *e2ePhone) call(method string, args map[string]any) (map[string]any, err
 	if err != nil {
 		return nil, err
 	}
-	answer, err := p.core.Call(method, string(raw))
+	answer, err := p.ask(phoneRequest{Op: "call", Method: method, Args: string(raw)})
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", method, err)
 	}
