@@ -223,9 +223,10 @@ func TestUndoLeavesASignInMadeMeanwhile(t *testing.T) {
 	if err := store.Save(config.Profile{Issuer: issuer, CLIClientSessionID: "cls_recipe", Account: config.Account{ID: "usr_1"}}, credential); err != nil {
 		t.Fatal(err)
 	}
+	made := 0
 	secrets.onSet = func() {
 		secrets.onSet = nil
-		profiles, _ := filepath.Glob(filepath.Join(store.Path, "*.json"))
+		profiles, _ := filepath.Glob(filepath.Join(store.Path, "profiles", "*.json"))
 		for _, profile := range profiles {
 			raw, err := os.ReadFile(profile)
 			if err == nil {
@@ -234,6 +235,7 @@ func TestUndoLeavesASignInMadeMeanwhile(t *testing.T) {
 			if err != nil {
 				t.Error(err)
 			}
+			made++
 		}
 	}
 	signIn := &SignIn{store: store, issuer: issuer, session: "cls_recipe", accountID: "usr_1", credential: credential}
@@ -241,8 +243,8 @@ func TestUndoLeavesASignInMadeMeanwhile(t *testing.T) {
 	if err := signIn.Undo(t.Context(), offline); !errors.Is(err, config.ErrProfileChanged) {
 		t.Errorf("undo = %v, want it to say the sign-in changed", err)
 	}
-	if secrets.onSet != nil {
-		t.Fatal("no sign-in was made meanwhile")
+	if made != 1 {
+		t.Fatalf("%d sign-ins were made meanwhile", made)
 	}
 	if active, err := store.Load(issuer); err != nil || active.CLIClientSessionID != "cls_newer" {
 		t.Fatalf("the newer sign-in is gone: %+v %v", active, err)

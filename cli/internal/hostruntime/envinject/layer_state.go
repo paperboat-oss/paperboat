@@ -247,6 +247,29 @@ func ReadAnswers(ctx context.Context, path string, keys environmentkey.Source) (
 	return answers, nil
 }
 
+// MayHoldAnswer says whether the file WriteAnswers made has an answer for binding, without the key and so unchecked. A
+// file that cannot be read may hold one.
+func MayHoldAnswer(path string, binding LaunchContext) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	var state struct {
+		Record []struct {
+			Context LaunchContext `json:"context"`
+		} `json:"record"`
+	}
+	if json.Unmarshal(raw, &state) != nil {
+		return true
+	}
+	for _, answer := range state.Record {
+		if answer.Context == binding {
+			return true
+		}
+	}
+	return false
+}
+
 func withIntegrityKey(ctx context.Context, keys environmentkey.Source, use func([]byte) error) error {
 	material, err := keys.Load(ctx)
 	if err != nil {
