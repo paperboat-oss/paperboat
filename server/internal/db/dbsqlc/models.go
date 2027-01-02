@@ -3326,6 +3326,7 @@ type Team struct {
 	RecordingAdminsOnly  bool
 	CreatedAt            time.Time
 	AllowPrivateAccounts bool
+	SuspendedGeneration  int64
 }
 
 type TeamAgent struct {

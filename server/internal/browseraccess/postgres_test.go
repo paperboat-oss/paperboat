@@ -261,6 +261,23 @@ func TestBrowserAccessPostgres(t *testing.T) {
 	if a, e := svc.Authorize(ctx, AuthorizeRequest{Token: teamSession.Token, Host: host, ResourceKind: "tunnel", ResourceID: tunnel, RouteID: route}); e != nil || a.AccessMode != "private" || a.TeamID != team {
 		t.Fatalf("team-owned private session: %#v %v", a, e)
 	}
+	// An invitation moves only the team's number. A suspension ends the sign-in for good.
+	open := func() error {
+		_, e := svc.Authorize(ctx, AuthorizeRequest{Token: teamSession.Token, Host: host, ResourceKind: "tunnel", ResourceID: tunnel, RouteID: route})
+		return e
+	}
+	exec(`UPDATE paperboat.teams SET generation=generation+1 WHERE team_id=$1`, team)
+	if e := open(); e != nil {
+		t.Fatalf("team session after an invitation: %v", e)
+	}
+	exec(`UPDATE paperboat.teams SET suspended=true,suspended_at=now(),suspended_by=owner_account,generation=generation+1 WHERE team_id=$1`, team)
+	if e := open(); !errors.Is(e, ErrNotAuthorized) {
+		t.Fatalf("session of a suspended team: %v", e)
+	}
+	exec(`UPDATE paperboat.teams SET suspended=false,suspended_at=NULL,suspended_by=NULL,generation=generation+1 WHERE team_id=$1`, team)
+	if e := open(); !errors.Is(e, ErrNotAuthorized) {
+		t.Fatalf("session from before the suspension: %v", e)
+	}
 	deniedGrantedRepeats(t, ctx, svc, exec, host, auth.Session{ID: session + "_viewer", UserID: viewer}, team)
 }
 

@@ -562,12 +562,11 @@ func effectiveViewerPolicyGeneration(a authority) int64 {
 	return a.generation
 }
 
-func sameViewerPolicyTeam(a authority, team *string, teamGeneration, membershipGeneration, bindingGeneration *int64) bool {
+func sameViewerPolicyTeam(a authority, team *string, membershipGeneration, bindingGeneration *int64) bool {
 	if a.policyTeam == "" {
-		return team == nil && teamGeneration == nil && membershipGeneration == nil && bindingGeneration == nil
+		return team == nil && membershipGeneration == nil && bindingGeneration == nil
 	}
 	return team != nil && *team == a.policyTeam &&
-		teamGeneration != nil && *teamGeneration == a.policyTeamGeneration &&
 		membershipGeneration != nil && *membershipGeneration == a.policyMembershipGeneration &&
 		bindingGeneration != nil && *bindingGeneration == a.policyBindingGeneration
 }

@@ -425,10 +425,10 @@ func (s *Service) Redeem(ctx context.Context, in RedeemRequest) (RedeemResult, e
 		var policyGeneration *int64
 		var teamID *string
 		var tg, mg, bg, gg *int64
-		var policyTeamGeneration, policyMembershipGeneration, policyBindingGeneration *int64
+		var policyMembershipGeneration, policyBindingGeneration *int64
 		var txExp, handExp, authExp time.Time
 		var redeemed *time.Time
-		err := tx.QueryRow(ctx, `SELECT state_hash,handoff_hash,hostname,return_path,account_id,resource_kind,resource_id,resource_generation,route_id,viewer_policy_generation,owner_fingerprint,owner_account_id,access_mode,team_id,team_generation,membership_generation,binding_generation,grant_generation,trusted_session_id,trusted_session_version,trusted_session_expires_at,expires_at,handoff_expires_at,redeemed_at,viewer_policy_team_id,viewer_policy_team_generation,viewer_policy_membership_generation,viewer_policy_binding_generation FROM browser_access_transactions WHERE transaction_id=$1 FOR UPDATE`, in.TransactionID).Scan(&stateRaw, &handoffRaw, &storedHost, &returnPath, &account, &kind, &id, &gen, &routeID, &policyGeneration, &leaseOwner, &owner, &mode, &teamID, &tg, &mg, &bg, &gg, &sessionID, &sessionVersion, &authExp, &txExp, &handExp, &redeemed, &policyTeam, &policyTeamGeneration, &policyMembershipGeneration, &policyBindingGeneration)
+		err := tx.QueryRow(ctx, `SELECT state_hash,handoff_hash,hostname,return_path,account_id,resource_kind,resource_id,resource_generation,route_id,viewer_policy_generation,owner_fingerprint,owner_account_id,access_mode,team_id,team_generation,membership_generation,binding_generation,grant_generation,trusted_session_id,trusted_session_version,trusted_session_expires_at,expires_at,handoff_expires_at,redeemed_at,viewer_policy_team_id,viewer_policy_membership_generation,viewer_policy_binding_generation FROM browser_access_transactions WHERE transaction_id=$1 FOR UPDATE`, in.TransactionID).Scan(&stateRaw, &handoffRaw, &storedHost, &returnPath, &account, &kind, &id, &gen, &routeID, &policyGeneration, &leaseOwner, &owner, &mode, &teamID, &tg, &mg, &bg, &gg, &sessionID, &sessionVersion, &authExp, &txExp, &handExp, &redeemed, &policyTeam, &policyMembershipGeneration, &policyBindingGeneration)
 		if err != nil {
 			return mapMissing(err)
 		}
@@ -456,7 +456,7 @@ func (s *Service) Redeem(ctx context.Context, in RedeemRequest) (RedeemResult, e
 		if err != nil {
 			return err
 		}
-		if a.sessionGeneration() != gen || (a.leaseOwnerSession != "" && (leaseOwner == nil || *leaseOwner != a.leaseOwnerSession)) || a.owner != owner || a.mode != mode || a.route != routeID || a.policyGeneration != *policyGeneration || !sameViewerPolicyTeam(a, policyTeam, policyTeamGeneration, policyMembershipGeneration, policyBindingGeneration) {
+		if a.sessionGeneration() != gen || (a.leaseOwnerSession != "" && (leaseOwner == nil || *leaseOwner != a.leaseOwnerSession)) || a.owner != owner || a.mode != mode || a.route != routeID || a.policyGeneration != *policyGeneration || !sameViewerPolicyTeam(a, policyTeam, policyMembershipGeneration, policyBindingGeneration) {
 			return ErrNotAuthorized
 		}
 		absolute := minTime(now.Add(s.sessionPolicy.ResourceAbsoluteLifetime), authExp, a.sessionCap)
@@ -506,17 +506,19 @@ func (s *Service) authorize(ctx context.Context, host, kind, id, route, predicat
 	now := s.now()
 	var out Authorization
 	err = s.db.InTx(ctx, func(ctx context.Context, tx *db.Tx) error {
-		q := `SELECT grant_id,account_id,hostname,resource_kind,resource_id,resource_generation,route_id,viewer_policy_generation,owner_fingerprint,owner_account_id,access_mode,team_id,team_generation,membership_generation,binding_generation,grant_generation,trusted_session_id,trusted_session_version,issued_at,expires_at,absolute_expires_at,trusted_session_expires_at,viewer_policy_team_id,viewer_policy_team_generation,viewer_policy_membership_generation,viewer_policy_binding_generation FROM browser_access_sessions WHERE ` + predicate + ` AND revoked_at IS NULL FOR UPDATE`
+		q := `SELECT grant_id,account_id,hostname,resource_kind,resource_id,resource_generation,route_id,viewer_policy_generation,owner_fingerprint,owner_account_id,access_mode,team_id,membership_generation,binding_generation,grant_generation,trusted_session_id,trusted_session_version,issued_at,expires_at,absolute_expires_at,trusted_session_expires_at,viewer_policy_team_id,viewer_policy_membership_generation,viewer_policy_binding_generation FROM browser_access_sessions WHERE ` + predicate + ` AND revoked_at IS NULL
+ AND NOT EXISTS(SELECT 1 FROM teams t WHERE t.team_id=browser_access_sessions.team_id AND t.suspended_generation>browser_access_sessions.team_generation
+  OR t.team_id=viewer_policy_team_id AND t.suspended_generation>viewer_policy_team_generation) FOR UPDATE`
 		var grant, account, storedHost, skind, sid, storedRoute, owner, mode, trustedSessionID string
 		var storedTeam *string
 		var storedPolicyTeam *string
-		var storedTG, storedMG, storedBG, storedGG *int64
-		var storedPolicyTeamGeneration, storedPolicyMembershipGeneration, storedPolicyBindingGeneration *int64
+		var storedMG, storedBG, storedGG *int64
+		var storedPolicyMembershipGeneration, storedPolicyBindingGeneration *int64
 		var storedPolicyGeneration *int64
 		var storedGen, sessionVersion int64
 		var leaseOwner *string
 		var issued, expiry, absolute, authExpiry time.Time
-		if err := tx.QueryRow(ctx, q, key).Scan(&grant, &account, &storedHost, &skind, &sid, &storedGen, &storedRoute, &storedPolicyGeneration, &leaseOwner, &owner, &mode, &storedTeam, &storedTG, &storedMG, &storedBG, &storedGG, &trustedSessionID, &sessionVersion, &issued, &expiry, &absolute, &authExpiry, &storedPolicyTeam, &storedPolicyTeamGeneration, &storedPolicyMembershipGeneration, &storedPolicyBindingGeneration); err != nil {
+		if err := tx.QueryRow(ctx, q, key).Scan(&grant, &account, &storedHost, &skind, &sid, &storedGen, &storedRoute, &storedPolicyGeneration, &leaseOwner, &owner, &mode, &storedTeam, &storedMG, &storedBG, &storedGG, &trustedSessionID, &sessionVersion, &issued, &expiry, &absolute, &authExpiry, &storedPolicyTeam, &storedPolicyMembershipGeneration, &storedPolicyBindingGeneration); err != nil {
 			return refusedAuthorize(ctx, mapMissing(err), "session_not_found", kind, id, route, "", "", "")
 		}
 		kind, id, route, selectorErr := storedSelectors(ctx, tx, skind, sid, storedGen, kind, id, route, now)
@@ -544,10 +546,10 @@ func (s *Service) authorize(ctx context.Context, host, kind, id, route, predicat
 		if err != nil {
 			return refusedAuthorize(ctx, err, "resource", kind, id, route, "", "", "")
 		}
-		if a.sessionGeneration() != storedGen || (a.leaseOwnerSession != "" && (leaseOwner == nil || *leaseOwner != a.leaseOwnerSession)) || a.owner != owner || a.mode != mode || a.route != storedRoute || a.policyGeneration != *storedPolicyGeneration || !sameViewerPolicyTeam(a, storedPolicyTeam, storedPolicyTeamGeneration, storedPolicyMembershipGeneration, storedPolicyBindingGeneration) {
+		if a.sessionGeneration() != storedGen || (a.leaseOwnerSession != "" && (leaseOwner == nil || *leaseOwner != a.leaseOwnerSession)) || a.owner != owner || a.mode != mode || a.route != storedRoute || a.policyGeneration != *storedPolicyGeneration || !sameViewerPolicyTeam(a, storedPolicyTeam, storedPolicyMembershipGeneration, storedPolicyBindingGeneration) {
 			return refusedAuthorize(ctx, ErrNotAuthorized, "binding_changed", kind, id, route, fmt.Sprint(storedGen, "/", a.sessionGeneration()), owner+"/"+a.owner, mode+"/"+a.mode)
 		}
-		if !sameTeamAuthority(a, storedTeam, storedTG, storedMG, storedBG, storedGG) {
+		if !sameTeamAuthority(a, storedTeam, storedMG, storedBG, storedGG) {
 			return refusedAuthorize(ctx, ErrNotAuthorized, "team_authority", kind, id, route, "", "", "")
 		}
 		newExpiry := minTime(now.Add(s.sessionPolicy.ResourceIdleLifetime), absolute, authExpiry, a.sessionCap)
@@ -565,11 +567,13 @@ func (s *Service) authorize(ctx context.Context, host, kind, id, route, predicat
 	return out, err
 }
 
-func sameTeamAuthority(a authority, team *string, tg, mg, bg, gg *int64) bool {
+// sameTeamAuthority compares what a right is fenced by. The team's own number is not part of it: it moves with an invitation, and
+// a.td was decided from the rows as they are. A team that was suspended since ends its sessions where they are read.
+func sameTeamAuthority(a authority, team *string, mg, bg, gg *int64) bool {
 	if a.team == "" {
-		return team == nil && tg == nil && mg == nil && bg == nil && gg == nil
+		return team == nil && mg == nil && bg == nil && gg == nil
 	}
-	return team != nil && *team == a.team && tg != nil && uint64(*tg) == a.td.TeamGeneration && mg != nil && uint64(*mg) == a.td.MembershipGeneration && bg != nil && uint64(*bg) == a.td.BindingGeneration && gg != nil && uint64(*gg) == a.td.GrantGeneration
+	return team != nil && *team == a.team && mg != nil && uint64(*mg) == a.td.MembershipGeneration && bg != nil && uint64(*bg) == a.td.BindingGeneration && gg != nil && uint64(*gg) == a.td.GrantGeneration
 }
 
 func resolveAuthority(ctx context.Context, tx *db.Tx, host, account string, now time.Time, machineServiceDomain string) (authority, error) {

@@ -548,6 +548,7 @@ CREATE TABLE paperboat.teams (
     recording_admins_only boolean DEFAULT false NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     allow_private_accounts boolean DEFAULT false NOT NULL,
+    suspended_generation bigint DEFAULT 0 NOT NULL, -- the team's number when it was last suspended
     CONSTRAINT team_display_name_valid CHECK (((display_name IS NULL) OR ((octet_length(display_name) BETWEEN 1 AND 128) AND (display_name !~ '[[:cntrl:]]'::text)))),
     CONSTRAINT teams_generation_check CHECK ((generation BETWEEN 1 AND '9007199254740991'::bigint)),
     CONSTRAINT teams_personal_workspace_reserved CHECK ((team_id <> 'personal'::text)),
@@ -750,6 +751,14 @@ BEGIN
   WHERE p.id = t.policy_id AND p.team_id = NEW.team_id AND t.machine_id = NEW.resource_id AND starts_with(t.tag, 'added-by:');
  END IF;
  RETURN NULL;
+END $$;
+
+CREATE FUNCTION paperboat.keep_suspended_generation() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+ NEW.suspended_generation := NEW.generation;
+ RETURN NEW;
 END $$;
 
 CREATE FUNCTION paperboat.keep_team_topics(teams text[], accounts text[]) RETURNS void
@@ -1684,6 +1693,7 @@ CREATE TRIGGER teams_publish_private_access_setting AFTER UPDATE OF allow_privat
 CREATE TRIGGER teams_publish_suspension_members AFTER UPDATE ON paperboat.teams REFERENCING OLD TABLE AS old_teams NEW TABLE AS new_teams FOR EACH STATEMENT EXECUTE FUNCTION paperboat.publish_team_suspension_members();
 CREATE TRIGGER teams_publish_suspension_peer_network AFTER UPDATE OF suspended, deleted_at ON paperboat.teams FOR EACH ROW WHEN (((old.suspended, old.deleted_at) IS DISTINCT FROM (new.suspended, new.deleted_at))) EXECUTE FUNCTION paperboat.publish_team_suspension_peer_network();
 CREATE TRIGGER teams_storage_cleanup AFTER UPDATE OF deleted_at ON paperboat.teams FOR EACH ROW WHEN (((old.deleted_at IS NULL) AND (new.deleted_at IS NOT NULL))) EXECUTE FUNCTION paperboat.cleanup_team_folder();
+CREATE TRIGGER teams_suspended_generation BEFORE UPDATE OF suspended ON paperboat.teams FOR EACH ROW WHEN ((new.suspended AND (NOT old.suspended))) EXECUTE FUNCTION paperboat.keep_suspended_generation();
 CREATE TRIGGER terminal_access_team AFTER DELETE OR UPDATE ON paperboat.teams FOR EACH ROW EXECUTE FUNCTION paperboat.revoke_invalid_terminal_session_access();
 CREATE TRIGGER peer_policy AFTER INSERT OR DELETE OR UPDATE ON paperboat.workspace_policies FOR EACH ROW EXECUTE FUNCTION paperboat.publish_peer_policy_workspace_row();
 CREATE TRIGGER workspace_policies_first_publish_recording_policy AFTER INSERT ON paperboat.workspace_policies FOR EACH ROW EXECUTE FUNCTION paperboat.publish_workspace_policy_recording_policy();
