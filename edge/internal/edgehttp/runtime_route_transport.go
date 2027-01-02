@@ -191,6 +191,7 @@ func (r *RuntimeRouteRegistry) Attach(route RuntimeRoute) error {
 	}
 	r.byRoute[validated.RouteID] = entry
 	r.byHost[entry.host] = entry
+	r.lost.forget(entry.host) // a withdrawal from here on is not a loss; the next loss counts anew
 	r.mu.Unlock()
 	go r.watchEntry(entry)
 	return nil
@@ -388,7 +389,14 @@ func (r *RuntimeRouteRegistry) Moved(host string) bool {
 // JustLost reports whether host's machine was connected here until moments ago: the name exists, and the machine is out of
 // reach or dialing anew. A withdrawn route is not lost.
 func (r *RuntimeRouteRegistry) JustLost(host string) bool {
-	return r != nil && r.lost.recent(normalizeRuntimeHost(host))
+	if r == nil {
+		return false
+	}
+	// An ended connection stays registered until its watcher runs.
+	if route, ok := r.Lookup(host); ok && serverDone(route.Server) {
+		return true
+	}
+	return r.lost.recent(normalizeRuntimeHost(host))
 }
 
 // Silent asks host's carriers here and reports that its machine does not answer a visitor on any. It waits for an answer no

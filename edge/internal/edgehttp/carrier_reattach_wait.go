@@ -65,6 +65,13 @@ func (l *lostCarriers) mark(key string) {
 	l.at[key] = now
 }
 
+// forget ends key's window: it is connected again.
+func (l *lostCarriers) forget(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.at, key)
+}
+
 func (l *lostCarriers) recent(key string) bool {
 	if l == nil || key == "" {
 		return false
