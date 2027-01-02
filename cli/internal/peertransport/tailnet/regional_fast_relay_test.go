@@ -369,7 +369,7 @@ func TestChangingRelayListsNeitherMoveThePairNorHoldIt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r, e := startFailover(t)
 		e.mu.Lock()
-		e.answers["relay_used"] = 50 * time.Millisecond // relay_near takes 40
+		e.answers["relay_used"] = 49 * time.Millisecond // relay_near takes 40, which is not clearly better
 		e.mu.Unlock()
 		change := func(then time.Duration) {
 			r.relaysMoved()
