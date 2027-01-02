@@ -49,7 +49,7 @@ func ensureMachineServicePolicy(ctx context.Context, tx *db.Tx, host, account st
 	if e = tx.QueryRow(ctx, `SELECT coalesce((SELECT CASE WHEN service->>'address_family'='ipv6' THEN '[::1]:' ELSE '127.0.0.1:' END||$2 FROM machine_service_snapshots snapshot CROSS JOIN LATERAL jsonb_array_elements(snapshot.services) service WHERE snapshot.machine_id=$1 AND snapshot.installation_generation=$3 AND snapshot.expires_at>now() AND service->>'port'=$2 LIMIT 1),$4)`, machine, portText, installation, address).Scan(&address); e != nil {
 		return e
 	}
-	// An ended policy keeps its row, so each has an id of its own. The browser's default scheme is HTTP. An explicitly selected existing lazy
+	// Each has an id of its own, so that nothing granted for an earlier one holds for it. The browser's default scheme is HTTP. An explicitly selected existing lazy
 	// policy at this hostname remains authoritative, including HTTPS/h2c.
 	_, e = tx.Exec(ctx, `INSERT INTO lazy_access_policies(id,hostname,account_id,environment_id,machine_id,installation_generation,generation,target_scheme,target_address,access_mode,ownership_mode,expires_at,authorization_source) VALUES($1,$2,$3,$4,$5,$6,1,'http',$7,'private','persistent_port',$8,'machine_service') ON CONFLICT(hostname) WHERE deleted_at IS NULL DO NOTHING`, "machine_service_"+machine+"_"+portText+"_"+rand.Text(), host, owner, environment, machine, installation, address, now.Add(100*365*24*time.Hour))
 	return e
