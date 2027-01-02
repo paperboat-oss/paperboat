@@ -141,7 +141,18 @@ ip address del "$old" dev eth0; ip address add "`+ip.String()+`/${old#*/}" dev e
 		address = ip.String()
 		return err
 	})
-	e.step("the name leads to the new address", func() error { return errors.Join(shown("home."+domain), leads(address)) })
+	e.step("the name leads to the new address, while commands go on", func() error {
+		moved := make(chan error, 1)
+		go func() { moved <- errors.Join(shown("home."+domain), leads(address)) }()
+		for {
+			select {
+			case err := <-moved:
+				return err
+			case <-time.After(time.Second):
+				_ = e.pbWant("relay-ok", machine, "exec", other, "--", "echo", "relay-ok") // one in the outage must not spoil those after it
+			}
+		}
+	})
 	e.step("a visitor reaches the same port at the new address", visit)
 	e.step("the machines reach each other through the relay again", relayed)
 	e.step("the relay is dialed at its new address", func() error {

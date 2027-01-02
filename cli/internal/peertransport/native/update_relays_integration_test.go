@@ -1,6 +1,7 @@
 package native_test
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
@@ -105,6 +106,8 @@ type updatedMachine struct {
 	clientAuthority         *tailnet.Authority
 	clientOwner             *native.Owner
 	issued                  time.Time // of the generation being told: both processes get the same answer
+	home                    string    // the machine's home relay; empty is the first of its relays
+	endpoints               []string  // the machine's own addresses
 	step                    atomic.Int32
 }
 
@@ -159,7 +162,7 @@ func (m *updatedMachine) tell(authority *tailnet.Authority, generation uint64, r
 	}
 	c := testConfiguration(m.issued.Unix(), generation, self, peer, direction)
 	if authority == m.clientAuthority {
-		c.Peers[0].HomeRelay = relays[0].NodeID
+		c.Peers[0].HomeRelay, c.Peers[0].Endpoints = cmp.Or(m.home, relays[0].NodeID), m.endpoints
 	}
 	applyTestConfiguration(m.t, authority, m.signer, c)
 	applyRegionalAuthority(m.t, authority, m.signer, c, endpointTLS, disco, relays)
