@@ -76,7 +76,7 @@ type AccessProxyConfig struct {
 	ListenPort uint16
 	// AddressFile, when set and ListenPort is 0, records the address and keeps the port across restarts.
 	AddressFile string
-	// Takeover: a hostd that ends still holds the recorded port and gives it to this one (offerPort).
+	// Takeover: a hostd that ends gives its port to this one (offerPort), which waits for that as long as a handover may take.
 	Takeover bool
 	Source   AccessSource
 	// LAN, when set, routes published LAN services, subnets and the exit node through this same proxy and PAC.

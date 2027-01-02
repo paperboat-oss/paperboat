@@ -46,7 +46,8 @@ func AddressPath(stateRoot string) string {
 	return filepath.Join(stateRoot, "private-access", "proxy-address")
 }
 
-// listenAccess is the proxy's listener and, when the hostd before this one gave it or still holds the known port, how that ends.
+// listenAccess is the proxy's listener and, when a hostd before this one gave it or still holds the known port, how that ends. That
+// can be so without a takeover: the hostd that took over ended early, and the one before it still offers the port.
 func listenAccess(ctx context.Context, port uint16, addressFile string, takeover bool) (net.Listener, *takenPort, error) {
 	listen := func(port uint16) (net.Listener, error) {
 		return net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port))))
@@ -64,15 +65,13 @@ func listenAccess(ctx context.Context, port uint16, addressFile string, takeover
 			}
 			var offered time.Time
 			for deadline := time.Now().Add(wait); ; {
-				if takeover {
-					var listener net.Listener
-					var busy bool
-					if listener, taken, busy = takePort(ctx, addressFile, known); taken != nil {
-						return listener
-					}
-					if busy {
-						offered = time.Now()
-					}
+				var listener net.Listener
+				var busy bool
+				if listener, taken, busy = takePort(ctx, addressFile, known); taken != nil {
+					return listener
+				}
+				if busy {
+					offered = time.Now()
 				}
 				if time.Since(offered) > offerSettles {
 					if listener, err := listen(known.Port()); err == nil {
