@@ -111,7 +111,9 @@ type takenPort struct {
 	once        sync.Once
 }
 
-func offerPath(addressFile string) string { return filepath.Join(filepath.Dir(addressFile), "port-offer") }
+func offerPath(addressFile string) string {
+	return filepath.Join(filepath.Dir(addressFile), "port-offer")
+}
 
 // newOfferToken is what the two hostds show each other for one offer. It also names the pipe on Windows, where any user who could
 // guess the name could make the pipe first.
