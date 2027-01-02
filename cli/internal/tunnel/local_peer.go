@@ -191,8 +191,9 @@ func (p *localPeerPacer) wait(stop <-chan struct{}) bool {
 }
 
 type localPeerWriter struct {
-	writer io.Writer
-	mu     sync.Mutex
+	writer  io.Writer
+	mu      sync.Mutex
+	closing bool // localPeerClose went out: the daemon acts on nothing after it
 }
 
 func (w *localPeerWriter) write(kind byte, payload []byte) error {
@@ -203,6 +204,10 @@ func (w *localPeerWriter) write(kind byte, payload []byte) error {
 	binary.BigEndian.PutUint32(header[1:], uint32(len(payload)))
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.closing && kind == localPeerData {
+		return net.ErrClosed
+	}
+	w.closing = w.closing || kind == localPeerClose
 	if err := writeNativeFull(w.writer, header[:]); err != nil {
 		return err
 	}
