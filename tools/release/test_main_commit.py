@@ -127,7 +127,7 @@ class RequireTest(unittest.TestCase):
         images = {part: f'example.test/{part}:1@sha256:{digit * 64}' for part, digit in (('server', 'a'), ('edge', 'b'), ('relay', 'c'), ('caddy', 'd'), ('server-ee', 'e'), ('console', 'f'), ('admin', '1'))}
         env = dict(ENV, PATH=f'{tools}{os.pathsep}{ENV["PATH"]}', PAPERBOAT_SELFHOST_ADDRESS_URL='https://api.example.test/selfhost/address',
                    PAPERBOAT_SELFHOST_IMAGES='\n'.join(f'{part} {image}' for part, image in images.items()), PAPERBOAT_SELFHOST_RELEASE_URL='https://releases.example.test/tuf',
-                   PAPERBOAT_SELFHOST_DOCS_URL='https://docs.example.test/')
+                   PAPERBOAT_SELFHOST_DOCS_URL='https://docs.example.test/', PAPERBOAT_GITHUB_REPOSITORY='example/paperboat')
         output = self.clone / '.build' / 'selfhost'
 
         def package():
@@ -136,6 +136,7 @@ class RequireTest(unittest.TestCase):
         done = package()
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn('-X github.com/paperboat-oss/paperboat/shared/buildinfo.Commit=' + git(self.clone, 'rev-parse', 'HEAD') + ' ', built.read_text())
+        self.assertIn('-X main.defaultRepository=example/paperboat ', built.read_text())
         # The images are in the package itself, so the package's signature covers their content.
         listed = tarfile.open(output / 'paperboat-selfhost-linux-amd64.tar.gz').extractfile('images.json').read()
         self.assertEqual(json.loads(listed), {'version': '2026.01.02.3', 'images': images})

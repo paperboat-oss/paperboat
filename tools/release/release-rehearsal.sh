@@ -55,7 +55,7 @@ id() { docker image inspect -f '{{.Id}}' "$1"; }
 relay_old=$(id rehearsal-relay:old) relay_new=$(id rehearsal-relay:new) edge_old=$(id rehearsal-edge:old) edge_new=$(id rehearsal-edge:new)
 printf '{"version":"2026.01.01.1","images":{"server":"%s@%s","caddy":"%s"}}\n' "$current" "$current_digest" "$proxy_image" > /tmp/images.json
 (cd "$repo/helper" && CGO_ENABLED=0 go build -trimpath -o /tmp/pbh -ldflags "-X github.com/paperboat-oss/paperboat/shared/buildinfo.Version=2026.01.01.1 -X github.com/paperboat-oss/paperboat/shared/buildinfo.Commit=$commit \
-  -X main.defaultAddressURL=https://$api/selfhost/address -X main.defaultReleaseURL=https://get.$domain/tuf" ./cmd/pbh)
+  -X main.defaultAddressURL=https://$api/selfhost/address -X main.defaultReleaseURL=https://get.$domain/tuf -X main.defaultRepository=example/paperboat" ./cmd/pbh)
 sudo install -D -m 0755 /tmp/pbh /usr/local/lib/paperboat-selfhost/pbh && sudo install -m 0755 /tmp/pbh /usr/local/bin/pbh
 sudo install -m 0644 /tmp/images.json /usr/local/lib/paperboat-selfhost/images.json
 

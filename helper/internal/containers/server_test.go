@@ -181,7 +181,7 @@ func TestServerContainersTakeSecretsByPath(t *testing.T) {
 		t.Errorf("the release origin is not mounted read-only: %s %s", server, proxy)
 	}
 	// On a self-hosted server there is no download name: nothing to point at this machine.
-	if file := caddyfile(c, serverRoute{Serving: serverSlots["a"]}); !strings.Contains(file, "api.pb.example.test {") || strings.Contains(file, "get.") || len(c.Hosts()) != 1 {
+	if file := caddyfile(c, serverRoute{Serving: serverSlots["a"]}); !strings.Contains(file, "api.pb.example.test {") || strings.Contains(file, "get.") || strings.Contains(file, "redir ") || len(c.Hosts()) != 1 {
 		t.Errorf("Caddyfile without releases:\n%s", file)
 	}
 	publishTestReleases(t)
@@ -189,14 +189,22 @@ func TestServerContainersTakeSecretsByPath(t *testing.T) {
 		!strings.Contains(file, "email ops@example.test") || strings.Count(file, "reverse_proxy "+serverSlots["a"]+" {") != 2 || strings.Contains(file, "lb_policy") {
 		t.Errorf("Caddyfile:\n%s", file)
 	}
+	// Every kind of client gets its installer of the newest release; the real proxy answers them in deploy/test-one-machine.sh.
+	latest := "https://github.com/example/paperboat/releases/latest/download/"
+	for _, line := range []string{"path / /selfhost", "@powershell header User-Agent *PowerShell/*", "redir @selfhost " + latest + "selfhost-install.sh 302",
+		"redir @powershell " + latest + "install.ps1 302", "redir " + latest + "install.sh 302"} {
+		if file := caddyfile(c, serverRoute{Serving: serverSlots["a"]}); !strings.Contains(file, "\t"+line+"\n") {
+			t.Errorf("no %q in the Caddyfile:\n%s", line, file)
+		}
+	}
 }
 
 // publishTestReleases makes this installation the one that publishes the releases.
 func publishTestReleases(t *testing.T) {
 	t.Helper()
-	root, host := ReleasesRoot, ReleaseHost
-	ReleasesRoot, ReleaseHost = t.TempDir(), "get."+testServerConfig().Domain
-	t.Cleanup(func() { ReleasesRoot, ReleaseHost = root, host })
+	root, host, repository := ReleasesRoot, ReleaseHost, ReleaseRepository
+	ReleasesRoot, ReleaseHost, ReleaseRepository = t.TempDir(), "get."+testServerConfig().Domain, "example/paperboat"
+	t.Cleanup(func() { ReleasesRoot, ReleaseHost, ReleaseRepository = root, host, repository })
 }
 
 // An empty machine is ready for the first release after one pbh apply: the workflow refuses a tuf directory without a list in

@@ -162,7 +162,7 @@ mkdir -p "$work/feed"
 PAPERBOAT_TUF_ONLINE_KEY=$(cat "$work/keys/online.key") && export PAPERBOAT_TUF_ONLINE_KEY
 "$work/tuf" init -repository "$work/feed/tuf" -trusted-root "$work/keys/root.json"
 pbh_of() { # VERSION OUT [RELEASE HOST]
-  (cd "$root/helper" && CGO_ENABLED=0 go build -trimpath -tags e2etest -ldflags "-X github.com/paperboat-oss/paperboat/shared/buildinfo.Version=$1 -X main.defaultReleaseURL=https://${3:-$feed}/tuf \
+  (cd "$root/helper" && CGO_ENABLED=0 go build -trimpath -tags e2etest -ldflags "-X github.com/paperboat-oss/paperboat/shared/buildinfo.Version=$1 -X main.defaultReleaseURL=https://${3:-$feed}/tuf -X main.defaultRepository=$repository \
     -X $shared/releaseindex.e2eDownloadHost=$feed -X $shared/tufroot.e2eRoot=$(base64 -w0 <"$work/keys/root.json")" -o "$2" ./cmd/pbh)
 }
 release() { # VERSION: signs it as the newest release
@@ -826,7 +826,7 @@ PAPERBOAT_STATUS_ADMIN_URL=https://status.example.test
 PAPERBOAT_STATUS_ADMIN_TOKEN=status-token-0123456789
 SETTINGS
 pbh apply >"$work/applied" 2>&1 || { sed 's/pbrk-[a-z0-9-]*/(key)/' "$work/applied"; fail "pbh apply"; }
-visit() { sudo curl -fsS --max-time 10 --cacert /etc/ssl/certs/ca-certificates.crt "https://$1"; }
+visit() { sudo curl -fsS --max-time 10 --cacert /etc/ssl/certs/ca-certificates.crt "${@:2}" "https://$1"; }
 for name in rpc start panel files; do
   for _ in $(seq 60); do [ "$(record "$name.$other")" = "$here" ] && break; sleep 1; done
   [ "$(record "$name.$other")" = "$here" ] || fail "$name.$other leads to '$(record "$name.$other")'"
@@ -843,6 +843,21 @@ echo '{}' | sudo tee "$releases/current/tuf/targets/probe.json" >/dev/null
 [ "$(record "get.$other")" = "$here" ] || fail "get.$other leads to '$(record "get.$other")'"
 for _ in $(seq 60); do [ "$(visit "get.$other/tuf/targets/probe.json" 2>/dev/null)" = '{}' ] && break; sleep 1; done # its certificate is on the way
 [ "$(visit "get.$other/tuf/targets/probe.json")" = '{}' ] || fail "the releases are not served"
+leads() { # PATH WHERE [CURL OPTION...]: the install command of one kind of client leads there, for GET and HEAD
+  local path=$1 want="302 https://$feed/$repository/releases/latest/download/$2" method got; shift 2
+  for method in '' --head; do
+    got=$(sudo curl -sS --max-time 10 --cacert /etc/ssl/certs/ca-certificates.crt -o /dev/null -w '%{http_code} %{redirect_url}' $method "$@" "https://get.$other$path")
+    [ "$got" = "$want" ] || fail "get.$other$path $method $* answers '$got', not '$want'"
+  done
+}
+leads / install.sh
+leads / install.sh -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140.0.0.0' -H 'Accept: text/html'
+leads / install.ps1 -A 'Mozilla/5.0 (Windows NT; Windows NT 10.0; en-US) WindowsPowerShell/5.1.20348.1'
+leads / install.ps1 -A 'Mozilla/5.0 (Windows NT 10.0; Microsoft Windows 10.0.26100; en-US) PowerShell/7.5.0'
+leads /selfhost selfhost-install.sh
+leads '/?to=https://elsewhere.example.test' install.sh
+visit "get.$other/" -I | tr -d '\r' >"$work/installer"
+grep -qix 'cache-control: private, max-age=300' "$work/installer" && grep -qix 'vary: user-agent' "$work/installer" || { cat "$work/installer"; fail "the install address may be kept for too long or for another client"; }
 echo "update add shop.$domain 5 A $here" | change
 site "shop.$domain" shop
 pbh apply >/dev/null
