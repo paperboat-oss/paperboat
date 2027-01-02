@@ -3,6 +3,7 @@ package filelock
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -52,4 +53,26 @@ func TestBrieflyGoesOnWithoutTheLock(t *testing.T) {
 	}
 	release()
 	Briefly(filepath.Join(path, "no-directory", "state.lock"))()
+}
+
+func TestTryAndRemove(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.lock")
+	release, err := Try(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Try(path); !errors.Is(err, ErrHeld) {
+		t.Fatalf("a held lock = %v", err)
+	}
+	Remove(path, release)
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the lock file is still there: %v", err)
+	}
+	if release, err = Try(path); err != nil {
+		t.Fatal(err)
+	}
+	_ = release()
+	if _, err := Try(filepath.Join(path, "no-directory", "state.lock")); err == nil || errors.Is(err, ErrHeld) {
+		t.Fatalf("a lock that cannot be made = %v", err)
+	}
 }

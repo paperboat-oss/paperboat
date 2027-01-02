@@ -32,6 +32,9 @@ const retention = 7 * 24 * time.Hour
 const flushInterval = 10 * time.Second
 const batchInterval = 5 * time.Minute
 
+// leftInterval is how often a recorder looks for what a replaced worker left (takeLeft).
+const leftInterval = 10 * time.Minute
+
 type Sink interface {
 	ReportNativeUsage(context.Context, []api.NativeUsageReport, int64, int64, bool) error
 	ReportNativeFlows(context.Context, nativeflow.Batch) (nativeflow.Receipt, error)
@@ -72,10 +75,13 @@ type Recorder struct {
 	// it only after it had time to leave (settle).
 	held, due map[heldKey]heldBytes
 	flows     flowTable
-	// The flow log's own state file; flowsSent is when an upload last got through, flowsSaved the bytes last
+	// looked is when takeLeft last ran; only the flush loop uses it.
+	looked time.Time
+	// The flow log's own state file, held by flowsRelease (claimFlows; nil once closed); flowsSent is when an upload last got through, flowsSaved the bytes last
 	// written, flowsRefused whether the server refused flows in this upload. Only the flush loop (then Close) uses them.
 	// flowsReport reports flow evidence lost or not delivered, once per failure streak.
 	flowsPath     string
+	flowsRelease  func() error
 	flowsSent     time.Time
 	flowsRetryAt  time.Time
 	flowsFailures int
@@ -149,7 +155,8 @@ func Open(path string, sink Sink, observeError func(error)) (*Recorder, error) {
 		return nil, recorderFailure{"diagnostic_storage", err}
 	}
 	r.state.CleanShutdown = false
-	r.loadFlows()
+	r.claimFlows()
+	r.looked = time.Now()
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
 	go func() {
@@ -162,23 +169,41 @@ func Open(path string, sink Sink, observeError func(error)) (*Recorder, error) {
 			case <-ctx.Done():
 				return
 			case now := <-ticker.C:
-				r.settle(false)
-				if !r.idle(now) {
-					request, stop := context.WithTimeout(ctx, 5*time.Second)
-					err := r.Flush(request)
-					stop()
-					if ctx.Err() == nil && r.observeError != nil {
-						r.observeError(err)
-					}
-				}
-				// After the usage report, on its own request: the flow log never delays billing.
-				if r.flowsDue(now) {
-					r.uploadFlows(ctx, now)
-				}
+				r.tick(ctx, now)
 			}
 		}
 	}()
 	return r, nil
+}
+
+// tick is one round of the flush loop.
+func (r *Recorder) tick(ctx context.Context, now time.Time) {
+	if now.Sub(r.looked) >= leftInterval {
+		r.looked = now
+		r.takeLeft()
+	}
+	r.settle(false)
+	if !r.idle(now) {
+		request, stop := context.WithTimeout(ctx, 5*time.Second)
+		err := r.Flush(request)
+		stop()
+		if ctx.Err() == nil && r.observeError != nil {
+			r.observeError(err)
+		}
+	}
+	// After the usage report, on its own request: the flow log never delays billing.
+	if r.flowsDue(now) {
+		r.uploadFlows(ctx, now)
+	}
+}
+
+// takeLeft takes over what a worker that ended since left undelivered: an idle one would not read it otherwise.
+func (r *Recorder) takeLeft() {
+	saved := readSaved(r.path)
+	r.mu.Lock()
+	r.adoptLocked(saved)
+	r.mu.Unlock()
+	r.takeLeftFlows()
 }
 
 // idle reports whether a periodic flush has nothing to deliver yet: nothing changed since the last
@@ -482,30 +507,6 @@ func (r *Recorder) markReported(revision uint64) {
 	r.usageFailures, r.usageRetryAt = 0, time.Time{}
 }
 
-// CheckpointAndClose stops uploads and durably retains final absolute counters.
-// Native service replacement must not wait for the control plane: the next
-// process resumes delivery from this file without losing billing evidence.
-func (r *Recorder) CheckpointAndClose(ctx context.Context) error {
-	r.cancel()
-	select {
-	case <-r.done:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	select {
-	case r.flushPermit <- struct{}{}:
-		defer func() { <-r.flushPermit }()
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	r.settle(true)
-	r.closeFlows()
-	if _, _, err := r.save(func() { r.state.CleanShutdown = true }); err != nil {
-		return recorderFailure{"diagnostic_storage", err}
-	}
-	return nil
-}
-
 func (r *Recorder) Close(ctx context.Context) error {
 	r.cancel()
 	select {
@@ -514,8 +515,10 @@ func (r *Recorder) Close(ctx context.Context) error {
 		return ctx.Err()
 	}
 	r.settle(true)
-	r.closeFlows()
-	return r.flush(ctx, true)
+	r.finishFlows() // on disk before the report, which can take all the time there is
+	err := r.flush(ctx, true)
+	r.closeFlows(ctx, err == nil)
+	return err
 }
 
 func (r *Recorder) Snapshot() State {

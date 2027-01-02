@@ -44,7 +44,7 @@ func TestHostBandwidthShutdownKeepsStorageFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.RemoveAll(dir); err != nil {
+	if err := os.Mkdir(filepath.Join(dir, "usage.json"), 0o700); err != nil { // where the state is to be written
 		t.Fatal(err)
 	}
 	if err := (&hostBandwidthService{recorder: recorder}).Shutdown(t.Context()); err == nil {

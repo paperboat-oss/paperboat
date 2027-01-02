@@ -221,10 +221,7 @@ func (l *sharedLock) holdKernelLock() string {
 	if err != nil {
 		return ""
 	}
-	l.held = func() {
-		_ = os.Remove(path) // while it is held: a waiter then opens the next one
-		_ = release()
-	}
+	l.held = func() { filelock.Remove(path, release) }
 	return kernel
 }
 
@@ -248,9 +245,7 @@ func movedOwnerGone(path, hostname string) bool {
 	if !movedOwner(path, hostname) {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond) // one try
-	defer cancel()
-	release, err := filelock.Lock(ctx, strings.TrimSuffix(path, ".d"))
+	release, err := filelock.Try(strings.TrimSuffix(path, ".d"))
 	if err != nil {
 		return false
 	}
