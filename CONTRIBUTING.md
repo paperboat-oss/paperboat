@@ -57,6 +57,15 @@ The [README](README.md#how-its-built) says what each folder is. Every package is
 
 ## Pull requests
 
+The title is the commit message on `main` (pull requests are squashed), so CI checks it: `type(area): what changes`, for example
+`fix(edge): keep tunnels alive after a reconnect`.
+
+- Types: `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `build`, `ci`, `chore`, `revert`.
+- Area, optional: `cli`, `server`, `relay`, `edge`, `helper`, `shared`, `console`, `admin`, `ui`, `app`, `marketing`, `status`, `docs`,
+  `db`, `release`, `deps`.
+- A breaking change has `!` before the colon: `feat(cli)!: …`.
+- Present tense, no capital at the start, no full stop, at most 72 characters.
+
 - One change each. Say what broke or is missing, why, and how you checked the fix.
 - A change in behaviour comes with a test that fails without it.
 - Something people will notice gets a line in [CHANGELOG.md](CHANGELOG.md).

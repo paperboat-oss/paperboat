@@ -43,6 +43,7 @@ tools/ci/job.sh               # lists what CI runs, with the race detector and t
 - Clients ignore fields they do not know in the server's answers and check those they use. Signed claims are exact: an unknown one
   could be a restriction.
 - A comment says why, briefly.
+- Commit messages and pull request titles: `type(area): what changes` ([CONTRIBUTING.md](CONTRIBUTING.md#pull-requests)).
 - A change in behaviour has a test that fails without it, in the package that owns the behaviour.
 
 ## Generated files
