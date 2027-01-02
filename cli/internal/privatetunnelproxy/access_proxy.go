@@ -76,7 +76,9 @@ type AccessProxyConfig struct {
 	ListenPort uint16
 	// AddressFile, when set and ListenPort is 0, records the address and keeps the port across restarts.
 	AddressFile string
-	Source      AccessSource
+	// Takeover: a hostd that ends still holds the recorded port and gives it to this one (offerPort).
+	Takeover bool
+	Source   AccessSource
 	// LAN, when set, routes published LAN services, subnets and the exit node through this same proxy and PAC.
 	LAN LANSource
 	// Switch, when set, ends what the program at the client end of a PAC request has open straight to the internet; direct
@@ -96,6 +98,10 @@ type AccessProxy struct {
 	PACURL       string
 
 	listener   net.Listener
+	port       net.Listener                    // what listener wraps
+	accept     func(net.Listener) net.Listener // wraps a listener for server
+	taken      *takenPort                      // nil: no hostd before this one holds the port
+	second     net.Listener                    // guarded by mu: the recorded port, beside the one of its own (Windows)
 	server     *http.Server
 	source     AccessSource
 	lan        LANSource
@@ -209,13 +215,13 @@ func StartAccessProxy(ctx context.Context, config AccessProxyConfig) (*AccessPro
 	if ctx == nil || config.Source == nil || config.MaximumConnections < 1 || config.MaximumConnections > 4096 || config.HeaderTimeout <= 0 || config.HeaderTimeout > time.Minute || config.IdleTimeout <= 0 || config.IdleTimeout > time.Hour || config.OpenTimeout <= 0 || config.OpenTimeout > time.Minute {
 		return nil, ErrAccessProxyInvalid
 	}
-	listener, err := listenAccess(ctx, config.ListenPort, config.AddressFile)
+	listener, taken, err := listenAccess(ctx, config.ListenPort, config.AddressFile, config.Takeover)
 	if err != nil {
 		return nil, err
 	}
 	runContext, cancel := context.WithCancel(ctx)
 	proxy := &AccessProxy{
-		listener: listener, source: config.Source, lan: config.LAN, endDirect: config.Switch,
+		listener: listener, port: listener, taken: taken, source: config.Source, lan: config.LAN, endDirect: config.Switch,
 		openWait: config.OpenTimeout, dialDirect: (&net.Dialer{}).DialContext, runContext: runContext, cancel: cancel, done: make(chan error, 1),
 		active: make(map[io.Closer]string), snapshotGate: make(chan struct{}, 1),
 	}
@@ -237,7 +243,10 @@ func StartAccessProxy(ctx context.Context, config AccessProxyConfig) (*AccessPro
 		IdleTimeout:       config.IdleTimeout,
 		MaxHeaderBytes:    maximumAccessHeaderBytes,
 	}
-	split := newProtocolListener(netutil.LimitListener(newOwnerListener(listener, proxy.gate), config.MaximumConnections), proxy, config.HeaderTimeout)
+	proxy.accept = func(listener net.Listener) net.Listener {
+		return newProtocolListener(netutil.LimitListener(newOwnerListener(listener, proxy.gate), config.MaximumConnections), proxy, config.HeaderTimeout)
+	}
+	split := proxy.accept(listener)
 	proxy.listener = split
 	go func() {
 		defer safego.Report()
@@ -514,7 +523,16 @@ func (p *AccessProxy) Wait() error {
 }
 
 // StopAccepting gives the port up to the hostd that takes over; running streams go on until Close.
-func (p *AccessProxy) StopAccepting() error { return p.listener.Close() }
+func (p *AccessProxy) StopAccepting() error {
+	p.mu.Lock()
+	second := p.second
+	p.mu.Unlock()
+	err := p.listener.Close()
+	if second != nil {
+		err = errors.Join(err, second.Close())
+	}
+	return err
+}
 
 func (p *AccessProxy) Close() error {
 	if p == nil {
@@ -523,12 +541,15 @@ func (p *AccessProxy) Close() error {
 	var result error
 	p.once.Do(func() {
 		p.cancel()
+		if p.taken != nil { // the one before this offers the port to the next
+			_ = p.taken.handover.Close()
+		}
 		shutdownContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := p.server.Shutdown(shutdownContext); err != nil && !errors.Is(err, net.ErrClosed) {
 			result = errors.Join(result, err)
 		}
 		cancel()
-		if err := p.listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		if err := p.StopAccepting(); err != nil && !errors.Is(err, net.ErrClosed) {
 			result = errors.Join(result, err)
 		}
 		p.mu.Lock()

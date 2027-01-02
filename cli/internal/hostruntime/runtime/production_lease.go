@@ -52,7 +52,9 @@ type productionLeaseAssemblyConfig struct {
 	LocalControlToken string
 	Transport         http.RoundTripper
 	RunContext        context.Context
-	PrivatePAC        privatetunnelproxy.PACConfigurator
+	// Takeover: this worker continues a running generation (TakeoverEnv).
+	Takeover   bool
+	PrivatePAC privatetunnelproxy.PACConfigurator
 	// InspectorStore and InspectorRegistry hold what was captured; a temporary tunnel's ends with it. Nil: no capture.
 	InspectorStore    *inspector.Store
 	InspectorRegistry *inspector.Registry
@@ -93,7 +95,7 @@ func newProductionLeaseAssembly(config productionLeaseAssemblyConfig) (*producti
 		}
 	}
 	privateService, err := privatetunnelproxy.NewAccessService(privatetunnelproxy.AccessServiceConfig{
-		Proxy:        privatetunnelproxy.AccessProxyConfig{Source: privateSource, LAN: daemonLANSource(), AddressFile: addressFile, Switch: switchToExit},
+		Proxy:        privatetunnelproxy.AccessProxyConfig{Source: privateSource, LAN: daemonLANSource(), AddressFile: addressFile, Takeover: config.Takeover, Switch: switchToExit},
 		Configurator: privatePAC, NoDesktop: nothingToSet,
 	})
 	if err != nil {

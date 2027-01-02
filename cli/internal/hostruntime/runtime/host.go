@@ -973,10 +973,14 @@ func (h *Host) DrainLocal(ctx context.Context) error {
 	if h.retire != nil {
 		h.retire(ctx)
 	}
-	var proxyErr error
-	if h.localProxy != nil { // the next generation takes the browser proxy's port and system setting over
-		proxyErr = h.localProxy.StopAccepting(ctx)
-	}
+	proxy := make(chan error, 1)
+	go func() {
+		if h.localProxy == nil {
+			proxy <- nil
+			return
+		}
+		proxy <- h.localProxy.StopAccepting(ctx) // the next generation takes the browser proxy's port and system setting over
+	}()
 	transfers, terminals := make(chan error, 1), make(chan error, 1)
 	go func() {
 		if h.nativeDispatch == nil {
@@ -998,7 +1002,7 @@ func (h *Host) DrainLocal(ctx context.Context) error {
 	// cancel one (managedssh.Host.Disable). Wait for them like for transfers, bounded by ctx.
 	ssh := make(chan error, 1)
 	go func() { ssh <- waitNoneOpen(ctx, h.OpenSSHStreams) }()
-	err := errors.Join(proxyErr, h.http.Shutdown(ctx), <-transfers, <-terminals, <-ssh)
+	err := errors.Join(h.http.Shutdown(ctx), <-proxy, <-transfers, <-terminals, <-ssh)
 	// New streams reach this worker through its peer connection until it exits: refuse them only once none is open,
 	// and finish those admitted until then, so the exit cuts none.
 	if h.nativePeer != nil {

@@ -2,6 +2,7 @@ package privatetunnelproxy
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -11,9 +12,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/paperboat-oss/paperboat/cli/internal/atomicfile"
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/hostdproto"
+	"github.com/paperboat-oss/paperboat/shared/safego"
 )
 
 // The proxy keeps its port across restarts, because people put its SOCKS5 address in other apps. Ports are taken from
@@ -26,21 +30,38 @@ const (
 	accessPortWait = 10 * time.Second
 )
 
+// portOfferLimit is how long a hostd that ends offers its port to the next one, and how long that one waits for the offer: a
+// handover may take as long.
+var portOfferLimit = hostdproto.HandoverCommitTimeout
+
 // AddressPath is where the proxy of a runtime state root records its address, for `pb exit status`.
 func AddressPath(stateRoot string) string {
 	return filepath.Join(stateRoot, "private-access", "proxy-address")
 }
 
-func listenAccess(ctx context.Context, port uint16, addressFile string) (net.Listener, error) {
+// listenAccess is the proxy's listener and, when the hostd before this one gave it or still holds the known port, how that ends.
+func listenAccess(ctx context.Context, port uint16, addressFile string, takeover bool) (net.Listener, *takenPort, error) {
 	listen := func(port uint16) (net.Listener, error) {
 		return net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port))))
 	}
 	if port != 0 || addressFile == "" {
-		return listen(port)
+		listener, err := listen(port)
+		return listener, nil, err
 	}
+	var taken *takenPort
 	listener := func() net.Listener {
 		if known, err := readAccessAddress(addressFile); err == nil {
-			for deadline := time.Now().Add(accessPortWait); ; {
+			wait := accessPortWait
+			if takeover {
+				wait = portOfferLimit
+			}
+			for deadline := time.Now().Add(wait); ; {
+				if takeover {
+					var listener net.Listener
+					if listener, taken = takePort(ctx, addressFile, known); taken != nil {
+						return listener
+					}
+				}
 				if listener, err := listen(known.Port()); err == nil {
 					return listener
 				}
@@ -63,13 +84,50 @@ func listenAccess(ctx context.Context, port uint16, addressFile string) (net.Lis
 	if listener == nil {
 		var err error
 		if listener, err = listen(0); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	if err := atomicfile.Write(addressFile, []byte(listener.Addr().String()+"\n"), atomicfile.Options{Mode: 0o600, OwnerUID: -1, OwnerGID: -1, Volatile: true}); err != nil {
-		return nil, errors.Join(fmt.Errorf("record the local proxy's address: %w", err), listener.Close())
+	if taken != nil { // the recorded address stays
+		return listener, taken, nil
 	}
-	return listener, nil
+	if err := recordAddress(addressFile, listener); err != nil {
+		return nil, nil, errors.Join(err, listener.Close())
+	}
+	return listener, nil, nil
+}
+
+func recordAddress(addressFile string, listener net.Listener) error {
+	if err := atomicfile.Write(addressFile, []byte(listener.Addr().String()+"\n"), atomicfile.Options{Mode: 0o600, OwnerUID: -1, OwnerGID: -1, Volatile: true}); err != nil {
+		return fmt.Errorf("record the local proxy's address: %w", err)
+	}
+	return nil
+}
+
+// takenPort is the known port of a hostd that ends while this one starts.
+type takenPort struct {
+	handover    *hostdproto.Handover
+	addressFile string
+	known       netip.AddrPort
+	once        sync.Once
+}
+
+// portToken marks the connection as one about this proxy's port. Who may connect is decided by the socket's or pipe's owner.
+func portToken(addressFile string) []byte {
+	token := sha256.Sum256([]byte("private access port\x00" + addressFile))
+	return token[:]
+}
+
+// settled lets the hostd before this one go: browsers have this proxy now.
+func (p *AccessProxy) settled() {
+	if p.taken == nil {
+		return
+	}
+	p.taken.once.Do(func() {
+		go func() {
+			defer safego.Report()
+			p.taken.finish(p)
+		}()
+	})
 }
 
 // exitRulePath is where the proxy keeps the exit node's PAC rule beside its address: a proxy that starts before the

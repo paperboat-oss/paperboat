@@ -367,7 +367,7 @@ func newProductionHost(ctx context.Context, version string, environ func(string)
 	runtimeService := serviceGroup{availabilityService, runtimeObservation, offlineAuditUploads}
 	leaseAssembly, err := newProductionLeaseAssembly(productionLeaseAssemblyConfig{
 		ControlURL: controlURL.String(), StateRoot: runtimeConfig.StateRoot, MachineID: machineID, InstallationGeneration: machineRegistration.InstallationGeneration, BootID: lazyBootID, OSBootID: bootState.OSBootID,
-		LocalControlToken: localControlToken, Transport: transport, RunContext: ctx,
+		LocalControlToken: localControlToken, Transport: transport, RunContext: ctx, Takeover: environ(TakeoverEnv) != "",
 		InspectorStore: inspectorStore, InspectorRegistry: inspectorRegistry,
 		PrivateRoutesEvents: machineEvents.Subscribe(machineevents.TopicPrivateRoutes),
 	})

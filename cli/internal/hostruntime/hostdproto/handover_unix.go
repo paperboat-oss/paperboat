@@ -39,6 +39,8 @@ type HandoverConfig struct {
 	Token  []byte
 	Start  []*os.File
 	Commit []*os.File
+	// Started, when set, runs each time a new generation was sent the start files.
+	Started func()
 
 	peerUID func(*net.UnixConn) (int, error)
 }
@@ -88,6 +90,9 @@ func serveHandoverOne(connection *net.UnixConn, config HandoverConfig) error {
 	}
 	if err := sendHandoverFiles(connection, handoverStart, config.Start); err != nil {
 		return err
+	}
+	if config.Started != nil {
+		config.Started()
 	}
 	if err := expectHandoverByte(connection, handoverCommit, HandoverCommitTimeout); err != nil {
 		return err

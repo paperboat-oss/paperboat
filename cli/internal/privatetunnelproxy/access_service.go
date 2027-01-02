@@ -7,6 +7,7 @@ import (
 	"github.com/paperboat-oss/paperboat/cli/internal/errorreport"
 	"github.com/paperboat-oss/paperboat/shared/safego"
 	"github.com/paperboat-oss/paperboat/shared/supportref"
+	"log/slog"
 	"sync"
 	"time"
 )
@@ -130,6 +131,9 @@ func (s *AccessService) Start(ctx context.Context) error {
 	s.cancel = cancel
 	s.done = make(chan struct{})
 	s.pacURL = pacURL
+	if !discoveryFailed { // installed, or there is nothing to install
+		proxy.settled()
+	}
 	go s.monitor(runContext, proxy, s.done, discoveryFailed, recoverFirst)
 	return nil
 }
@@ -167,7 +171,7 @@ func (s *AccessService) Shutdown(ctx context.Context) error {
 }
 
 // StopAccepting is the first step of a drain: the hostd that takes over needs the port and owns the system setting from
-// now on. Streams that are open go on until Shutdown.
+// now on. It offers the port to that hostd and returns once that one has the browsers. Streams that are open go on until Shutdown.
 func (s *AccessService) StopAccepting(ctx context.Context) error {
 	if s == nil || ctx == nil {
 		return ErrAccessProxyInvalid
@@ -184,6 +188,13 @@ func (s *AccessService) StopAccepting(ctx context.Context) error {
 	s.cancel()
 	s.mu.Unlock()
 	<-done
+	if file := s.config.Proxy.AddressFile; file != "" {
+		offer, cancel := context.WithTimeout(ctx, portOfferLimit)
+		defer cancel()
+		if err := proxy.offerPort(offer, file); err != nil {
+			slog.Warn("the local proxy's port was not handed over to the next version: it is free for a moment", "error", err)
+		}
+	}
 	var err error
 	// macOS: this hostd's own registration with the machine guard, beside the new one's.
 	if own, ok := s.config.Configurator.(interface{ Release(context.Context) error }); ok {
@@ -279,11 +290,12 @@ func (s *AccessService) monitor(ctx context.Context, proxy *AccessProxy, done ch
 		if err != nil {
 			if s.config.NoDesktop != nil && s.config.NoDesktop(err) {
 				recoverInstall = true // retried quietly until a desktop session appears
+				proxy.settled()
 			} else if !failureEpisode {
 				observePrivateAccessAttempt(ctx, err)
 				failureEpisode = true
 			}
-		} else if failureEpisode {
+		} else if proxy.settled(); failureEpisode {
 			failureEpisode = false
 			if recorder := diagnostics.FromContext(ctx); recorder != nil {
 				if recordErr := recorder.RecordWithSupportReference("runtime", "recovered", "info", supportref.FromContext(ctx), map[string]string{"operation": "tunnel_attachment", "outcome": "success"}); recordErr != nil {
