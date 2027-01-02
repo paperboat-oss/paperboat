@@ -168,3 +168,19 @@ func TestRedirectKeepsTheQueryBeforeTheFragment(t *testing.T) {
 		}
 	}
 }
+
+// What follows the prefix never turns a path into another host.
+func TestRedirectToAPathStaysOnTheHost(t *testing.T) {
+	rules, err := Normalize(Rules{Redirects: []Redirect{{From: "/old", Code: 308, To: "/"}, {From: "/new", Code: 308, To: "/app"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{
+		"/old": "/", "/old/page": "/page", "/old//evil.example.test": "/evil.example.test", `/old/\evil.example.test`: "/evil.example.test",
+		`/old/\/evil.example.test`: "/evil.example.test", "/new//page": "/app//page",
+	} {
+		if got, _, ok := rules.MatchRedirect(path, ""); !ok || got != want {
+			t.Errorf("%s -> %q (%v), want %q", path, got, ok, want)
+		}
+	}
+}

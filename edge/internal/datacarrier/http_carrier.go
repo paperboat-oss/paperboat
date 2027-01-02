@@ -391,8 +391,8 @@ func (s *HTTPService) safeHandler(next http.Handler) http.Handler {
 	})
 }
 
-// Already formatted SDK/stdlib messages may contain private peer or panic data.
-// Their bytes are discarded, rather than inspected or sanitized heuristically.
+// carrierHTTPDiagnosticWriter logs the first 240 bytes of each message of the HTTP server, which may name a peer's
+// address, and counts it as a failure of the carrier.
 type carrierHTTPDiagnosticWriter struct{ service *HTTPService }
 
 func (writer carrierHTTPDiagnosticWriter) Write(data []byte) (int, error) {

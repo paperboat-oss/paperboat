@@ -51,7 +51,8 @@ func (r Rules) MatchRedirect(p, rawQuery string) (location string, code int, ok 
 		}
 		target := redirect.To
 		if target[0] == '/' {
-			target = join(target, rest)
+			// one slash only: a browser reads //name and /\name as another host
+			target = "/" + strings.TrimLeft(join(target, rest), `/\`)
 		} else if parsed, err := url.Parse(target); err == nil {
 			parsed.Path = join(parsed.Path, rest)
 			target = parsed.String()
