@@ -12,9 +12,9 @@ import (
 	"github.com/paperboat-oss/paperboat/shared/safego"
 )
 
-// Windows cannot give a listening socket to another process. The next hostd takes a port of its own and points browsers at it, while
-// the one before keeps the recorded port until they have moved: any user of the computer could take a port that is free, and would be
-// sent what browsers still send there. Then the next one takes the recorded port too, for the apps people gave it by hand.
+// The next hostd takes a port of its own and points browsers at it, while the one before keeps the recorded port until they have moved:
+// any user of the computer could take a port that is free, and would be sent what browsers still send there. Then the next one takes
+// the recorded port too, for the apps people gave it by hand.
 
 // browsersMove is how long browsers get to follow the changed setting, which Windows tells them about at once.
 var browsersMove = 30 * time.Second

@@ -278,7 +278,7 @@ func answersAt(t *testing.T, file, address string) {
 	}
 }
 
-// pb update, then pb daemon restart before the first handover is through, which the unreachable server holds up on Linux and macOS
+// pb update, then a second update before the first handover is through, which the unreachable server holds up on Linux and macOS
 // and the browsers on Windows: the third one gets the port from the second, and the first one's end takes nothing away.
 func TestTwoUpdatesAtOnceKeepTheProxysPort(t *testing.T) {
 	quickBrowsers(t)
