@@ -73,7 +73,7 @@ func (s *Session) replaceWhenSilent(ctx context.Context, before uint64, early bo
 		if wait == silentAfter && s.received() != before {
 			since, wait = time.Now(), heldBackAfter
 		}
-		if time.Since(since) < wait && (!early || s.owner.hands(s.base)) {
+		if time.Since(since) < wait && s.owner.hands(s.base) {
 			continue
 		}
 		if s.owner.replaceShared(ctx, s.base, heard) && (early || !heard()) {
