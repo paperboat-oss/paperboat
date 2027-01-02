@@ -435,6 +435,44 @@ func TestWaitingPostIsSentOnce(t *testing.T) {
 	}
 }
 
+// The newest connection is only slow to answer and an older one answers at once: the newest still gets the visitor. The older
+// one can belong to the worker that pb update replaced.
+func TestASlowAnswerDoesNotGiveTheVisitorToAnOlderConnection(t *testing.T) {
+	t.Parallel()
+	slow := func(t *testing.T, server *datacarrier.Server, link *mortalLink) {
+		link.stall.Lock()
+		unansweredVisitor(t, server)
+		time.AfterFunc(300*time.Millisecond, link.stall.Unlock)
+	}
+	t.Run("tunnel", func(t *testing.T) {
+		t.Parallel()
+		routes := newTunnelRoutes(t)
+		older, _ := testEdgeLeaseCarrierPair(t, pinnedIdentity())
+		newest, _, link := mortalMachine(t, pinnedIdentity())
+		attachReplica(t, routes, older, time.Millisecond)
+		attachReplica(t, routes, newest, time.Millisecond)
+		slow(t, newest, link)
+		if got, err := webVisitor(t.Context(), routes); err != nil || got != newest {
+			t.Fatalf("the visitor went to the older connection (%v)", err)
+		}
+	})
+	t.Run("runtime", func(t *testing.T) {
+		t.Parallel()
+		e := newRuntimeEdge(t)
+		older, _ := namedMachine(t, "older")
+		newest, machine, link := mortalMachine(t, e.route.Identity)
+		go answerStreams(machine, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "newest") })
+		e.attach(t, older)
+		e.attach(t, newest)
+		slow(t, newest, link)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		if got, err := e.get(ctx); err != nil || got != "newest" {
+			t.Fatalf("the request got %q %v", got, err)
+		}
+	})
+}
+
 // What sends new visitors to another edge: the machine was asked and answers on no connection here. A live one, however quiet,
 // and one that dials anew meanwhile do not; a question that may not wait is only asked.
 func TestNameIsSilentOnlyWhenItsMachineDoesNotAnswerHere(t *testing.T) {
