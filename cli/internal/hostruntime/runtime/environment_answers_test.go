@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/envinject"
-	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/runtimeidentity"
 )
 
 // A machine that starts again while Paperboat cannot be reached still delivers the ENV it last got, from sealed files only;
@@ -214,7 +213,7 @@ func TestARefusalWithoutTheKeyLeavesTheOthersAnswers(t *testing.T) {
 	service := plane.service
 	binding, _ := envinject.LaunchContextFrom(plane.launch)
 	service.Retire()
-	service.registration = runtimeidentity.Registration{}
+	service.registration.InstallationGeneration = 0 // no key for it
 	other := envinject.LaunchContext{WorkspaceID: "personal", ActorAccountID: "account_2"}
 	service.keepAnswer(other, time.Now(), true)
 	if _, err := os.Stat(service.answersFile()); err != nil {
