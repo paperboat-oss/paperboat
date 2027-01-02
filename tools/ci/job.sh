@@ -384,6 +384,7 @@ install_bun() { # DIR: the bun its package.json names, on CircleCI's bare machin
 bun_module() { # console and admin
   install_bun "$job"; [ -z "$on_ci" ] || install_go # the console's WASM builds need Go
   step "bun install" && check bun install --frozen-lockfile
+  if [ "$RUN" = proof ]; then proof; return 0; fi
   if [[ $RUN == loading* ]]; then # -run loading: only what pages look like while they load, or loading-report: all looks, with pictures
     step "build $job" && (cd "$job" && bun run build) >/tmp/ci-output/build.log 2>&1 || { tail -n 60 /tmp/ci-output/build.log; failed=1; return 0; }
     install_chromium; loading_check; return 0
@@ -400,6 +401,24 @@ bun_module() { # console and admin
   loading_check # SHARD and SHARDS are its own too
   mkdir -p /tmp/ci-output/shots
   if [ "$job" = admin ]; then SHOTS=/tmp/ci-output/shots in_dir admin node tools/check-admin.mjs; SHOTS=/tmp/ci-output/shots/passkeys in_dir admin timeout 600 node tools/check-passkeys.mjs; elif [ "$SHARD" != 1 ]; then console_browser; fi
+}
+
+proof() { # the two faults without and with their fix, the answers in the order that shows them
+  local round
+  install_chromium
+  (cd console && exec node tools/pages-stub.mjs) >/tmp/ci-output/pages-stub.log 2>&1 &
+  (cd console && PAPERBOAT_SERVER_URL=http://127.0.0.1:4171 WORKOS_REDIRECT_URI=http://127.0.0.1:3171/auth/callback exec bunx next dev -p 3171) >/tmp/ci-output/console-dev.log 2>&1 &
+  for _ in $(seq 60); do curl -s -o /dev/null --max-time 60 http://127.0.0.1:3171 && break; sleep 1; done
+  for round in WITHOUT WITH; do
+    if [ $round = WITH ]; then cp proof/analytics.tsx admin/components/; cp proof/team-members.tsx console/components/team/; sleep 5; fi
+    (cd admin && rm -rf .next && bun run build) >/tmp/ci-output/build.log 2>&1 || tail -n 60 /tmp/ci-output/build.log
+    for _ in 1 2 3; do
+      step "$round the fix: web-loading"; ONLY='^analytics$' node tools/ci/web-loading.mjs admin /tmp/ci-output/loading; echo "exit $?"
+    done
+    step "$round the fix: check-admin"; (cd admin && timeout 900 node tools/check-admin.mjs); echo "exit $?"
+    step "$round the fix: invitations"; (cd console && ORIGIN=http://127.0.0.1:3171 timeout 600 node tools/check-narrow.mjs); echo "exit $?"
+  done
+  failed=1 # so that circle-log.sh prints it
 }
 
 in_shard() { [ -z "$SHARD" ] || [ "$SHARD" = "$1" ]; }

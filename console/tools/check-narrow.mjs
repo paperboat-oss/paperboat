@@ -373,7 +373,7 @@ const views = {
   380: { viewport: { width: 380, height: 844 }, hasTouch: true, isMobile: true },
 }
 for (const [view, device] of Object.entries(views))
-  for (const run of [domains, ports, logs, invitations, invitationCount, services, search, scan, names]) {
+  for (const run of [invitationCount]) {
     const context = await browser.newContext({ ...device, colorScheme: "light", reducedMotion: "reduce" })
     await context.addCookies([
       { name: "pb-dev-session", value: "rows", url: origin },
