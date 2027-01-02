@@ -252,6 +252,15 @@ func TestInspectorAuthorizationPostgres(t *testing.T) {
 			t.Fatalf("team credential used with a token of %q = %v", pin, err)
 		}
 	}
+	// An invitation moves only the team's number: the open inspector goes on.
+	exec(`UPDATE paperboat.teams SET generation=generation+1 WHERE team_id=$1`, team)
+	if _, err := authorize(owner, mateTunnel.Token, "tunnel", tunnel, route, "inspect"); err != nil {
+		t.Errorf("machine's check after an invitation: %v", err)
+	}
+	if _, err := svc.Renew(ctx, mate, mateTunnel.CredentialID, time.Minute); err != nil {
+		t.Errorf("console's inspector after an invitation: %v", err)
+	}
+
 	// Who holds it through a team needs that team's SSO sign-in, for a new one and to keep one open.
 	exec(`UPDATE paperboat.teams SET sso_required=true,sso_session_seconds=3600 WHERE team_id=$1`, team)
 	_, issued := issue(mate, "tunnel", tunnel, route, "inspect")

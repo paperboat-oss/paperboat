@@ -77,6 +77,25 @@ func TestInspectorRemoteAccessPostgres(t *testing.T) {
 	if err = database.SQL().QueryRowContext(ctx, `SELECT count(*) FROM paperboat.inspector_native_admissions WHERE credential_id=$1`, grant.CredentialID).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("inspector network admission count=%d err=%v", count, err)
 	}
+	// The path between the two computers stays with an invitation and goes with what stops the whole team.
+	for _, change := range []struct {
+		name, do, undo string
+		want           int
+	}{
+		{"an invitation", `UPDATE paperboat.teams SET generation=generation+1 WHERE team_id=$1`, "", 1},
+		{"a suspension", `UPDATE paperboat.teams SET suspended=true,suspended_at=now(),suspended_by=owner_account WHERE team_id=$1`,
+			`UPDATE paperboat.teams SET suspended=false,suspended_at=NULL,suspended_by=NULL WHERE team_id=$1`, 0},
+		{"a company sign-in that is due", `UPDATE paperboat.teams SET sso_required=true,sso_session_seconds=3600 WHERE team_id=$1`, `UPDATE paperboat.teams SET sso_required=false WHERE team_id=$1`, 0},
+		{"the end of the plan", `UPDATE paperboat.billing_workspaces SET state='canceled' WHERE team_id=$1`, `UPDATE paperboat.billing_workspaces SET state='active' WHERE team_id=$1`, 0},
+	} {
+		exec(change.do, "team_ih_"+suffix)
+		if err = database.SQL().QueryRowContext(ctx, `SELECT count(*) FROM paperboat.inspector_native_admissions WHERE credential_id=$1`, grant.CredentialID).Scan(&count); err != nil || count != change.want {
+			t.Errorf("network admissions after %s: %d, %v; want %d", change.name, count, err, change.want)
+		}
+		if change.undo != "" {
+			exec(change.undo, "team_ih_"+suffix)
+		}
+	}
 	if err = database.SQL().QueryRowContext(ctx, `SELECT count(*) FROM paperboat.user_machine_access_sessions WHERE cli_client_session_id=$1`, cli).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("unexpected machine access count=%d err=%v", count, err)
 	}

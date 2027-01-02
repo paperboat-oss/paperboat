@@ -385,7 +385,7 @@ func (s *Service) Authorize(ctx context.Context, in AuthorizeRequest) (Decision,
 			if e != nil {
 				return e
 			}
-			if d.TeamGeneration != uint64(orZero(tg)) || d.MembershipGeneration != uint64(orZero(mg)) || d.BindingGeneration != uint64(orZero(bg)) || d.GrantGeneration != uint64(orZero(gg)) {
+			if d.MembershipGeneration != uint64(orZero(mg)) || d.BindingGeneration != uint64(orZero(bg)) || d.GrantGeneration != uint64(orZero(gg)) {
 				return ErrNotAuthorized
 			}
 			a.team = *team
@@ -506,7 +506,7 @@ func (s *Service) ResolveBrowserCredential(ctx context.Context, account, credent
 			if e != nil {
 				return e
 			}
-			if d.TeamGeneration != uint64(orZero(tg)) || d.MembershipGeneration != uint64(orZero(mg)) || d.BindingGeneration != uint64(orZero(bg)) || d.GrantGeneration != uint64(orZero(gg)) {
+			if d.MembershipGeneration != uint64(orZero(mg)) || d.BindingGeneration != uint64(orZero(bg)) || d.GrantGeneration != uint64(orZero(gg)) {
 				return ErrNotAuthorized
 			}
 		} else if _, e := resolvePrincipal(ctx, tx, a, account, action); e != nil {

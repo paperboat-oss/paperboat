@@ -1372,6 +1372,21 @@ BEGIN
 END
 $$;
 
+CREATE FUNCTION paperboat.team_paid_entitled(team text) RETURNS boolean
+    LANGUAGE plpgsql STABLE
+    SET search_path TO 'paperboat', 'pg_catalog'
+    SET plan_cache_mode TO 'force_generic_plan'
+    AS $$
+#variable_conflict use_column
+BEGIN
+ RETURN (SELECT EXISTS(SELECT 1 FROM billing_workspaces w JOIN teams t ON t.team_id=w.team_id
+ WHERE w.team_id=team AND w.user_id IS NULL AND NOT t.suspended AND t.deleted_at IS NULL
+ AND w.period_start<=now() AND now()<billing_workspace_paid_until(w))
+ OR EXISTS(SELECT 1 FROM installation_edition e JOIN teams t ON t.team_id=team
+ WHERE e.edition='core' AND NOT t.suspended AND t.deleted_at IS NULL));
+END
+$$;
+
 CREATE FUNCTION paperboat.team_role_allows(role text, permission text) RETURNS boolean
     LANGUAGE sql IMMUTABLE
     AS $$
