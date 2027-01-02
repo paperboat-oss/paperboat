@@ -290,7 +290,7 @@ func TestE2EBadNetwork(t *testing.T) {
 	t.Cleanup(func() { t.Logf("measured:\n%s", table.String()) })
 	run("nothing wrong", limits{goesOn: second, median: second, p99: second}, nil, 0, nil, 5*second)
 	for i := range 3 {
-		run(fmt.Sprintf("the relay is killed, %d", i+1), limits{goesOn: 60 * second}, func() error {
+		run(fmt.Sprintf("the relay is killed, %d", i+1), limits{goesOn: 5 * second}, func() error {
 			_, err := e.run(time.Minute, "pkill", "-9", "-f", filepath.Join(e.work, "bin", "paperboat-relay"))
 			return err
 		}, 0, nil, 75*second)

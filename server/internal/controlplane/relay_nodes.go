@@ -213,6 +213,9 @@ func (s *EdgeService) StartRelayNode(ctx context.Context, in relayNodeStart) (re
 		gen = max(gen, in.ExpectedGeneration)
 		expires := now.Add(relayRegistryLease)
 		_, err = tx.ExecContext(ctx, `UPDATE paperboat.control_tunnel_nodes SET node_generation=$5,process_epoch=$2,state=CASE WHEN state='draining' THEN 'draining' WHEN (state='offline' AND drain_deadline IS NOT NULL) THEN 'offline' ELSE 'registered' END,ready=false,capacity_used=0,capacity_observed_at=$3,last_heartbeat_at=$3,registry_expires_at=$4,drain_deadline=CASE WHEN state='draining' OR (state='offline' AND drain_deadline IS NOT NULL) THEN coalesce(drain_deadline,$3) END,updated_at=$3,version=version+1,observation=coalesce(observation,'{}'::jsonb)||$6::jsonb WHERE id=$1`, in.NodeID, in.ProcessEpoch, now, expires, gen+1, fragment)
+		if err == nil {
+			err = publishRelaysChanged(ctx, tx)
+		}
 		if err != nil {
 			return out, err
 		}
@@ -418,7 +421,7 @@ func (s *EdgeService) observeRelayNodeTx(ctx context.Context, in relayNodeObserv
 		return out, set, required, err
 	}
 	expires = now.Add(relayRegistryLease)
-	drainedState := state
+	previous := state
 	state = "registered"
 	if in.Ready {
 		state = "ready"
@@ -429,9 +432,12 @@ func (s *EdgeService) observeRelayNodeTx(ctx context.Context, in relayNodeObserv
 		state = "offline"
 	}
 	if operatorDraining {
-		state = drainedState // draining, or offline once the deadline passed
+		state = previous // draining, or offline once the deadline passed
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE paperboat.control_tunnel_nodes SET state=$4,ready=$5,capacity_used=$6,capacity_observed_at=$7,last_heartbeat_at=$7,registry_expires_at=$8,drain_deadline=CASE WHEN $10 THEN coalesce(drain_deadline,$7) ELSE NULL END,observation=(coalesce(observation,'{}'::jsonb)-'mesh')||$9::jsonb,updated_at=$7,capability_version=coalesce(nullif($11::integer,0),capability_version) WHERE id=$1 AND node_generation=$2 AND process_epoch=$3`, in.NodeID, in.Generation, in.ProcessEpoch, state, in.Ready && !in.Draining && !operatorDraining, in.CapacityUsed, now, expires, observation, operatorDraining, min(in.CapVersion, math.MaxInt32))
+	if err == nil && state != previous {
+		err = publishRelaysChanged(ctx, tx)
+	}
 	if err != nil {
 		return out, set, required, err
 	}
@@ -458,6 +464,13 @@ func (s *EdgeService) observeRelayNodeTx(ctx context.Context, in relayNodeObserv
 		return relayNodeLeaseDocument{}, set, required, err
 	}
 	return out, set, required, tx.Commit()
+}
+
+// publishRelaysChanged ends the relay lists the servers reuse for a few seconds (peersessions relayNodes): a machine whose relay restarted
+// asks for the new one at once, and a list from before would send it away again.
+func publishRelaysChanged(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `SELECT paperboat.publish_peer_policy(ARRAY['relays'])`)
+	return err
 }
 
 // countRelayObservation records how an observation carried its subjects. Metrics are best-effort: an observation

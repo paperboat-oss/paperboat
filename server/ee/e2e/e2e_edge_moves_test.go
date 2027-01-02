@@ -20,7 +20,8 @@ import (
 
 // TestE2EEdgeMoves runs a workspace's own edge and relay on a server of its own (a container) whose public IP address changes, as a
 // home connection's does. Nobody does anything: the name of its region leads to the new one, the machine behind the tunnel finds the edge again, a visitor
-// reaches the tunnel at the new address on the same port, and two machines with no direct path reach each other through the relay again.
+// reaches the tunnel at the new address on the same port, and two machines with no direct path reach each other through the relay again. It
+// changes once while the machines are at rest and once while commands between them go on.
 func TestE2EEdgeMoves(t *testing.T) {
 	const machine, other, own = "e2e-a", "e2e-b", "e2e-own-edge"
 	e := startE2E(t, []string{machine, other})
@@ -130,38 +131,45 @@ func TestE2EEdgeMoves(t *testing.T) {
 	})
 	e.step("a visitor reaches it", visit)
 
-	e.step("the server's IP address changes", func() error {
-		ip := net.ParseIP(address).To4()
-		if ip == nil {
-			return fmt.Errorf("the own server is at %s", address)
-		}
-		ip[2] = 200 // docker gives out a /16 from its start
-		_, err := e.docker(own, "bash", "-ec", `old=$(ip -4 -o address show dev eth0 | awk '{print $4}'); via=$(ip route show default | awk '{print $3}')
-ip address del "$old" dev eth0; ip address add "`+ip.String()+`/${old#*/}" dev eth0; ip route add default via "$via"`)
-		address = ip.String()
-		return err
-	})
-	e.step("the name leads to the new address, while commands go on", func() error {
-		moved := make(chan error, 1)
-		go func() { moved <- errors.Join(shown("home."+domain), leads(address)) }()
-		for {
-			select {
-			case err := <-moved:
-				return err
-			case <-time.After(time.Second):
-				_ = e.pbWant("relay-ok", machine, "exec", other, "--", "echo", "relay-ok") // one in the outage must not spoil those after it
+	// moves gives the server another address, and waits until all is as before; meanwhile goes on until the region's name leads there.
+	moves := func(how string, to byte, meanwhile func()) {
+		e.step("the server's IP address changes, "+how, func() error {
+			ip := net.ParseIP(address).To4()
+			if ip == nil {
+				return fmt.Errorf("the own server is at %s", address)
 			}
-		}
-	})
-	e.step("a visitor reaches the same port at the new address", visit)
-	e.step("the machines reach each other through the relay again", relayed)
-	e.step("the relay is dialed at its new address", func() error {
-		var at string
-		if err := database.SQL().QueryRowContext(t.Context(), `SELECT coalesce(host(n.public_ingress_ipv4),'') FROM paperboat.control_tunnel_nodes n JOIN paperboat.selfhost_installations i ON i.node_id=n.id
+			ip[2] = to // docker gives out a /16 from its start
+			_, err := e.docker(own, "bash", "-ec", `old=$(ip -4 -o address show dev eth0 | awk '{print $4}'); via=$(ip route show default | awk '{print $3}')
+ip address del "$old" dev eth0; ip address add "`+ip.String()+`/${old#*/}" dev eth0; ip route add default via "$via"`)
+			address = ip.String()
+			return err
+		})
+		e.step("the name leads to the new address", func() error {
+			moved := make(chan error, 1)
+			go func() { moved <- errors.Join(shown("home."+domain), leads(address)) }()
+			for {
+				select {
+				case err := <-moved:
+					return err
+				case <-time.After(time.Second):
+					meanwhile()
+				}
+			}
+		})
+		e.step("a visitor reaches the same port at the new address", visit)
+		e.step("the machines reach each other through the relay again", relayed)
+		e.step("the relay is dialed at its new address", func() error {
+			var at string
+			if err := database.SQL().QueryRowContext(t.Context(), `SELECT coalesce(host(n.public_ingress_ipv4),'') FROM paperboat.control_tunnel_nodes n JOIN paperboat.selfhost_installations i ON i.node_id=n.id
  WHERE i.capability='relay' AND i.scope_kind='account'`).Scan(&at); err != nil || at != address {
-			return fmt.Errorf("its relay is at %q (%v), want %s", at, err, address)
-		}
-		return nil
+				return fmt.Errorf("its relay is at %q (%v), want %s", at, err, address)
+			}
+			return nil
+		})
+	}
+	moves("while nobody uses the machines", 200, func() {})
+	moves("while commands go on", 201, func() { // one in the outage must not spoil those after it
+		_ = e.pbWant("relay-ok", machine, "exec", other, "--", "echo", "relay-ok")
 	})
 }
 
