@@ -1,6 +1,7 @@
 package tailnet
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -25,7 +26,7 @@ type persistedRelays struct {
 const maxPersistedRelaysBytes = 8 << 20
 
 func (a *Authority) saveRelays(candidateSet string, grants []string) {
-	data, err := json.Marshal(persistedRelays{CandidateSet: candidateSet, RelayGrants: grants, Home: a.savedHome})
+	data, err := json.Marshal(persistedRelays{CandidateSet: candidateSet, RelayGrants: grants, Home: cmp.Or(a.newWorkersHome(), a.savedHome)})
 	digest := sha256.Sum256(data)
 	if err == nil && digest == a.savedRelays {
 		return
@@ -66,6 +67,20 @@ func (a *Authority) saveHome(home string) {
 		return
 	}
 	a.saveRelays(saved.CandidateSet, saved.RelayGrants)
+}
+
+// newWorkersHome is, for the worker an update has replaced, the home relay the new one saved last; empty otherwise. A machine has one
+// home: peers look for the new worker there, and a renewal that named none would clear it.
+func (a *Authority) newWorkersHome() string {
+	if !a.replaced() {
+		return ""
+	}
+	data, err := a.options.Store.LoadPeerNetworkRelays(a.options.Issuer, a.options.Self.AccountID, a.options.Self.EndpointID, maxPersistedRelaysBytes)
+	var saved persistedRelays
+	if err != nil || data == nil || json.Unmarshal(data, &saved) != nil {
+		return ""
+	}
+	return saved.Home
 }
 
 // restoreRelays applies the persisted relay state to the configuration Restore just installed. A failure leaves only
