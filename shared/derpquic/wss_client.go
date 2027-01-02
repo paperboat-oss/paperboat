@@ -34,6 +34,17 @@ const (
 	tunnelTimeout  = 10 * time.Second // the carrier tunnel's attempt after a failed direct dial (carriertunnel's own dial bound)
 )
 
+// A WebSocket whose other end is gone without a word stays open until the system gives up on it, after about 15 minutes. It is ended
+// after silentPings pings in a row, each given silentPingWait or more, with nothing at all heard in between. That is over 12 s: a line
+// that is only slow or busy brings an answer, late or not, or what a peer sends, which is at least a WireGuard keepalive every 10 s. It
+// is counted in pings and not by the clock, so that the time a computer sleeps is one ping at most.
+const (
+	silentPings    = 3
+	silentPingWait = 4 * time.Second
+	// roomWait is how long a write takes only when it waited for room in a full send buffer. The other end's receipts make that room.
+	roomWait = 100 * time.Millisecond
+)
+
 type WSSClientConfig struct {
 	URL             string
 	DialAddress     string // host:port a direct connection to URL's host dials instead (its verified address); "" looks it up
@@ -86,6 +97,9 @@ type wssClientConn struct {
 	writeMu         sync.Mutex
 	pingMu          sync.Mutex
 	pings           map[[8]byte]chan struct{}
+	heard           atomic.Uint64 // grows with every sign of life from the other end
+	silentAt        uint64        // heard when unanswered was last zero; pingMu
+	unanswered      int           // pings in a row since then; pingMu
 	workers         sync.WaitGroup
 	errMu           sync.Mutex
 	err             error
@@ -392,10 +406,13 @@ func (cc *wssClientConn) frame(kind byte, b []byte) error {
 	}
 	cc.writeMu.Lock()
 	defer cc.writeMu.Unlock()
-	_ = cc.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	started := time.Now()
+	_ = cc.conn.SetWriteDeadline(started.Add(5 * time.Second))
 	err := writeFrame(cc.conn, kind, b)
 	if err != nil {
 		cc.cancel() // a failed or partial frame ends the stream; Connected must say so now
+	} else if time.Since(started) >= roomWait {
+		cc.heard.Add(1)
 	}
 	return classifyWSS(err)
 }
@@ -483,19 +500,41 @@ func (c *WSSClient) Ping(ctx context.Context) error {
 		return ErrOverload
 	}
 	cc.pings[id] = done
+	heard := cc.heard.Load()
+	if heard != cc.silentAt {
+		cc.silentAt, cc.unanswered = heard, 0
+	}
+	unanswered := cc.unanswered
 	cc.pingMu.Unlock()
 	defer func() { cc.pingMu.Lock(); delete(cc.pings, id); cc.pingMu.Unlock() }()
 	if e = cc.frame(framePing, id[:]); e != nil {
 		return e
 	}
+	sent := time.Now()
 	select {
 	case <-ctx.Done():
+		if time.Since(sent) >= silentPingWait && cc.silent(heard, unanswered) {
+			diagnosticlog.TryInfo("relay connection ended: no answer", "relay", c.config.URL)
+			cc.cancel() // the reader and the next use dial again
+		}
 		return ctx.Err()
 	case <-cc.ctx.Done():
 		return classifyWSS(context.Cause(cc.ctx))
 	case <-done:
 		return nil
 	}
+}
+
+// silent counts a ping without an answer, sent when heard and unanswered were these, and reports whether the other end is gone. Pings
+// that ran side by side count once.
+func (cc *wssClientConn) silent(heard uint64, unanswered int) bool {
+	cc.pingMu.Lock()
+	defer cc.pingMu.Unlock()
+	if cc.heard.Load() != heard || cc.silentAt != heard || cc.unanswered != unanswered {
+		return false
+	}
+	cc.unanswered++
+	return cc.unanswered >= silentPings
 }
 func (c *WSSClient) read(cc *wssClientConn) {
 	defer safego.Report()
@@ -508,6 +547,7 @@ func (c *WSSClient) read(cc *wssClientConn) {
 			final = e
 			return
 		}
+		cc.heard.Add(1)
 		switch kind {
 		case frameControl, framePacket:
 			p, e := decodeControl(b)
