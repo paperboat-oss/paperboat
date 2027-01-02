@@ -199,6 +199,7 @@ github.com/paperboat-oss/paperboat/cli/internal/windowssecurity
 github.com/paperboat-oss/paperboat/cli/internal/winpipe
 github.com/paperboat-oss/paperboat/cli/internal/workspacepref
 github.com/paperboat-oss/paperboat/cli/internal/zipfolder
+github.com/paperboat-oss/paperboat/cli/tools/appcore-phone
 github.com/paperboat-oss/paperboat/cli/tools/metric-schema
 github.com/paperboat-oss/paperboat/cli/tools/mkwinres
 github.com/paperboat-oss/paperboat/cli/tools/net-blip-refusal
