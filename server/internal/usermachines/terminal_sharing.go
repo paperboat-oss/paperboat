@@ -394,8 +394,8 @@ func (s *Service) observeTerminalState(ctx context.Context, item SharedTerminalS
 		return item, nil
 	}
 	var closedAt sql.NullTime
-	// A session that was presumed gone when the host was asked ($5), and that the host has not ended since, runs again.
-	err = s.db.SQL().QueryRowContext(ctx, `UPDATE user_machine_terminal_sessions SET runtime_state=$2,runtime_generation=`+terminalSnapshotGenerationSQL+`,closed_at=CASE WHEN $2 IN ('closed','exited','deleted') THEN coalesce(closed_at,now()) ELSE NULL END,closed_reason=`+terminalSnapshotClosedReasonSQL+`,last_runtime_sync_at=now(),last_runtime_sequence=$4,updated_at=now() WHERE id=$1 AND (runtime_state=$5 AND `+terminalPresumedGoneSQL+` OR `+terminalNotEndedMeanwhileSQL+`) RETURNING closed_at,desired_state,coalesce(closed_reason,'')`, item.ID, snap.State, int64(min(snap.Generation, math.MaxInt64)), int64(snap.LatestSequence), item.RuntimeState).Scan(&closedAt, &item.DesiredState, &item.ClosedReason)
+	// A session that was closed already when the host was asked ($5) was only presumed gone: the host's answer stands.
+	err = s.db.SQL().QueryRowContext(ctx, `UPDATE user_machine_terminal_sessions SET runtime_state=$2,runtime_generation=`+terminalSnapshotGenerationSQL+`,closed_at=CASE WHEN $2 IN ('closed','exited','deleted') THEN coalesce(closed_at,now()) ELSE NULL END,closed_reason=`+terminalSnapshotClosedReasonSQL+`,last_runtime_sync_at=now(),last_runtime_sequence=$4,updated_at=now() WHERE id=$1 AND (runtime_state=$5 OR `+terminalNotEndedMeanwhileSQL+`) RETURNING closed_at,desired_state,coalesce(closed_reason,'')`, item.ID, snap.State, int64(min(snap.Generation, math.MaxInt64)), int64(snap.LatestSequence), item.RuntimeState).Scan(&closedAt, &item.DesiredState, &item.ClosedReason)
 	if errors.Is(err, sql.ErrNoRows) { // it ended while the host was asked: the end stands
 		err = s.db.SQL().QueryRowContext(ctx, `SELECT runtime_state,coalesce(runtime_generation,0),closed_at,desired_state,coalesce(closed_reason,'') FROM user_machine_terminal_sessions WHERE id=$1`, item.ID).Scan(&snap.State, &snap.Generation, &closedAt, &item.DesiredState, &item.ClosedReason)
 	}
