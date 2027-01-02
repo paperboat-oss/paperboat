@@ -73,7 +73,7 @@ func restoreCommand(ctx context.Context, o restoreOptions, out io.Writer) error 
 	if err != nil {
 		return usage(err.Error())
 	}
-	if os.Geteuid() != 0 {
+	if !isRoot() {
 		return elevatedHere(ctx, out)
 	}
 	if err := servicePackageReady(filepath.Join(defaultBinaries, "pbh")); err != nil {
