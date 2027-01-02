@@ -243,8 +243,8 @@ func (a *Authority) inForce(generation uint64) bool {
 	return a.current != nil && a.current.Generation == generation
 }
 
-// catchUpTimeout bounds how long CatchUp holds a stream for Paperboat's answer.
-const catchUpTimeout = 2 * time.Second
+// CatchUpTimeout bounds how long CatchUp holds a stream for Paperboat's answer.
+const CatchUpTimeout = 2 * time.Second
 
 // CatchUp renews before a stream is dialed or admitted when the configuration held here may miss a revocation: the
 // server announced a change that is not applied yet (Run spaces and spreads those renewals over up to ~2.5 s), or
@@ -264,7 +264,7 @@ func (a *Authority) CatchUp(ctx context.Context, client NetworkAPI, hearing bool
 		return
 	}
 	// Not the stream's own cancellation: a caller that gives up must not make Paperboat look unreachable.
-	request, cancel := context.WithTimeout(context.WithoutCancel(ctx), catchUpTimeout)
+	request, cancel := context.WithTimeout(context.WithoutCancel(ctx), CatchUpTimeout)
 	defer cancel()
 	if err := a.refresh(request, client, since); err != nil {
 		diagnosticlog.TryWarn("peer network was not brought up to date before a stream", "error", err)
