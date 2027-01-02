@@ -203,6 +203,22 @@ func TestBrowserViewerPolicyPostgres(t *testing.T) {
 	if _, err = svc.Authorize(ctx, AuthorizeRequest{Token: reboundTeamToken, Host: host, ResourceKind: "tunnel", ResourceID: tunnel, RouteID: routeA}); err != nil {
 		t.Fatalf("rebound team member could not establish a fresh browser session: %v", err)
 	}
+	// An invitation moves only the team's number: who is in stays in, and who is signing in gets in.
+	begin, err := svc.Begin(ctx, BeginRequest{Host: host, ReturnPath: "/a/page"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signingIn, err := svc.Issue(ctx, IssueRequest{TransactionID: begin.TransactionID, Principal: auth.Session{ID: sessionIDs[teamViewer], UserID: teamViewer}})
+	if err != nil || signingIn.Denied {
+		t.Fatalf("sign in: %+v, %v", signingIn, err)
+	}
+	exec(`UPDATE paperboat.teams SET generation=generation+1 WHERE team_id=$1`, team)
+	if _, err = svc.Authorize(ctx, AuthorizeRequest{Token: reboundTeamToken, Host: host, ResourceKind: "tunnel", ResourceID: tunnel, RouteID: routeA}); err != nil {
+		t.Errorf("team member after an invitation: %v", err)
+	}
+	if _, err = svc.Redeem(ctx, RedeemRequest{TransactionID: begin.TransactionID, State: begin.State, Handoff: signingIn.Handoff, Host: host, Origin: begin.LoginOrigin}); err != nil {
+		t.Errorf("sign-in during an invitation: %v", err)
+	}
 	exec(`UPDATE paperboat.teams SET suspended=true,suspended_at=$2,suspended_by=$3,generation=generation+1 WHERE team_id=$1`, team, now, owner)
 	if _, err = svc.Authorize(ctx, AuthorizeRequest{Token: reboundTeamToken, Host: host, ResourceKind: "tunnel", ResourceID: tunnel, RouteID: routeA}); !errors.Is(err, ErrNotAuthorized) {
 		t.Fatalf("suspended team retained browser access: %v", err)

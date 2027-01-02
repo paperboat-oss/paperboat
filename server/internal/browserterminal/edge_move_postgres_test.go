@@ -56,6 +56,7 @@ func TestHeldBrowserTerminalEndsWhenItsOwnerLeavesTheTeamPostgres(t *testing.T) 
 		exec(`UPDATE user_machines SET owner_team_id=$2 WHERE id=$1`, machine, team)
 		exec(`INSERT INTO team_resource_bindings(team_id,resource_kind,resource_id,owner_account,active,generation) VALUES($1,'machine',$2,$3,true,1)`, team, machine, account)
 		teamstest.SetMachineAccess(t, database, team, machine, "", "terminal")
+		exec(`UPDATE terminal_browser_access_policies SET audience='team',team_id=$1 WHERE terminal_session_id IN (SELECT id FROM user_machine_terminal_sessions WHERE user_machine_id=$2)`, team, machine)
 		t.Cleanup(func() {
 			for _, query := range []string{`UPDATE user_machines SET owner_team_id=NULL WHERE owner_team_id=$1`, `DELETE FROM team_resource_bindings WHERE team_id=$1`, `DELETE FROM billing_workspaces WHERE team_id=$1`, `DELETE FROM team_members WHERE team_id=$1`, `DELETE FROM teams WHERE team_id=$1`} {
 				_, _ = database.SQL().ExecContext(context.Background(), query, team)
@@ -183,7 +184,7 @@ VALUES($1,'default','1.0',$2,'ready',true,now(),$3,$3,ARRAY['edge']::text[],ARRA
 
 	authorizer := hostSnapshotAuthorizer{MachineAuthorizer{Service: usermachines.New(database, nil, usermachines.Policy{}, nil)}}
 	decision, err := authorizer.ResolveRole(ctx, account, session)
-	if err != nil || decision.EdgeNodeID != held || decision.HostWSSURL == "" {
+	if err != nil || decision.EdgeNodeID != held || decision.HostWSSURL == "" || setup != nil && decision.TeamGeneration == 0 {
 		t.Fatalf("owner decision before the update = %+v, %v; want the route's edge %s", decision, err, held)
 	}
 	signer, err := mint.NewEphemeral(time.Minute)
@@ -192,6 +193,9 @@ VALUES($1,'default','1.0',$2,'ready',true,now(),$3,$3,ARRAY['edge']::text[],ARRA
 	}
 	ticket := Ticket{UserID: account, BrowserSessionID: "ses_edge_move", TerminalSessionID: session, Origin: "https://dashboard.example.test", Role: decision.Role, PolicyGeneration: decision.PolicyGeneration, TeamGeneration: decision.TeamGeneration, MembershipGeneration: decision.MembershipGeneration, BindingGeneration: decision.BindingGeneration, BrowserPublicKeySHA256: testBrowserKeyDigest}
 	tickets := &edgeTestTickets{active: true, ticket: ticket, value: "edge-move-ticket"}
+	// An invitation moves the number of the account's team and nothing else: the ticket is still good, and later the open terminal stays.
+	invite := func() { exec(`UPDATE teams SET generation=generation+1 WHERE owner_account=$1`, account) }
+	invite()
 	gateway := &Gateway{Tickets: tickets, Authorizer: authorizer, Signer: signer, Issuer: "https://api.example.test", AllowedOrigins: []string{ticket.Origin}, HoldsCarrier: CarrierHolder{DB: database}.Holds}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gateway.ServeEdgeControl(w, r, held, epochs[held])
@@ -222,6 +226,9 @@ VALUES($1,'default','1.0',$2,'ready',true,now(),$3,$3,ARRAY['edge']::text[],ARRA
 		}
 	}
 	heartbeat("attached")
+	invite()
+	heartbeat("the team invited somebody (1st recheck)")
+	heartbeat("the team invited somebody (2nd recheck)")
 
 	// pb update: the next worker generation registers and attaches new carriers on both edges; only the other
 	// edge has observed its carrier when the worker attaches again, so that edge becomes the route's active one.

@@ -2,9 +2,11 @@ package machineservices_test
 
 import (
 	"database/sql"
+	"errors"
 	"testing"
 	"time"
 
+	"github.com/paperboat-oss/paperboat/server/internal/nativeprivateaccess"
 	wire "github.com/paperboat-oss/paperboat/shared/machineservices"
 )
 
@@ -118,6 +120,49 @@ func TestAMovedServiceEndsItsSessionsOnPostgres(t *testing.T) {
 	}
 	if state("byhand") != "revoked" {
 		t.Fatalf("moved by hand: %s", state("byhand"))
+	}
+}
+
+// A device that a rule denies moves inside a published network to an address somebody is connected to. The machine asks for that exact
+// address at least every 10 seconds (machineServiceGrantFreshness), and the next answer ends the connection, whatever the session says.
+func TestADeniedDeviceThatMovesEndsTheConnectionToItsNewAddressPostgres(t *testing.T) {
+	f := newServicesFixture(t)
+	camera := f.mustPublish(wire.ServicePublish{Kind: wire.KindHost, Name: "camera", Target: "10.0.0.5", MachineID: f.machine})
+	lab := f.mustPublish(wire.ServicePublish{Kind: wire.KindSubnet, Name: "lab", Target: "10.0.0.0/24", MachineID: f.machine})
+	f.sight("10.0.0.5", cardA, "10.0.0.7", cardB)
+	f.exec(`INSERT INTO paperboat.cli_client_sessions(id,user_id,client_id,client_label,device_type,os,scopes,state,created_at,approved_at) VALUES($1,$1,$1,'lan','desktop','linux',ARRAY['machines:connect'],'active',now(),now())`, f.owner)
+	f.exec(`INSERT INTO paperboat.workspace_policies(owner_account,version,source,digest) VALUES($1,1,'{}','sha256:x')`, f.owner)
+	f.exec(`INSERT INTO paperboat.workspace_policy_rules(policy_id,rule,deny,subject_kind,subject_id,target_kind,target_id,action,ports,service_machine,service_kind,service_target)
+ SELECT p.id,0,true,'all','','service',n.id,'private_access',int4range(22,23),n.machine_id,n.kind,n.target FROM paperboat.workspace_policies p,paperboat.machine_port_names n WHERE p.owner_account=$1 AND n.id=$2`, f.owner, camera.ID)
+	resolver, e := nativeprivateaccess.NewSQLResolver(f.store)
+	if e != nil {
+		t.Fatal(e)
+	}
+	connect := func(address string) (nativeprivateaccess.Request, nativeprivateaccess.Target) {
+		t.Helper()
+		in := nativeprivateaccess.Request{AccountID: f.owner, UserID: f.owner, CLIClientSessionID: f.owner, OperationID: "moves", ResourceKind: "machine_lan_service",
+			ResourceID: f.machine, RouteID: "tcp:22", Protocol: "tcp", ServiceID: lab.ID, TargetAddress: address}
+		target, e := resolver.ResolveNativePrivate(f.ctx, in)
+		if e != nil {
+			t.Fatalf("connect to %s: %v", address, e)
+		}
+		return in, target
+	}
+	asks := func(in nativeprivateaccess.Request, target nativeprivateaccess.Target) error {
+		_, e := resolver.MachineServiceCurrent(f.ctx, in, target.AccessSessionID, target)
+		return e
+	}
+	in, target := connect("10.0.0.66:22")
+	other, stays := connect("10.0.0.7:22")
+	if e := asks(in, target); e != nil {
+		t.Fatalf("before the camera moves: %v", e)
+	}
+	f.sight("10.0.0.66", cardA, "10.0.0.7", cardB)
+	if e := asks(in, target); !errors.Is(e, nativeprivateaccess.ErrDenied) {
+		t.Errorf("the address the camera moved to: %v, want denied", e)
+	}
+	if e := asks(other, stays); e != nil {
+		t.Errorf("another device of the network: %v", e)
 	}
 }
 
