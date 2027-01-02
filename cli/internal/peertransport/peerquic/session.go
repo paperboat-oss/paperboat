@@ -328,7 +328,28 @@ type ptoTrace struct {
 	total       atomic.Uint32
 	confirmed   chan struct{} // closed once the server has proved it finished the handshake
 	confirmOnce sync.Once
+	heardAt     atomic.Int64 // when the peer's last packet came, in Unix nanoseconds: a computer's sleep counts
+	heldBack    atomic.Bool  // see HeldBack
 }
+
+// longSilence is well past the peer's keepalives (every 3 s), a few of them lost included.
+const longSilence = 8 * time.Second
+
+// hear takes note of a packet from the peer; data says it carried some of a stream or a datagram.
+func (t *ptoTrace) hear(now time.Time, data bool) {
+	last := t.heardAt.Swap(now.UnixNano())
+	switch {
+	case data:
+		t.heldBack.Store(false)
+	case last != 0 && now.UnixNano()-last > int64(longSilence):
+		t.heldBack.Store(true)
+	}
+}
+
+// HeldBack reports that the peer of a dialed connection is heard again after a long silence and no data came since. With
+// data under way when the network went, its QUIC sends acknowledgements but no data until its own next try, which it puts
+// off up to as long again as the silence (a minute at most); nothing sent to it makes that sooner.
+func (s *Session) HeldBack() bool { return s.pto != nil && s.pto.heldBack.Load() }
 
 func newPTOTrace() *ptoTrace {
 	return &ptoTrace{id: rand.Text(), confirmed: make(chan struct{})}

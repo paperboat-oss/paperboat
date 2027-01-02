@@ -26,6 +26,8 @@ type silentMachine struct {
 	flows      atomic.Int32
 	silent     atomic.Int32 // flows up to this ordinal are silent
 	unadmitted atomic.Bool  // streams opened now are read and never answered
+	talks      atomic.Bool  // the next stream is written to without end
+	lost       atomic.Int64 // when a silent flow last tried to send, in Unix nanoseconds
 }
 
 type silentPackets struct {
@@ -47,6 +49,7 @@ func (p silentPackets) ReadFrom(buffer []byte) (int, net.Addr, error) {
 
 func (p silentPackets) WriteTo(packet []byte, to net.Addr) (int, error) {
 	if p.muted() {
+		p.machine.lost.Store(time.Now().UnixNano())
 		return len(packet), nil
 	}
 	return p.PacketSocket.WriteTo(packet, to)
@@ -75,6 +78,16 @@ func (m *silentMachine) serve(t *testing.T, ctx context.Context, socket peerquic
 		}
 		if m.unadmitted.Load() {
 			go func() { _, _ = io.Copy(io.Discard, stream) }()
+			continue
+		}
+		if m.talks.CompareAndSwap(true, false) {
+			go func() {
+				for output := make([]byte, 8<<10); ; time.Sleep(5 * time.Millisecond) {
+					if _, err := stream.Write(output); err != nil {
+						return
+					}
+				}
+			}()
 			continue
 		}
 		go func() { _, _ = io.Copy(stream, stream) }()
@@ -252,4 +265,103 @@ func TestNativeOpensToAnOfflineMachineShareOneReplacementDial(t *testing.T) {
 		t.Fatalf("an open once the machine is back: %v", err)
 	}
 	_ = again.Close()
+}
+
+// loseNetwork cuts the machine off while it sends output and returns right after it tried to send in vain, at least
+// atLeast later: its next try is then that far away again. The stream the output is on ends with the test.
+func (m *silentMachine) loseNetwork(t *testing.T, ctx context.Context, atLeast time.Duration, open func(context.Context) (net.Conn, error)) {
+	t.Helper()
+	m.talks.Store(true)
+	running, err := open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = running.Close() })
+	go func() { _, _ = io.Copy(io.Discard, running) }()
+	time.Sleep(300 * time.Millisecond)
+	m.silent.Store(1 << 30)
+	gone := time.Now()
+	for m.lost.Load() < gone.Add(atLeast).UnixNano() {
+		if err := ctx.Err(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// reopen opens as a terminal does: again when the association it was on is replaced.
+func reopen(ctx context.Context, open func(context.Context) (net.Conn, error)) (net.Conn, error) {
+	for {
+		stream, err := open(ctx)
+		var lost *native.ReconnectRequiredError
+		if !errors.As(err, &lost) {
+			return stream, err
+		}
+	}
+}
+
+// After an outage the machine acknowledges what it gets but waits with its own data, up to as long again as the outage.
+func TestNativeOpenAfterAnOutageDoesNotWaitForTheMachinesNextTry(t *testing.T) {
+	ctx, machine, _, open := startSilentMachine(t)
+	machine.loseNetwork(t, ctx, 8500*time.Millisecond, open)
+	machine.silent.Store(0)
+	attempt, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	started := time.Now()
+	stream, err := reopen(attempt, open)
+	if err != nil {
+		t.Fatalf("no stream %s after the network was back: %v", time.Since(started), err)
+	}
+	defer stream.Close()
+	drainEcho(t, stream, "back")
+}
+
+// The same for opens under way when the network returns, one with its new connection half made, while another open gets
+// the machine to acknowledge something on the old one.
+func TestNativeOpensUnderWayWhenTheNetworkReturns(t *testing.T) {
+	ctx, machine, _, open := startSilentMachine(t)
+	machine.loseNetwork(t, ctx, 12*time.Second, open)
+	const back = 4600 * time.Millisecond
+	attempt, cancel := context.WithTimeout(ctx, back+6*time.Second)
+	defer cancel()
+	var opens sync.WaitGroup
+	for _, before := range []time.Duration{4500 * time.Millisecond, 2 * time.Second, 0} {
+		opens.Go(func() {
+			time.Sleep(back - before)
+			if before == 0 {
+				machine.silent.Store(0)
+			}
+			stream, err := reopen(attempt, open)
+			if err != nil {
+				t.Errorf("no stream for an open begun %s before the network was back: %v", before, err)
+				return
+			}
+			_ = stream.Close()
+		})
+	}
+	opens.Wait()
+}
+
+// A machine whose data arrives again after an outage is not stuck: an open it is slow to admit waits for it.
+func TestNativeSlowAdmissionAfterAnOutageKeepsTheAssociation(t *testing.T) {
+	ctx, machine, owner, open := startSilentMachine(t)
+	running, err := open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer running.Close()
+	drainEcho(t, running, "before")
+	machine.silent.Store(1)
+	time.Sleep(9 * time.Second)
+	machine.silent.Store(0)
+	drainEcho(t, running, "back")
+	machine.unadmitted.Store(true)
+	attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if _, err := open(attempt); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("the unanswered open ended with %v, want its own deadline", err)
+	}
+	if got := machine.flows.Load(); got != 1 || owner.OpenSessions() != 1 {
+		t.Fatalf("%d connections, %d held, want the one", got, owner.OpenSessions())
+	}
 }

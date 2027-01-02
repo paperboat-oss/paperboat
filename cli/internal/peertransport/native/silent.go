@@ -15,6 +15,9 @@ const (
 	// before another one is dialed beside it. A live machine acknowledges the stream's first packet within a round trip,
 	// however slow its admission is, and sends a keepalive every 3 s.
 	silentAfter = 4 * time.Second
+	// heldBackAfter is how long a stream waits once the machine is heard again after an outage while it holds its data back
+	// (peerquic HeldBack). One that can send answers within a round trip, before a new association, which takes several.
+	heldBackAfter = time.Second
 	// replacedCheck is how soon a waiting stream notices that another one replaced its silent association.
 	replacedCheck = 250 * time.Millisecond
 	// replaceDialBound is shorter than mesh heldContactWait (3 s): a dial that stays without any answer longer takes the
@@ -43,11 +46,11 @@ func (s *Session) untilSilent(ctx context.Context, connection net.Conn) (context
 // packets. A machine whose worker was killed says nothing, and every open would wait on that association until it
 // ended by itself, tens of seconds later. While nothing arrives it dials the machine again; when that gets
 // through, new callers get the new association and replaced is called. The old one keeps its streams and closes as
-// usual. Every packet from the machine starts the wait again.
+// usual. Every packet from the machine starts the wait again, unless the machine holds its data back after an outage.
 func (s *Session) replaceWhenSilent(ctx context.Context, before uint64, replaced func()) {
 	defer safego.Report()
-	heard := func() bool { return s.received() != before }
-	since := time.Now()
+	heard := func() bool { return s.received() != before && !s.quic.HeldBack() }
+	since, wait := time.Now(), silentAfter
 	tick := time.NewTicker(replacedCheck)
 	defer tick.Stop()
 	for {
@@ -59,10 +62,13 @@ func (s *Session) replaceWhenSilent(ctx context.Context, before uint64, replaced
 		case <-tick.C:
 		}
 		if heard() {
-			before, since = s.received(), time.Now()
+			before, since, wait = s.received(), time.Now(), silentAfter
 			continue
 		}
-		if time.Since(since) < silentAfter && s.owner.hands(s.base) {
+		if wait == silentAfter && s.received() != before {
+			since, wait = time.Now(), heldBackAfter
+		}
+		if time.Since(since) < wait && s.owner.hands(s.base) {
 			continue
 		}
 		if s.owner.replaceShared(ctx, s.base, heard) {

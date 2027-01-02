@@ -1,6 +1,8 @@
 package peerquic
 
 import (
+	"time"
+
 	"github.com/paperboat-oss/paperboat/cli/internal/diagnostics"
 	"github.com/paperboat-oss/paperboat/shared/diagnosticlog"
 	"github.com/quic-go/quic-go/qlog"
@@ -119,13 +121,15 @@ func (r *ptoRecorder) recordPacket(direction string, header qlog.PacketHeader, f
 	if diagnostics.TerminalHopsEnabled() {
 		r.recordStreamFrames(direction, header, frames, checksum)
 	}
-	closeFrame := false
+	closeFrame, data := false, false
 	for _, frame := range frames {
 		// Either frame proves the server finished the handshake (RFC 9001 section 4.1.2): HANDSHAKE_DONE, or an
 		// ACK of a 1-RTT packet, which a server cannot process before then. Only a dialer waits on it.
 		switch frame.Frame.(type) {
 		case *qlog.ConnectionCloseFrame:
 			closeFrame = true
+		case *qlog.StreamFrame, *qlog.DatagramFrame:
+			data = true
 		case *qlog.HandshakeDoneFrame:
 			r.confirm(direction)
 		case *qlog.AckFrame:
@@ -133,6 +137,9 @@ func (r *ptoRecorder) recordPacket(direction string, header qlog.PacketHeader, f
 				r.confirm(direction)
 			}
 		}
+	}
+	if direction == "received" {
+		r.hear(time.Now(), data)
 	}
 	// Application packet contents and per-keystroke traffic are never recorded.
 	if !closeFrame && header.PacketType != qlog.PacketTypeInitial && header.PacketType != qlog.PacketTypeHandshake {
