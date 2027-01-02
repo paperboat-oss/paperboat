@@ -763,3 +763,92 @@ func TestPacketsFollowAProcessThatLeftThisRelay(t *testing.T) {
 	receive(t, ca, kb, payloadOf(202))
 	deliverEventually(t, ca, kb, here, ka, payloadOf(203))
 }
+
+// A process loses its relay and connects to another one while that one's link is down. The snapshot of the new link says when: packets
+// follow it. A relay linked anew that still holds an older connection of the process does not get them back.
+func TestPacketsFollowAProcessThatMovedWhileItsNewRelayWasNotLinked(t *testing.T) {
+	k, p := randomPublic(), process(1, 1)
+	for name, movedTo := range map[string]bool{"it moved to the relay that is linked anew": true, "it moved away from that relay": false} {
+		t.Run(name, func(t *testing.T) {
+			relay := func() (*Server, *Mesh) {
+				m, err := NewMesh(MeshConfig{Cert: certificate(t)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				s, err := NewServer(newFixture(t).verifier)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := s.SetMesh(m); err != nil {
+					t.Fatal(err)
+				}
+				return s, m
+			}
+			near, nearMesh := relay()
+			anew, anewMesh := relay()
+			peer := nodemesh.Peer{NodeID: "relay-near", Region: "test", Host: "127.0.0.1", Port: 1, SPKISHA256: nodemesh.SPKIPin(certificate(t).Leaf)}
+			if err := anewMesh.SetPeers([]nodemesh.Peer{peer}); err != nil {
+				t.Fatal(err)
+			}
+			sender := &peerConn{key: randomPublic()}
+			near.peers[sender.key] = sender
+			b, d := &meshLink{m: nearMesh, out: newSendQueue()}, &meshLink{m: nearMesh, out: newSendQueue()}
+			onB := func() {
+				if err := nearMesh.handle(b, meshFrame{Kind: meshPresent, Keys: []string{presenceName(k, p)}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			onD := func() {
+				anew.mu.Lock()
+				defer anew.mu.Unlock()
+				anew.registerLocked(k, &peerConn{key: k, process: p})
+			}
+			first, last, want := onB, onD, d
+			if !movedTo {
+				first, last, want = onD, onB, b
+			}
+			first()
+			time.Sleep(50 * time.Millisecond)
+			last()
+			time.Sleep(50 * time.Millisecond)
+
+			link := &meshLink{m: anewMesh, peer: peer, ctrl: make(chan meshFrame, meshControlDepth), out: newSendQueue()}
+			if !anewMesh.register(link) {
+				t.Fatal("the link was refused")
+			}
+			if err := nearMesh.handle(d, <-link.ctrl); err != nil {
+				t.Fatal(err)
+			}
+			for _, named := range []Process{p, NewestProcess} {
+				near.mu.Lock()
+				sent := near.forwardLocked(sender, k, packet{peer: k, process: named, data: []byte("x")})
+				near.mu.Unlock()
+				_, onWant := want.out.pop()
+				if !sent || !onWant {
+					t.Fatalf("a packet for %x did not go to the relay the process connected to last", named)
+				}
+			}
+		})
+	}
+}
+
+// The same when the relay that lost the process is the sender's own.
+func TestPacketsFollowAProcessThatLeftThisRelayBeforeTheLink(t *testing.T) {
+	a, b := meshPair(t, false)
+	ka, kb := key.NewNode().Public(), key.NewNode().Public()
+	certA, certB := certificate(t), certificate(t)
+	ga, gbA, gbB := a.f.grant(ka, certA, "a"), a.f.grant(kb, certB, "b"), b.f.grant(kb, certB, "b")
+	pairScopes(&ga, &gbA)
+	gbB.Memberships = gbA.Memberships
+	to := process(1, 1)
+	ca := sender(a.f.client(a.addr, certA, ga), &to, make(chan Process, 1024))
+	connect(t, ca)
+	here := is(a.f.client(a.addr, certB, gbA), to)
+	connect(t, here)
+	deliverEventually(t, ca, kb, here, ka, payloadOf(200))
+	there := is(b.f.client(b.addr, certB, gbB), to) // the connection here is not ended, as when its network is gone
+	connect(t, there)
+	linkNodes(t, a, b)
+	eventually(t, func() bool { return a.mesh.holds(kb, to) })
+	deliverEventually(t, ca, kb, there, ka, payloadOf(201))
+}
