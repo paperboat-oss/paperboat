@@ -390,7 +390,6 @@ export function TerminalRoom({
   const attached = connection.details?.participants
   useNames(session, starting, guest, attached)
   const people = attached && peopleIn(attached, session)
-  const peopleLabel = people ? `People (${people.length})` : "People"
   // People opens by default once someone else is involved; a terminal of your own starts clean. On a phone it would
   // cover the terminal, so there it waits to be opened.
   const phone = useIsMobile()
@@ -493,7 +492,7 @@ export function TerminalRoom({
                     variant="ghost"
                     onClick={() => setPeopleOpen(!peopleOpen)}
                     aria-pressed={peopleOpen}
-                    aria-label={peopleLabel}
+                    aria-label={`People (${people?.length ?? 0})`}
                     className={cn(
                       "gap-1.5 border-0 px-1 text-sm font-normal hover:bg-accent active:not-aria-[haspopup]:translate-y-0 sm:pr-2.5 dark:hover:bg-accent",
                       peopleOpen && "bg-accent",
@@ -515,10 +514,7 @@ export function TerminalRoom({
                         <UsersIcon className="size-4" />
                       </span>
                     )}
-                    {/* Unknown until the machine says who is there: only its place. */}
-                    <span className={cn("text-muted-foreground tabular-nums", !people && "invisible")}>
-                      {people?.length ?? 0}
-                    </span>
+                    <span className="text-muted-foreground tabular-nums">{people?.length ?? 0}</span>
                   </Button>
                 </>
               )}
@@ -532,7 +528,7 @@ export function TerminalRoom({
               tools={[recordTool, searchTool, uploadTool]}
               people={
                 !over && {
-                  label: peopleLabel,
+                  label: `People (${people?.length ?? 0})`,
                   icon: <UsersIcon />,
                   onClick: () => setPeopleOpen(!peopleOpen),
                 }

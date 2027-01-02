@@ -32,7 +32,7 @@ const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 let pages;
 let prepare = async () => {};
 /** The same for every try, and different between the reads of one page. */
-const delayOf = (path) => [400, 650, 900][[...path.split("?")[0]].reduce((sum, c) => sum + c.charCodeAt(0), 0) % 3];
+const delayOf = (path) => /analytics\/site/.test(path) ? 400 : /analytics\/console/.test(path) ? 900 : [400, 650, 900][[...path.split("?")[0]].reduce((sum, c) => sum + c.charCodeAt(0), 0) % 3];
 
 if (app === "admin") {
   const { pages: all, fixture } = await import("../../admin/tools/shots.mjs");

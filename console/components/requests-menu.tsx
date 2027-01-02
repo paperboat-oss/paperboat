@@ -46,17 +46,11 @@ import { useShellState } from "@/lib/use-shell-state"
 export function RequestsMenu() {
   const files = useApiQuery(waitingFilesQuery(1))
   const invitations = useApiQuery(waitingInvitationsQuery(1))
-  const workspaces = useApiQuery(workspacesQuery)
-  const teams = workspaces.data?.filter(answersMachines) ?? []
+  const teams = useApiQuery(workspacesQuery).data?.filter(answersMachines) ?? []
   const summaries = useQueries({ queries: teams.map((team) => teamRequestsQuery(team.id)) })
   const machines = machineRequestsOf(summaries.map((summary) => summary.data))
-  const configSyncRead = useApiQuery(waitingConfigSyncQuery)
-  const configSync = configSyncRead.data?.items ?? []
-  const announcementsRead = useApiQuery(announcementsQuery)
-  const announcements = announcementsRead.data
-  const unknown = [files, invitations, workspaces, ...summaries, configSyncRead, announcementsRead].filter(
-    (read) => read.data === undefined,
-  )
+  const configSync = useApiQuery(waitingConfigSyncQuery).data?.items ?? []
+  const announcements = useApiQuery(announcementsQuery).data
   // Once per account: while the vault is open, in a browser that says it can, until it is answered in any browser.
   const [adding, setAdding] = useState(false)
   const support = usePasskeySupport()
@@ -83,13 +77,6 @@ export function RequestsMenu() {
           machines={machines}
           configSync={configSync}
           notices={announcements?.notices ?? []}
-          none={
-            unknown.some((read) => read.isPending)
-              ? "Loading…"
-              : unknown.length > 0
-                ? "Couldn’t load everything"
-                : "Nothing waiting"
-          }
           addPasskey={() => setAdding(true)}
         />
       </BellMenu>
@@ -103,15 +90,12 @@ function RequestList({
   machines,
   configSync,
   notices,
-  none,
   addPasskey,
 }: {
   counts: Record<RequestKind, number>
   machines: MachineRequest[]
   configSync: ConfigTeamSyncRequest[]
   notices: AnnouncementNotice[]
-  /** What stands there when no request is known. */
-  none: string
   addPasskey: () => void
 }) {
   // Read announcements stay listed: only the unread count is a number to answer.
@@ -122,7 +106,7 @@ function RequestList({
   const [asked, setPage] = useShellState("requests-menu.tsx:asked", 1)
   const kind = kinds.find((entry) => entry.id === chosen)?.id ?? kinds[0]?.id
   if (!kind) {
-    return <BellEmpty>{none}</BellEmpty>
+    return <BellEmpty>Nothing waiting</BellEmpty>
   }
   // Answering the last row of the last page leaves that page empty: show the one before it.
   const page = Math.min(asked, Math.max(1, Math.ceil(counts[kind] / requestsPageSize)))

@@ -160,11 +160,11 @@ function View({
   )
 }
 
-function Website({ d, product }: { d?: Site; product: ReturnType<typeof useApiQuery<Console>> }) {
+function Website({ d, product }: { d?: Site; product: { data?: Console; isPending: boolean } }) {
   const bars = useBars()
   // The steps after the first are the console's, which answers by itself.
   const funnel = product.data?.funnel
-  const steps = useCount("steps", funnel?.length, 3) > 0
+  const steps = useCount("steps", product.isPending ? undefined : (funnel?.length ?? 0), 3) > 0
   return (
     <>
       <Metrics
@@ -197,22 +197,16 @@ function Website({ d, product }: { d?: Site; product: ReturnType<typeof useApiQu
           },
         ]}
       />
-      {product.isError && !product.data ? (
-        <Panel title="From visit to first use">
-          <ErrorBlock what="the console’s numbers" error={product.error} retry={() => product.refetch()} />
-        </Panel>
-      ) : (
-        steps && (
-          <Steps
-            title="From visit to first use"
-            info="Everyone who signed up in this period, and how far they have come since, also after the period."
-            steps={[
-              { title: "Visited the website", count: d?.visitors.value },
-              ...(funnel?.map((s, index) => ({ title: funnelSteps[index] ?? s.step, count: s.count })) ??
-                funnelSteps.map((title) => ({ title }))),
-            ]}
-          />
-        )
+      {steps && (
+        <Steps
+          title="From visit to first use"
+          info="Everyone who signed up in this period, and how far they have come since, also after the period."
+          steps={[
+            { title: "Visited the website", count: d?.visitors.value },
+            ...(funnel?.map((s, index) => ({ title: funnelSteps[index] ?? s.step, count: s.count })) ??
+              funnelSteps.map((title) => ({ title }))),
+          ]}
+        />
       )}
       <div className="grid grid-cols-1 gap-x-10 gap-y-8 md:grid-cols-2">
         <TopList title="Pages" info="Visits that opened the page." empty="No visits yet." rows={d?.pages} />
