@@ -77,6 +77,22 @@ func (c trialCopy) clear(ctx context.Context) error {
 	return os.RemoveAll(c.dir)
 }
 
+// clearTrial deletes the copy that a cut-off restore test left. One that still runs deletes its own when it ends.
+func clearTrial(ctx context.Context) error {
+	unlock, err := lockFile(trialDir+".lock", false)
+	if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := (trialCopy{trialDir}).clear(ctx); err != nil {
+		return fmt.Errorf("delete the copy of the last restore test: %w", err)
+	}
+	return nil
+}
+
 // testRestore restores to at and returns what the copy holds. With zero it restores to now, and the copy must match the database.
 func testRestore(ctx context.Context, out io.Writer, at time.Time) (got contents, err error) {
 	if err := refuseUnfinishedRestore(dataDir); err != nil {

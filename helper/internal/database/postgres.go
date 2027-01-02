@@ -829,6 +829,9 @@ func Uninstall(ctx context.Context, keepData bool) error {
 	if port == 0 {
 		return nil // nothing of ours, so the rest is not ours either
 	}
+	if err := clearTrial(ctx); err != nil { // before the cluster goes: without one a rerun stops above
+		return err
+	}
 	if _, err := run(ctx, command{}, "pg_dropcluster", "--stop", pgVersion, pgCluster); err != nil {
 		return fmt.Errorf("delete the database: %w", err)
 	}
