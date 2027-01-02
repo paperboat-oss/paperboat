@@ -66,6 +66,7 @@ type SharedTLSListener struct {
 	holdableName func(string) bool
 	moved        func(string) bool // PublicTCPListenerConfig.Moved
 	silent       func(context.Context, string) bool
+	justLost     func(string) bool
 	held         *holdSet
 	// handshakes is the per-address TLS handshake rate. A name has no connection limit: floods are bounded per
 	// client address.
@@ -301,7 +302,8 @@ func (l *SharedTLSListener) dispatch(conn net.Conn, forwarded bool) {
 	}
 	if !authorizedHTTPS && !infrastructureHTTPS {
 		// A stopped tunnel no holder took above gets TLS for its "machine offline" page, at once instead of a 404.
-		if l.tunnelOffline(host) || l.awaitAdmission(conn, host, hostInDecisions(decisions, host), https) {
+		// A machine that just lost its connection is waited for there, and is not "not found" either.
+		if l.tunnelOffline(host) || l.justLost != nil && l.justLost(host) || l.awaitAdmission(conn, host, hostInDecisions(decisions, host), https) {
 			authorizedHTTPS = true
 		} else {
 			if l.holdableName != nil && l.holdableName(host) {

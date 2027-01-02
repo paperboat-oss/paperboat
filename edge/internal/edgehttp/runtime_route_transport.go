@@ -383,6 +383,12 @@ func (r *RuntimeRouteRegistry) Moved(host string) bool {
 	return ok && route.Server.Moved()
 }
 
+// JustLost reports whether host's machine was connected here until moments ago: the name exists, and the machine is out of
+// reach or dialing anew. A withdrawn route is not lost.
+func (r *RuntimeRouteRegistry) JustLost(host string) bool {
+	return r != nil && r.lost.recent(normalizeRuntimeHost(host))
+}
+
 // Silent asks host's carriers here and reports that its machine does not answer a visitor on any. It waits for an answer no
 // longer than ctx and datacarrier.AnswerWait.
 func (r *RuntimeRouteRegistry) Silent(ctx context.Context, host string) bool {

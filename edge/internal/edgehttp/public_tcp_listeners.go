@@ -47,6 +47,9 @@ type PublicTCPListenerConfig struct {
 	Moved func(string) bool
 	// Silent says whether a name's machine, asked now, does not answer on its carrier here (datacarrier.AnswerWait at most).
 	Silent func(context.Context, string) bool
+	// JustLost says whether a name's machine was connected here until moments ago. With no other edge that holds the name, its
+	// visitor is answered by the HTTP layer and not with the not-found page.
+	JustLost func(string) bool
 	// Entries are this edge's regions (one, or one of each workspace a customer's edge serves), as the control plane last said: it listens
 	// on the ports of the tunnels that come in there. A tunnel of another region is served here only to visitors that region's edges
 	// forward. Nil listens for every region.
@@ -694,7 +697,7 @@ func (p *PublicTCPListeners) WrapTLSListener(listener net.Listener, httpsHostnam
 	shared.routeGrace = p.cfg.RouteGrace
 	shared.holdableName = p.cfg.HoldableName
 	shared.moved = p.cfg.Moved
-	shared.silent = p.cfg.Silent
+	shared.silent, shared.justLost = p.cfg.Silent, p.cfg.JustLost
 	shared.maintenance = p.cfg.Maintenance
 	shared.carrierTunnelHostname = p.cfg.CarrierTunnelHostname
 	shared.local = p.cfg.Local

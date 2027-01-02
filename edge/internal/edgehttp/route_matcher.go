@@ -113,7 +113,7 @@ func (m *RuntimeRouteMatcher) Acquire(ctx context.Context, host, requestPath str
 		ctx = context.Background()
 	}
 	leased, entryDone, ok := m.lookup(host, requestPath)
-	if ok && !m.registry.answers(host) {
+	if ok && !m.registry.answers(host) || !ok && m.registry.JustLost(host) && validRuntimeMatcherPath(requestPath) {
 		// A lease ends with its connection, so the request waits for the one that will serve it.
 		ok = awaitCarrier(ctx, carrierReattachWait, func() bool {
 			if !m.registry.answers(host) {
@@ -123,6 +123,9 @@ func (m *RuntimeRouteMatcher) Acquire(ctx context.Context, host, requestPath str
 			leased, entryDone, found = m.lookup(host, requestPath)
 			return found
 		})
+		if !ok { // the route exists and its machine is out of reach: not "no such route", and not to be waited for again
+			return nil, route.RouteMatch{}, route.ErrGenerationNotReady
+		}
 	}
 	if !ok {
 		return nil, route.RouteMatch{}, route.ErrNoMatch
