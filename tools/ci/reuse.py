@@ -73,6 +73,7 @@ SOURCES = {
                 "cli/cmd/pb/team_machine_command.go")),
     # server/ee/e2e builds pb and tools, the edge and relay binaries, the selfhost test binary and the browser's WASM
     "e2e": (("server/ee/e2e", "helper/internal/selfhost"), ("cli/cmd/pb", "cli/tools/tuf-repository", "cli/tools/release-plan",
+             "cli/tools/appcore-phone",
              "cli/cmd/browserterminal-wasm", "edge/cmd/paperboat-edge", "relay/cmd/paperboat-relay"), ()),
     # server/ee/e2e/multi/run.sh builds pb and the server's test binary
     "e2e-multi": (("server/ee/e2e",), ("cli/cmd/pb",), ()),
