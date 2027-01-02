@@ -11,14 +11,17 @@ import (
 	"github.com/paperboat-oss/paperboat/server/internal/helperruntime"
 )
 
-// slowHost reads "running" at generation, and answers only after meanwhile has happened.
+// slowHost reads "running" at generation, and answers about session only after meanwhile has happened.
 type slowHost struct {
+	session    string
 	generation uint64
 	meanwhile  func()
 }
 
 func (h slowHost) Terminal(_ context.Context, _, _, _, session, _ string) (helperruntime.Snapshot, error) {
-	h.meanwhile()
+	if session == h.session {
+		h.meanwhile()
+	}
 	return helperruntime.Snapshot{ID: session, State: "running", Generation: h.generation}, nil
 }
 
@@ -80,7 +83,7 @@ func TestPostgresTerminalEndedDuringALiveLookStaysEnded(t *testing.T) {
 			if test.name != "adoption, ended" { // that one makes the row itself
 				insertOrphanSession(t, store, id, owner, machine, id[len(id)-12:], 24*time.Hour)
 			}
-			host := slowHost{generation: test.generation, meanwhile: exited(id)}
+			host := slowHost{session: id, generation: test.generation, meanwhile: exited(id)}
 			if test.gone {
 				host.meanwhile = func() {}
 				if err := service.markTerminalSessionAbsent(ctx, id); err != nil {
@@ -89,6 +92,9 @@ func TestPostgresTerminalEndedDuringALiveLookStaysEnded(t *testing.T) {
 			}
 			service.controlRuntime = host
 			shown := test.ask(id)
+			if test.generation == 2 {
+				exited(id)() // the older process's report comes once more
+			}
 			var state string
 			var closedAt sql.NullTime
 			if err := store.SQL().QueryRowContext(ctx, `SELECT runtime_state,closed_at FROM paperboat.user_machine_terminal_sessions WHERE id=$1`, id).Scan(&state, &closedAt); err != nil {
