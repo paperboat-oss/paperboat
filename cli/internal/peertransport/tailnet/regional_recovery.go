@@ -951,7 +951,7 @@ func (r *regionalRecovery) run(ctx context.Context) {
 		}
 		finished := make(chan struct{})
 		go func() { defer safego.Report(); defer close(finished); workers.Wait() }()
-		moved := r.moved
+		moved := (chan struct{})(nil)
 		if outdated { // one change after another must not keep every sweep from its result
 			moved = nil
 		}
