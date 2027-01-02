@@ -2,6 +2,7 @@ package mesh
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -35,6 +36,8 @@ type testRelay struct {
 	conns []*testCarrier
 	late  bool // answers and discovery messages wait until deliver; sessions pass
 	wait  []func()
+	slow  time.Duration        // how long every packet takes over relay 1
+	down  tailcfg.DERPRegionID // a relay that does not connect any more and delivers nothing
 }
 
 // deliver hands out in order what waited, and nothing waits any more.
@@ -69,6 +72,9 @@ func (c *testCarrier) Send(peer key.NodePublic, b []byte) error {
 	to := c.processes.Of(peer, b)
 	c.relay.mu.Lock()
 	defer c.relay.mu.Unlock()
+	if c.region == c.relay.down {
+		return nil
+	}
 	var found []*testCarrier
 	for _, q := range c.relay.conns {
 		switch {
@@ -92,6 +98,8 @@ func (c *testCarrier) Send(peer key.NodePublic, b []byte) error {
 	}
 	if c.relay.late && (IsMeowedPacket(b) || disco.LooksLikeDiscoWrapper(b)) {
 		c.relay.wait = append(c.relay.wait, arrive)
+	} else if c.relay.slow > 0 && c.region == 1 {
+		time.AfterFunc(c.relay.slow, arrive)
 	} else {
 		arrive()
 	}
@@ -119,8 +127,17 @@ func (c *testCarrier) Close() error {
 func (c *testCarrier) Connect(context.Context) error { return nil }
 func (c *testCarrier) NotePreferred(bool)            {}
 func (c *testCarrier) SendPong([8]byte) error        { return nil }
-func (c *testCarrier) Ping(context.Context) error    { return nil }
-func (c *testCarrier) Connected() bool               { return true }
+func (c *testCarrier) Ping(context.Context) error {
+	if !c.Connected() {
+		return errors.New("the relay is down")
+	}
+	return nil
+}
+func (c *testCarrier) Connected() bool {
+	c.relay.mu.Lock()
+	defer c.relay.mu.Unlock()
+	return c.region != c.relay.down
+}
 func (c *testCarrier) LocalAddr() (netip.AddrPort, error) {
 	return netip.MustParseAddrPort("127.0.0.1:1"), nil
 }
@@ -250,6 +267,35 @@ func (p *updatedPair) contact(s *Server, relay tailcfg.DERPRegionID) {
 	contact := PeerContact{Disco: s.lb.discoPublic(), Endpoints: restartPeerEndpoints(p.t, s), Home: relay}
 	if err := p.client.SetPeerContacts(map[key.NodePublic]PeerContact{p.hostKey.Public(): contact}); err != nil {
 		p.t.Fatal(err)
+	}
+}
+
+// expect gives the computer the machine's contact without addresses, with this relay as its home.
+func (p *updatedPair) expect(s *Server, home tailcfg.DERPRegionID) {
+	p.t.Helper()
+	if err := p.client.SetPeerContacts(map[key.NodePublic]PeerContact{p.hostKey.Public(): {Disco: s.lb.discoPublic(), Home: home}}); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+// moves puts a process of the machine on these relays, connected to each.
+func (p *updatedPair) moves(s *Server, relays ...tailcfg.DERPRegionID) {
+	p.t.Helper()
+	if err := s.SetRelayRegions(testRegions(relays...)); err != nil {
+		p.t.Fatal(err)
+	}
+	for _, id := range relays {
+		if err := s.PrepareRelay(p.t.Context(), id); err != nil {
+			p.t.Fatal(err)
+		}
+	}
+}
+
+// onRelays checks the relay the computer reaches the machine on, and the other way round.
+func (p *updatedPair) onRelays(s *Server, there, back tailcfg.DERPRegionID) {
+	p.t.Helper()
+	if to, from := p.client.lb.peerDERPRegion(p.hostKey.Public()), s.lb.peerDERPRegion(p.clientKey.Public()); to != there || from != back {
+		p.t.Fatalf("the machine is reached on relay %d and the computer on %d, want %d and %d", to, from, there, back)
 	}
 }
 

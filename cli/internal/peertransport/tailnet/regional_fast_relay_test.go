@@ -2,7 +2,6 @@ package tailnet
 
 import (
 	"context"
-	"maps"
 	"slices"
 	"sync"
 	"testing"
@@ -30,8 +29,8 @@ type answeringRegionalEngine struct {
 	second    key.NodePublic
 	dialed    map[key.NodePublic]string // the peer that is dialed whenever this one is probed
 	clientKey key.NodePublic
-	routes    []tailcfg.DERPRegionID       // what a peer's route was set to
-	guessed   map[key.NodePublic]time.Time // when each peer's provisional route was set
+	routes    []tailcfg.DERPRegionID  // what a peer's route was set to
+	guessed   map[key.NodePublic]bool // the peers with a provisional route
 }
 
 func (e *answeringRegionalEngine) answering(id tailcfg.DERPRegionID) (RegionalNode, time.Duration, bool) {
@@ -117,14 +116,13 @@ func (e *answeringRegionalEngine) SetPeerRelayRegion(peer key.NodePublic, id tai
 	return nil
 }
 
-func (e *answeringRegionalEngine) SettleProvisionalRelays(peer key.NodePublic, id tailcfg.DERPRegionID, before time.Time) {
+func (e *answeringRegionalEngine) SettleProvisionalRelay(peer key.NodePublic, id tailcfg.DERPRegionID) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !e.guessed[peer].IsZero() {
+	if e.guessed[peer] {
 		e.routes = append(e.routes, id)
 		delete(e.guessed, peer)
 	}
-	maps.DeleteFunc(e.guessed, func(_ key.NodePublic, at time.Time) bool { return at.Before(before) })
 }
 
 // guess gives every peer a provisional route, as dials do while no relay is confirmed.
@@ -132,7 +130,7 @@ func (e *answeringRegionalEngine) guess() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for peer := range e.peers {
-		e.guessed[peer] = time.Now()
+		e.guessed[peer] = true
 	}
 }
 
@@ -161,7 +159,7 @@ func startAnsweringRecovery(t *testing.T, ids []string, answers map[string]time.
 	}
 	a.regional = &RegionalCandidates{IssuedAt: now, ExpiresAt: now + 600, Nodes: nodes}
 	r := a.newRegionalRecoveryLocked()
-	e := &answeringRegionalEngine{answers: answers, nodes: nodes, recovery: r, clientKey: a.private.Public(), guessed: map[key.NodePublic]time.Time{}, dialed: map[key.NodePublic]string{}, second: second.Public(),
+	e := &answeringRegionalEngine{answers: answers, nodes: nodes, recovery: r, clientKey: a.private.Public(), guessed: map[key.NodePublic]bool{}, dialed: map[key.NodePublic]string{}, second: second.Public(),
 		peers: map[key.NodePublic]*regionalControl{remote.Public(): newRegionalControl(remote, time.Now), second.Public(): newRegionalControl(second, time.Now)}}
 	r.engine, r.peerID = e, cfg.Peers[0].Identity.EndpointID
 	a.relay.recovery = r
@@ -321,7 +319,8 @@ func TestAnUnprovenRouteIsSetBackToTheSelectedRelayOnce(t *testing.T) {
 }
 
 // Terminals to different machines return at once: a dial of the second peer falls into every sweep of the first and the other way round.
-// The relay that answers is confirmed and every guess ended all the same, whether it is the one from before, another one or the first.
+// The relay that answers is confirmed all the same, and the guess of each one a sweep hears ended, whether it is the relay from before,
+// another one or the first.
 func TestDialsDuringASweepDoNotKeepTheGuessesOfAnOutage(t *testing.T) {
 	for name, c := range map[string]struct {
 		before  string // the relay selected before the outage

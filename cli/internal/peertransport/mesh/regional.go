@@ -220,10 +220,8 @@ func (s *Server) SetProvisionalRelayRegion(peer key.NodePublic, id tailcfg.DERPR
 	return s.lb.setReplyRoute(peer, id, true)
 }
 
-// SettleProvisionalRelays ends the guesses of SetProvisionalRelayRegion once a relay is confirmed: peer has answered on relay id and is
-// reached there, every other peer guessed on another relay before the given time is reached on its signed home again. What was heard on
-// its guess stays.
-func (s *Server) SettleProvisionalRelays(peer key.NodePublic, id tailcfg.DERPRegionID, before time.Time) {
+// SettleProvisionalRelay ends peer's guess (SetProvisionalRelayRegion): it has answered on relay id. A route that is no guess stays.
+func (s *Server) SettleProvisionalRelay(peer key.NodePublic, id tailcfg.DERPRegionID) {
 	b := s.lb
 	if b == nil {
 		return
@@ -232,24 +230,21 @@ func (s *Server) SettleProvisionalRelays(peer key.NodePublic, id tailcfg.DERPReg
 	defer b.policyMu.Unlock()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.closed {
+	if route := b.replyRoutes[peer]; b.closed || route == nil || !route.unproven {
 		return
 	}
-	moved := false
-	for k, route := range b.replyRoutes {
-		if !route.unproven {
-			continue
-		}
-		if k == peer {
-			b.setReplyRouteLocked(k, id, false)
-		} else if route.region != id && route.at.Before(before) {
-			b.dropReplyRouteLocked(k)
-		}
-		moved = b.syncClientRegionLocked(k) || moved
-	}
-	if moved {
+	b.setReplyRouteLocked(peer, id, false)
+	if b.syncClientRegionLocked(peer) {
 		b.updateServerMapLocked()
 	}
+}
+
+// guessedRegion is the region peer is reached on, and whether that is a guess.
+func (b *locoBackend) guessedRegion(peer key.NodePublic) (tailcfg.DERPRegionID, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	region, route := b.peerRegionLocked(peer), b.replyRoutes[peer]
+	return region, route != nil && route.unproven && route.region == region
 }
 
 func (b *locoBackend) setReplyRoute(peer key.NodePublic, id tailcfg.DERPRegionID, unproven bool) error {

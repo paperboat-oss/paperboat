@@ -73,7 +73,7 @@ type relayEngine interface {
 	RelayTransport(tailcfg.DERPRegionID) string
 	PrepareRelay(context.Context, tailcfg.DERPRegionID) error
 	SetPeerRelayRegion(key.NodePublic, tailcfg.DERPRegionID) error
-	SettleProvisionalRelays(key.NodePublic, tailcfg.DERPRegionID, time.Time)
+	SettleProvisionalRelay(key.NodePublic, tailcfg.DERPRegionID)
 	SendRelayControl(key.NodePublic, tailcfg.DERPRegionID, []byte) error
 	// ReSTUN re-learns and re-reports this engine's endpoints.
 	ReSTUN(why string)
@@ -357,8 +357,8 @@ func (r *regionalRecovery) prepareProvisional(ctx context.Context, peerID string
 	if err := server.EnsureRelayPeer(freshPeer, disco); err != nil {
 		return err
 	}
-	// A reply route, kept apart from the signed home; it expires back to the home. The sweep that confirms a relay ends it: the peer
-	// may not be on this one.
+	// A reply route, kept apart from the signed home; it expires back to the home. The sweep that hears the peer
+	// ends it, or the next dial: the peer may not be on this one.
 	return server.SetProvisionalRelayRegion(freshPeer, regionalID(node.NodeID))
 }
 
@@ -1084,8 +1084,8 @@ func (r *regionalRecovery) run(ctx context.Context) {
 		r.mu.Lock()
 		r.status = status
 		r.mu.Unlock()
-		// No dial guesses any more. A guess younger than an answer takes may still be the right one.
-		r.engine.SettleProvisionalRelays(peer, regionalID(chosen.node.NodeID), time.Now().Add(-regionalAnswerMax))
+		// Only its own guess: nothing is known of the other machines', and their next dials put them right.
+		r.engine.SettleProvisionalRelay(peer, regionalID(chosen.node.NodeID))
 		r.readyOnce.Do(func() { close(r.ready) })
 		timer.Reset(regionalProbeDelay() - time.Since(swept)) // from start to start: a long sweep does not put off the next look
 	}

@@ -273,61 +273,62 @@ func TestNativeTerminalsToFiveMachinesReturnAtOnceAfterARelayOutage(t *testing.T
 	}
 }
 
-// The only relay of a machine dies, and the computer guesses it on the other one, which another machine confirms. Later the machine comes to
-// that relay. Nothing tells the computer, and the machine's signed home is still the dead one: the next command finds it all the same,
-// whether there was a guess or not.
-func TestNativeMachineIsReachedOnTheRelayItWentToInAnOutage(t *testing.T) {
+// The only relay of a machine at rest dies, and the computer guesses it on the other one, which another machine confirms. Later the machine
+// comes to that relay. It tells the computer nothing, because it has forgotten it (regionalPairIdle), and its signed home is still the dead
+// relay: the next command finds it all the same.
+func TestNativeMachineAtRestIsReachedOnTheRelayItWentToInAnOutage(t *testing.T) {
 	if testing.Short() {
 		t.Skip("real DERP QUIC integration")
 	}
-	for name, guessed := range map[string]bool{"guessed there": true, "expected at its home": false} {
-		t.Run(name, func(t *testing.T) {
-			both, home := []string{"other-relay", "home-relay"}, []string{"home-relay"}
-			client, terminals, relay, renew := outageFleet(t, 2, both, home)
-			command := func(i int, within time.Duration) error {
-				stream, err := terminals[i].open(within)
-				if err != nil {
-					return err
-				}
-				defer stream.Close()
-				return terminals[i].answers(stream, within)
-			}
-			reach := func(what string, i int, within time.Duration) {
-				t.Helper()
-				began := time.Now()
-				err := command(i, 5*time.Second)
-				for err != nil && time.Since(began) < within {
-					err = command(i, 5*time.Second)
-				}
-				if took := time.Since(began).Round(100 * time.Millisecond); err != nil || took > within {
-					t.Fatalf("%s: machine %d was reached after %s (%v), want within %s", what, i, took, err, within)
-				} else {
-					t.Logf("%s: machine %d was reached after %s", what, i, took)
-				}
-			}
-			chosen := func(want string) {
-				t.Helper()
-				for began := time.Now(); client.RegionalStatus().NodeID != want; time.Sleep(50 * time.Millisecond) {
-					if time.Since(began) > 30*time.Second {
-						t.Fatalf("the computer's relay is %q, want %q", client.RegionalStatus().NodeID, want)
-					}
-				}
-			}
-			reach("before the outage", 0, 20*time.Second)
-			reach("before the outage", 1, 20*time.Second)
-			chosen("home-relay")
-			renew(both, home)
-			relay.drop.Store(true)
-			chosen("")
-			if guessed && command(1, 5*time.Second) == nil {
-				t.Fatal("a command reached the machine without its relay")
-			}
-			reach("in the outage", 0, 20*time.Second)
-			chosen("other-relay")
-			time.Sleep(8 * time.Second) // two sweeps that confirm the relay, the guess is older than an answer takes
-			renew(both, both)
-			time.Sleep(3 * time.Second)
-			reach("after it changed its relay", 1, 5*time.Second)
-		})
+	both, home := []string{"other-relay", "home-relay"}, []string{"home-relay"}
+	client, terminals, relay, renew := outageFleet(t, 2, both, home)
+	command := func(i int) error {
+		stream, err := terminals[i].open(5 * time.Second)
+		if err != nil {
+			return err
+		}
+		defer stream.Close()
+		return terminals[i].answers(stream, 5*time.Second)
 	}
+	reach := func(what string, i int, within time.Duration) {
+		t.Helper()
+		began := time.Now()
+		err := command(i)
+		for err != nil && time.Since(began) < within {
+			err = command(i)
+		}
+		took := time.Since(began).Round(100 * time.Millisecond)
+		if err != nil || took > within {
+			t.Fatalf("%s: machine %d was reached after %s (%v), want within %s", what, i, took, err, within)
+		}
+		t.Logf("%s: machine %d was reached after %s", what, i, took)
+	}
+	chosen := func(want string) {
+		t.Helper()
+		for began := time.Now(); client.RegionalStatus().NodeID != want; time.Sleep(50 * time.Millisecond) {
+			if time.Since(began) > 30*time.Second {
+				t.Fatalf("the computer's relay is %q, want %q", client.RegionalStatus().NodeID, want)
+			}
+		}
+	}
+	reach("before the outage", 0, 20*time.Second)
+	reach("before the outage", 1, 20*time.Second)
+	chosen("home-relay")
+	rest := time.Now()
+	renew(both, home)
+	relay.drop.Store(true)
+	chosen("")
+	if command(1) == nil {
+		t.Fatal("a command reached the machine without its relay")
+	}
+	reach("in the outage", 0, 20*time.Second)
+	chosen("other-relay")
+	for time.Since(rest) < 130*time.Second {
+		time.Sleep(20 * time.Second)
+		renew(both, home)
+		reach("in the outage", 0, 20*time.Second)
+	}
+	renew(both, both)
+	time.Sleep(8 * time.Second) // its look at the dead relay takes up to 5 s
+	reach("after it changed its relay", 1, 5*time.Second)
 }

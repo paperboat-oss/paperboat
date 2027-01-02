@@ -138,7 +138,7 @@ func (*failingRegionalEngine) ReSTUN(string)                 {}
 func (*failingRegionalEngine) SetPeerRelayRegion(key.NodePublic, tailcfg.DERPRegionID) error {
 	return nil
 }
-func (*failingRegionalEngine) SettleProvisionalRelays(key.NodePublic, tailcfg.DERPRegionID, time.Time) {
+func (*failingRegionalEngine) SettleProvisionalRelay(key.NodePublic, tailcfg.DERPRegionID) {
 }
 func (*failingRegionalEngine) SendRelayControl(key.NodePublic, tailcfg.DERPRegionID, []byte) error {
 	return nil
