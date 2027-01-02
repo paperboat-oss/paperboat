@@ -347,3 +347,33 @@ func TestDialsDuringASweepDoNotKeepTheGuessesOfAnOutage(t *testing.T) {
 		}
 	})
 }
+
+// A relay list that changes ends a sweep after a nearer relay answered and before the selected one did. That does not move the pair,
+// and one change after another does not hold it on a relay that is gone.
+func TestChangingRelayListsNeitherMoveThePairNorHoldIt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, e := startFailover(t)
+		e.mu.Lock()
+		e.answers["relay_used"] = 50 * time.Millisecond // relay_near takes 40
+		e.mu.Unlock()
+		change := func(then time.Duration) {
+			r.relaysMoved()
+			r.poke()
+			time.Sleep(then)
+		}
+		for range 20 {
+			change(45 * time.Millisecond) // starts a sweep, and the next ends it
+			change(time.Second)
+			if got := r.statusNow(); got.NodeID != "relay_used" {
+				t.Fatalf("moved the pair: %+v", got)
+			}
+		}
+		e.set("relay_used", false)
+		for range 100 {
+			change(45 * time.Millisecond)
+		}
+		if got := r.statusNow(); got.NodeID != "relay_near" {
+			t.Fatalf("4.5 s after the selected relay went away: %+v", got)
+		}
+	})
+}
