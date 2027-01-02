@@ -1011,6 +1011,9 @@ func (r *regionalRecovery) run(ctx context.Context) {
 			if r.repair.CompareAndSwap(true, false) {
 				// STUN ran when the relays did not answer; re-learn the public endpoint now that one does.
 				r.engine.ReSTUN("relay-recovered")
+				if len(r.moved) > 0 { // a newer list arrived during this sweep: a listener would park without it
+					r.repair.Store(true)
+				}
 			}
 			r.authority.relayAdmitted("")
 			r.mu.Lock()

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,7 +27,8 @@ type lateRelayEngine struct {
 	restuns   atomic.Int32
 	mu        sync.Mutex
 	published []*tailcfg.DERPRegion
-	silent    string       // an address that swallows every packet: an attempt there ends with its context
+	silent    []string     // addresses that swallow every packet: an attempt there ends with its context
+	reached   string       // where the last attempt that connected went
 	cut       atomic.Int32 // the attempts there that were ended before their time
 }
 
@@ -41,7 +43,8 @@ func (e *lateRelayEngine) PrepareRelay(ctx context.Context, id tailcfg.DERPRegio
 	e.mu.Lock()
 	silent := e.silent
 	e.mu.Unlock()
-	if silent != "" && e.address(id) == silent {
+	at := e.address(id)
+	if slices.Contains(silent, at) {
 		if <-ctx.Done(); errors.Is(ctx.Err(), context.Canceled) {
 			e.cut.Add(1)
 		}
@@ -51,6 +54,11 @@ func (e *lateRelayEngine) PrepareRelay(ctx context.Context, id tailcfg.DERPRegio
 		return errors.New("relay did not answer")
 	}
 	e.connected.Store(true)
+	if at != "" {
+		e.mu.Lock()
+		e.reached = at
+		e.mu.Unlock()
+	}
 	return nil
 }
 
@@ -209,7 +217,7 @@ func TestRestoredListenerReachesRelaysThatArriveAfterStart(t *testing.T) {
 		// The relay moves again, and its old address swallows every packet. The attempt there ends with the list that names the new
 		// address, not after its 5 s; the same list again does not end it.
 		e.mu.Lock()
-		e.silent = "8.8.4.4"
+		e.silent = []string{"8.8.4.4"}
 		e.mu.Unlock()
 		e.connected.Store(false)
 		apply := func() {
@@ -233,10 +241,36 @@ func TestRestoredListenerReachesRelaysThatArriveAfterStart(t *testing.T) {
 		}
 		time.Sleep(10 * time.Second)
 
+		// Two moves, one soon after the other: the second list arrives while the sweep that the first one started waits for an address that
+		// is silent already. That sweep ends well, with the other relay, and the newest address is connected to all the same.
+		e.mu.Lock()
+		e.silent = []string{"8.8.4.5", "8.8.4.6"}
+		e.mu.Unlock()
+		e.connected.Store(false)
+		apply()
+		for i, address := range []string{"8.8.4.6", "8.8.4.7"} {
+			candidates.Generation, node.EndpointIPv4 = uint64(5+i), address
+			candidates.Nodes = []RegionalNode{node, added}
+			if err := a.ApplyRegionalCandidates(t.Context(), regionalToken(t, signer, candidates)); err != nil {
+				t.Fatal(err)
+			}
+			if apply(); i == 0 && (e.address(regionalID(node.NodeID)) != address || !r.repair.Load()) {
+				t.Fatalf("the sweep for the first move is not under way: the relay is at %q, repair=%v", e.address(regionalID(node.NodeID)), r.repair.Load())
+			}
+		}
+		time.Sleep(20 * time.Second)
+		synctest.Wait()
+		e.mu.Lock()
+		reached := e.reached
+		e.mu.Unlock()
+		if at := e.address(regionalID(node.NodeID)); at != "8.8.4.7" || reached != at || r.repair.Load() {
+			t.Fatalf("after two moves the relay is published at %q and connected at %q, want 8.8.4.7, repair=%v", at, reached, r.repair.Load())
+		}
+
 		// A team's logins look for the machine at the added relay: it is asked again often enough that the connection, which ends after a
 		// minute without a packet, stays, and only that one.
 		added.Keep = true
-		candidates.Generation, candidates.Nodes = 5, []RegionalNode{node, added}
+		candidates.Generation, candidates.Nodes = 7, []RegionalNode{node, added}
 		if err := a.ApplyRegionalCandidates(t.Context(), regionalToken(t, signer, candidates)); err != nil {
 			t.Fatal(err)
 		}
