@@ -304,7 +304,6 @@ func (r *RuntimeRouteRegistry) Detach(routeID string, identity datacarrier.Ident
 	delete(r.byRoute, routeID)
 	delete(r.byHost, entry.host)
 	entry.close()
-	r.lost.forget(entry.host)
 	return nil
 }
 
@@ -340,12 +339,8 @@ func (r *RuntimeRouteRegistry) DetachAdmission(admission datacarrier.ExpectedAdm
 	delete(r.byHost, entry.host)
 	entry.close()
 	r.promoteStandbyLocked(admission.RouteID)
-	if _, kept := r.byRoute[admission.RouteID]; !kept {
-		if serverDone(entry.route.Server) {
-			r.lost.mark(entry.host) // the carrier closed (not a withdrawal); the machine re-dials
-		} else {
-			r.lost.forget(entry.host) // not at the redial: a request that looked before it still has to wait for it
-		}
+	if _, kept := r.byRoute[admission.RouteID]; !kept && serverDone(entry.route.Server) {
+		r.lost.mark(entry.host) // the carrier closed (not a withdrawal); the machine re-dials
 	}
 	return nil
 }
@@ -401,6 +396,14 @@ func (r *RuntimeRouteRegistry) JustLost(host string) bool {
 		return true
 	}
 	return r.lost.recent(normalizeRuntimeHost(host))
+}
+
+// ForgetLoss ends host's window after a loss: its route is withdrawn. A route that is attached again, or only changes, keeps
+// it: a visitor who looked while nothing was attached asks JustLost afterwards.
+func (r *RuntimeRouteRegistry) ForgetLoss(host string) {
+	if r != nil {
+		r.lost.forget(normalizeRuntimeHost(host))
+	}
 }
 
 // Silent asks host's carriers here and reports that its machine does not answer a visitor on any. It waits for an answer no

@@ -393,6 +393,17 @@ func (r *ExpectedAdmissionRegistry) Snapshot() []ExpectedAdmission {
 	return result
 }
 
+// Lists reports whether the server still names the route here, with whatever connection or generation.
+func (r *ExpectedAdmissionRegistry) Lists(routeID string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, ok := r.byKey[routeID]
+	return ok
+}
+
 func (r *ExpectedAdmissionRegistry) ForIdentity(identity Identity, now time.Time) []ExpectedAdmission {
 	if r == nil {
 		return nil

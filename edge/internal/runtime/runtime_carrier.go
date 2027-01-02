@@ -225,6 +225,7 @@ func (w *RuntimeCarrierWorker) Start(ctx context.Context) error {
 func (w *RuntimeCarrierWorker) detachRoute(r edgehttp.RuntimeRoute, log *removalLog, reason string) {
 	log.add(r.RouteID, r.Identity.TunnelID, reason)
 	_ = w.Routes.Detach(r.RouteID, r.Identity, r.Revision)
+	w.forgetLoss(r.RouteID, r.Hostname)
 	if w.BrowserTerminalHub != nil {
 		w.BrowserTerminalHub.DeactivateRoute(r.RouteID, edgehttp.BrowserTerminalRouteFence{Identity: r.Identity, Revision: r.Revision, AttachmentGeneration: r.AttachmentGeneration})
 	}
@@ -233,6 +234,7 @@ func (w *RuntimeCarrierWorker) detachRoute(r edgehttp.RuntimeRoute, log *removal
 func (w *RuntimeCarrierWorker) detachAdmission(a datacarrier.ExpectedAdmission, server *datacarrier.Server, log *removalLog, reason string) {
 	log.add(a.RouteID, a.Identity.TunnelID, reason)
 	_ = w.Routes.DetachAdmission(a, server)
+	w.forgetLoss(a.RouteID, a.Hostname)
 	if w.BrowserTerminalHub == nil {
 		return
 	}
@@ -245,6 +247,14 @@ func (w *RuntimeCarrierWorker) detachAdmission(a datacarrier.ExpectedAdmission, 
 	}
 	delete(w.hubCarriers, key)
 	w.BrowserTerminalHub.DeactivateRoute(a.RouteID, key.fence)
+}
+
+// forgetLoss makes a detached route "not found" at once when the server no longer names it. One that it still names is
+// attached again in a moment, and its visitors wait.
+func (w *RuntimeCarrierWorker) forgetLoss(routeID, host string) {
+	if !w.Expected.Lists(routeID) {
+		w.Routes.ForgetLoss(host)
+	}
 }
 
 type hubRoute struct {

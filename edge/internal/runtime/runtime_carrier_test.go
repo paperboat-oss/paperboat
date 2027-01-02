@@ -301,6 +301,103 @@ func TestRuntimeCarrierKeepsOmittedRoutesThroughReconnectGrace(t *testing.T) {
 	}
 }
 
+// A machine lost its connection and is back. Only when the server no longer names its route is the loss forgotten, so that
+// visitors get "not found" at once; whatever else takes the route off for a moment leaves them waiting.
+func TestALossIsForgottenOnlyWhenTheRouteIsWithdrawn(t *testing.T) {
+	saved := reconnectGrace
+	reconnectGrace = 200 * time.Millisecond
+	defer func() { reconnectGrace = saved }()
+	for _, mode := range []string{"withdrawn", "withdrawn from two connections", "withdrawn while the server is away", "admission changed", "connection handler ends"} {
+		t.Run(mode, func(t *testing.T) {
+			a := runtimeAdmission(t)
+			source := &runtimeSourceFake{admissions: []runtimewire.Admission{a}}
+			set := func(err error, admissions ...runtimewire.Admission) {
+				source.mu.Lock()
+				defer source.mu.Unlock()
+				source.err, source.admissions = err, admissions
+			}
+			expected, err := datacarrier.NewExpectedAdmissionRegistry(datacarrier.ExpectedAdmissionRegistryConfig{NodeID: a.Binding.EdgeNodeID, ProcessEpoch: a.Binding.EdgeProcessEpoch})
+			if err != nil {
+				t.Fatal(err)
+			}
+			routes, err := edgehttp.NewRuntimeRouteRegistry(edgehttp.RuntimeRouteRegistryConfig{BaseDomain: "runtime.example.test", ProcessEpoch: a.Binding.EdgeProcessEpoch})
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := &RuntimeCarrierWorker{Source: source, Expected: expected, Routes: routes, Interval: 20 * time.Millisecond, Timeout: time.Second}
+			if err = w.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = w.Shutdown(context.Background()) }()
+			waitRuntime(t, func() bool { return len(expected.Snapshot()) == 1 })
+			ea, err := control.ExpectedRuntimeAdmissionOnNode(a, a.Binding.EdgeNodeID, a.Binding.EdgeProcessEpoch, "", time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			// connect attaches one more connection of the machine; stop ends its handler and leaves the connection open.
+			connect := func() (server *datacarrier.Server, stop func()) {
+				server = newTestCarrierServer(t, ea.Identity)
+				ctx, cancel := context.WithCancel(t.Context())
+				done := make(chan struct{})
+				go func() { defer close(done); _ = w.Handle(ctx, server) }()
+				stop = func() { cancel(); <-done }
+				t.Cleanup(stop)
+				waitRuntime(t, func() bool { route, ok := routes.Lookup(a.Hostname); return ok && route.Server == server })
+				return server, stop
+			}
+			lost, _ := connect()
+			_ = lost.Close()
+			waitRuntime(t, func() bool { return routes.Len() == 0 })
+			_, stop := connect()
+			if !routes.JustLost(a.Hostname) {
+				t.Fatal("the redial alone ended the wait of visitors who looked before it")
+			}
+			forgotten := func() {
+				t.Helper()
+				waitRuntime(t, func() bool { return routes.Len() == 0 })
+				// Well inside the window after a loss, which ends by itself.
+				for since := time.Now(); routes.JustLost(a.Hostname); time.Sleep(10 * time.Millisecond) {
+					if time.Since(since) > 5*time.Second {
+						t.Fatal("visitors of a withdrawn route still wait for its machine")
+					}
+				}
+			}
+			switch mode {
+			case "withdrawn":
+				set(nil)
+				forgotten()
+			case "withdrawn from two connections":
+				connect()
+				set(nil)
+				forgotten()
+			case "withdrawn while the server is away":
+				set(errors.New("control unavailable"))
+				source.pullsAfter(t, 3)
+				if routes.Len() != 1 || !routes.JustLost(a.Hostname) {
+					t.Fatal("a failed pull counts as a withdrawal")
+				}
+				set(nil)
+				forgotten()
+			case "admission changed":
+				a.AttachmentGeneration++
+				set(nil, a)
+				waitRuntime(t, func() bool {
+					route, ok := routes.Lookup(a.Hostname)
+					return ok && route.AttachmentGeneration == a.AttachmentGeneration
+				})
+				if !routes.JustLost(a.Hostname) {
+					t.Fatal("a visitor who looked while the admission changed is told not found")
+				}
+			case "connection handler ends":
+				stop()
+				if routes.Len() != 0 || !routes.JustLost(a.Hostname) {
+					t.Fatal("the machine is still named by the server, and its visitors are told not found")
+				}
+			}
+		})
+	}
+}
+
 // When the host sends a goaway on its runtime carrier, its routes stay (the transport
 // prefers another live carrier of the route and uses this one only while it is the last, so a
 // worker handover loses no request) and the edge keeps the carrier until the host closes it.

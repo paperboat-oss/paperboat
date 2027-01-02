@@ -600,11 +600,9 @@ func TestRequestToAnUnreachableMachineIsNotNotFound(t *testing.T) {
 		e.attach(t, live)
 		return live
 	}
-	withdraw := func(t *testing.T, e *runtimeEdge, servers ...*datacarrier.Server) {
-		for _, server := range servers {
-			if err := e.detach(server); err != nil {
-				t.Fatal(err)
-			}
+	withdraw := func(t *testing.T, e *runtimeEdge, server *datacarrier.Server) {
+		if err := e.detach(server); err != nil {
+			t.Fatal(err)
 		}
 	}
 	for name, test := range map[string]struct {
@@ -630,18 +628,7 @@ func TestRequestToAnUnreachableMachineIsNotNotFound(t *testing.T) {
 		"route withdrawn after a redial": {func(t *testing.T, e *runtimeEdge) {
 			lose(t, e)
 			withdraw(t, e, redial(t, e))
-		}, http.StatusNotFound, carrierReattachWait / 2},
-		"route gone from the server's list after a redial": {func(t *testing.T, e *runtimeEdge) {
-			lose(t, e)
-			redial(t, e)
-			if err := e.registry.Detach(e.route.RouteID, e.route.Identity, e.route.Revision); err != nil {
-				t.Fatal(err)
-			}
-		}, http.StatusNotFound, carrierReattachWait / 2},
-		"route withdrawn from two connections after a redial": {func(t *testing.T, e *runtimeEdge) {
-			lose(t, e)
-			older, newer := redial(t, e), redial(t, e)
-			withdraw(t, e, newer, older)
+			e.registry.ForgetLoss(e.route.Hostname)
 		}, http.StatusNotFound, carrierReattachWait / 2},
 		"name that never was here": {func(*testing.T, *runtimeEdge) {}, http.StatusNotFound, carrierReattachWait / 2},
 	} {
