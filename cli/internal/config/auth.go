@@ -63,6 +63,7 @@ type ProfileStore struct {
 	Path    string
 	Secrets SecretStore
 	write   func(string, []byte, os.FileMode) error
+	held    func() error // of the lock this store is used under; nil without one
 }
 
 func profileKey(issuer string) string {
@@ -86,6 +87,9 @@ func validateCredential(cred Credential) error {
 }
 
 func (s ProfileStore) writeActiveProfile(path string, data []byte) error {
+	if err := s.stillHeld(); err != nil {
+		return err
+	}
 	if s.write != nil {
 		return s.write(path, data, 0o600)
 	}
@@ -189,6 +193,7 @@ func (s ProfileStore) Save(p Profile, cred Credential) (resultErr error) {
 	if err := lock.Lock(); err != nil {
 		return err
 	}
+	s = s.under(lock)
 	defer func() { resultErr = errors.Join(resultErr, lock.Unlock()) }()
 	if err := s.recoverTransactionsLocked(issuer); err != nil {
 		return err
@@ -252,6 +257,7 @@ func (s ProfileStore) Replace(p Profile, cred Credential) (resultErr error) {
 	if err := lock.Lock(); err != nil {
 		return err
 	}
+	s = s.under(lock)
 	defer func() { resultErr = errors.Join(resultErr, lock.Unlock()) }()
 	if err := s.recoverTransactionsLocked(issuer); err != nil {
 		return err
@@ -318,6 +324,7 @@ func (s ProfileStore) Switch(expectedSessionID string, p Profile, cred Credentia
 	if err := lock.Lock(); err != nil {
 		return err
 	}
+	s = s.under(lock)
 	defer func() { resultErr = errors.Join(resultErr, lock.Unlock()) }()
 	if err := s.recoverTransactionsLocked(issuer); err != nil {
 		return err
@@ -441,6 +448,7 @@ func (s ProfileStore) removeCredential(issuer, sessionID string, lock credential
 	if err := lock.Lock(); err != nil {
 		return Credential{}, err
 	}
+	s = s.under(lock)
 	defer func() {
 		resultErr = errors.Join(resultErr, lock.Unlock())
 		if resultErr != nil {
@@ -454,7 +462,7 @@ func (s ProfileStore) removeCredential(issuer, sessionID string, lock credential
 	if err != nil {
 		return Credential{}, err
 	}
-	if sessionID == "never" && p.CLIClientSessionID != sessionID {
+	if sessionID != "" && p.CLIClientSessionID != sessionID {
 		return Credential{}, ErrProfileChanged
 	}
 	cred, credentialErr := s.credentialForProfile(p)
@@ -468,7 +476,7 @@ func (s ProfileStore) removeCredential(issuer, sessionID string, lock credential
 	for _, ref := range p.ObsoleteSecretRefs {
 		errs = append(errs, s.Secrets.Delete(ref))
 	}
-	if err := os.Remove(s.profilePath(p.Issuer)); err != nil && !os.IsNotExist(err) {
+	if err := s.removeFile(s.profilePath(p.Issuer)); err != nil && !os.IsNotExist(err) {
 		errs = append(errs, err)
 	}
 	if err := errors.Join(errs...); err != nil {

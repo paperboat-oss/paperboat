@@ -18,6 +18,7 @@ var (
 	errUnknownPeer = errors.New("forward peer is not in the directory")
 	// errLinkGone: the link of the process that announced a name closed before the forward used it.
 	errLinkGone = errors.New("forward peer process's link closed")
+	errSilent   = errors.New("the machine does not answer on its connection to that node")
 )
 
 // Failure is a forward that failed before any byte reached the visitor, with the stage that failed

@@ -21,6 +21,18 @@ type admitter interface {
 	Admit(name string) error
 }
 
+// silencer says whether the machine behind a key this node holds does not answer on its connection here; it may take a
+// second to find out.
+type silencer interface {
+	Silent(ctx context.Context, key string) bool
+}
+
+// silentHere reports whether a visitor of key is better off at another holder: the machine does not answer here.
+func (m *Mesh) silentHere(ctx context.Context, key string) bool {
+	s, ok := m.cfg.Injector.(silencer)
+	return ok && len(m.dir.Holders(key)) != 0 && s.Silent(ctx, key)
+}
+
 // serveForward is the holder side of a forwarded visitor. The peer must be authenticated by its link and
 // still be in the directory; the Open must name it, carry hop 1 and a key this node serves. A hostname
 // Open carries the ClientHello, and the node acks only when its SNI equals the key and the listener serves
@@ -58,6 +70,11 @@ func (m *Mesh) serveForward(ctx context.Context, l *link, st *yamux.Stream) {
 	if err := m.admitName(open); err != nil {
 		release()
 		refuse(refusalFor(err))
+		return
+	}
+	if !open.Wait && m.silentHere(ctx, open.Name) {
+		release()
+		refuse(nodemesh.RefusalSilent)
 		return
 	}
 	gate := make(chan struct{})

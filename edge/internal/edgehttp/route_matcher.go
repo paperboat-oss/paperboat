@@ -8,6 +8,7 @@ import (
 	"github.com/paperboat-oss/paperboat/shared/nodemesh"
 	runtimewire "github.com/paperboat-oss/paperboat/shared/runtimeattachment"
 
+	"github.com/paperboat-oss/paperboat/edge/internal/datacarrier"
 	"github.com/paperboat-oss/paperboat/edge/internal/route"
 )
 
@@ -108,12 +109,26 @@ func (m *RuntimeRouteMatcher) Match(host, requestPath string) (route.RouteMatch,
 }
 
 func (m *RuntimeRouteMatcher) Acquire(ctx context.Context, host, requestPath string) (*route.StreamLease, route.RouteMatch, error) {
-	leased, entryDone, ok := m.lookup(host, requestPath)
-	if !ok {
-		return nil, route.RouteMatch{}, route.ErrNoMatch
-	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	leased, entryDone, ok := m.lookup(host, requestPath)
+	if ok && !m.registry.answers(host) || !ok && m.registry.JustLost(host) && validRuntimeMatcherPath(requestPath) {
+		// A lease ends with its connection, so the request waits for the one that will serve it.
+		ok = awaitCarrier(ctx, carrierReattachWait, func() bool {
+			if !m.registry.answers(host) {
+				return false
+			}
+			var found bool
+			leased, entryDone, found = m.lookup(host, requestPath)
+			return found
+		})
+		if !ok { // the route exists and its machine is out of reach: not "no such route", and not to be waited for again
+			return nil, route.RouteMatch{}, route.ErrGenerationNotReady
+		}
+	}
+	if !ok {
+		return nil, route.RouteMatch{}, route.ErrNoMatch
 	}
 	streamContext, cancel := context.WithCancelCause(ctx)
 	match := runtimeRouteMatch(leased)
@@ -276,6 +291,38 @@ func (r *DataCarrierRouteRegistry) Moved(host string, assignments *route.Registr
 		}
 	}
 	return moved
+}
+
+// Silent asks the carriers here of host's tunnel and reports that none of their machines answers a visitor. It waits for an
+// answer no longer than ctx and datacarrier.AnswerWait.
+func (r *DataCarrierRouteRegistry) Silent(ctx context.Context, host string, assignments *route.Registry) bool {
+	if r == nil {
+		return false
+	}
+	rules := assignments.HTTPSRules(host)
+	answered := func() bool {
+		silent := false
+		for _, rule := range rules {
+			_, err := r.routeEntries(ctx, rule, "")
+			if err == nil {
+				return true
+			}
+			silent = silent || errors.Is(err, errCarrierSilent)
+		}
+		return !silent
+	}
+	if answered() || awaitCarrier(ctx, datacarrier.AnswerWait, answered) {
+		return false
+	}
+	for _, rule := range rules {
+		entries, _ := r.attachedEntries(ctx, rule, "")
+		for _, entry := range entries {
+			if !entry.server.Overdue() {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // heldKey is the holder key a rule is announced under: its lower-case hostname, or the wildcard key of a one-label wildcard

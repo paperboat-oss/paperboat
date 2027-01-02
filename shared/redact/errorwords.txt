@@ -1322,6 +1322,7 @@ close_status
 closed
 closed_by_peer
 closed_locally
+closed_reason
 closed_to_make_room
 closes
 closing
@@ -1735,6 +1736,7 @@ credential_malformed
 credential_not_current
 credential_not_yet_valid
 credential_reference
+credential_refused
 credential_replayed
 credential_revocation_unavailable
 credential_revoked
@@ -4791,6 +4793,7 @@ nobody
 node
 node_capacity
 node_capacity_daily
+node_doubled
 node_down
 node_generation
 node_heartbeat
@@ -4803,6 +4806,8 @@ node_not_edge
 node_not_verified
 node_observation_stale
 node_prefix
+node_refused
+node_replaced
 nodeauth
 nodedrain
 nodelifecycle
@@ -8575,6 +8580,7 @@ tunnel_origin_unreachable
 tunnel_owner_offline
 tunnel_owner_required
 tunnel_pac
+tunnel_pac_handover
 tunnel_panels
 tunnel_paused
 tunnel_pending

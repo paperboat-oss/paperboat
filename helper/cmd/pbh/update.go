@@ -147,12 +147,19 @@ func updateApply(ctx context.Context, o updateApplyOptions, out io.Writer) error
 		return err
 	}
 	report := requestReport(node, request, target, out)
-	unlock, err := beginUpdate(dir)
+	waiting := saidBy(func(line string) { report("downloading", line, "") }) // the server waits longer for an update that began
+	unlock, err := lockForUpdate(ctx, dir, waiting)
 	if err != nil {
 		report("failed", err.Error(), supportref.New())
 		return err
 	}
 	defer unlock()
+	free, err := lockMachine(ctx, dir, updateCommandName, waiting)
+	if err != nil {
+		report("failed", err.Error(), supportref.New())
+		return err
+	}
+	defer free()
 	if target == version { // a try before this one got that far
 		report("succeeded", "", "")
 		return nil
@@ -288,7 +295,7 @@ func releaseWanted(version string) (string, error) {
 }
 
 // updateStepsFor is the one update path: update-apply (the console's Update button), update-task and `pbh update` run it. report
-// receives each step; the caller decides where it goes.
+// receives each step; the caller decides where it goes, and holds the machine's lock: going back would undo what another command did.
 func updateStepsFor(feed releaseFeed, dir string, u unfinishedUpdate, report func(state, detail, reference string)) (updateSteps, error) {
 	steps, err := updateStepsIn(feed, filepath.Join(dir, "update"), u.To)
 	u.From = version
@@ -502,6 +509,7 @@ func takeOver(ctx context.Context, args []string, timeout time.Duration) error {
 	cmd := exec.CommandContext(install, filepath.Join(defaultBinaries, "pbh"), args...)
 	cmd.Stdout = io.MultiWriter(os.Stdout, &output)
 	cmd.Stderr = cmd.Stdout
+	passMachineLock(cmd)
 	if err := cmd.Run(); err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && exit.ExitCode() == servedExitCode {

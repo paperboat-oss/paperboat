@@ -17,6 +17,7 @@ import (
 
 	"github.com/paperboat-oss/paperboat/shared/edgeports"
 	"github.com/paperboat-oss/paperboat/shared/installation"
+	"github.com/paperboat-oss/paperboat/shared/releaseindex"
 	"github.com/paperboat-oss/paperboat/shared/reporting"
 )
 
@@ -194,6 +195,9 @@ func (c ServerConfig) publishesReleases() bool {
 
 // ReleaseHost is where every pbh of this build gets its updates (main sets it from the build's release address).
 var ReleaseHost string
+
+// ReleaseRepository is the owner/name whose Latest release has the installers (main sets it from the build).
+var ReleaseRepository string
 
 // ReleasesRoot is the host directory the release workflow publishes the signed TUF origin into
 // (.github/workflows/release.yml, as releases/current, swapped atomically). The server and the proxy mount the parent,
@@ -494,6 +498,27 @@ func ownCertificate(c ServerConfig, sites []Site) string {
 	return importCertificate
 }
 
+// installerRoutes answers the install commands: / is install.ps1 for PowerShell ("WindowsPowerShell/5.1…" or "PowerShell/7…" in its
+// User-Agent) and install.sh for everyone else, /selfhost the self-host installer. Nothing of the request is in the address.
+func installerRoutes() string {
+	latest := func(asset string) string { return releaseindex.LatestDownloadURL(ReleaseRepository, asset) }
+	return fmt.Sprintf(`@installers {
+	method GET HEAD
+	path / /selfhost
+}
+handle @installers {
+	route {
+		header Cache-Control "private, max-age=300"
+		header Vary User-Agent
+		@selfhost path /selfhost
+		redir @selfhost %s 302
+		@powershell header User-Agent *PowerShell/*
+		redir @powershell %s 302
+		redir %s 302
+	}
+}`, latest("selfhost-install.sh"), latest("install.ps1"), latest("install.sh"))
+}
+
 // caddyfile is the proxy's whole configuration: automatic HTTPS (HTTP-01/TLS-ALPN, so the names must resolve to this
 // host) for the API, forwarded to the server on loopback, and where releases are published (Hosts) for the download host,
 // whose signed release targets come straight from the published origin. Long edge streams outlive a reload, and Caddy
@@ -541,6 +566,7 @@ func caddyfile(c ServerConfig, route serverRoute, sites ...Site) string {
 		return file
 	}
 	return file + fmt.Sprintf(`%s {
+	%s
 	@targets path /tuf/targets/*
 	handle @targets {
 		root * %s/current
@@ -551,5 +577,5 @@ func caddyfile(c ServerConfig, route serverRoute, sites ...Site) string {
 		%s
 	}
 }
-`, c.Hosts()[1], releasesInContainer, strings.ReplaceAll(upstream, "\n", "\n\t"))
+`, c.Hosts()[1], strings.ReplaceAll(installerRoutes(), "\n", "\n\t"), releasesInContainer, strings.ReplaceAll(upstream, "\n", "\n\t"))
 }

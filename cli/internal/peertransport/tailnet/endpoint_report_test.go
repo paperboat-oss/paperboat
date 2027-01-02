@@ -2,7 +2,9 @@ package tailnet
 
 import (
 	"context"
+	"encoding/json"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -191,6 +193,134 @@ func TestTheFirstEndpointReportWaitsForCandidatesButNotLongerThanTheBound(t *tes
 	if due := a.endpointReportDue(); due == nil || len(*due) != 0 {
 		t.Fatalf("a later empty set was held back: %v", due)
 	}
+}
+
+// During an update a machine has two workers. The old one's network changes after the new one has reported: its addresses must not take the
+// place of the new one's, which would not be sent again. Once no newer worker is left it speaks for the machine again.
+func TestAReplacedWorkerLeavesTheAddressesToTheNewOne(t *testing.T) {
+	processes, machine := t.TempDir(), key.NewNode()
+	var stored []string // what the server holds
+	worker := func(process uint32) (*Authority, *mesh.Server, func() []string) {
+		t.Helper()
+		a, c, signer, _ := networkTestAuthority(t)
+		engine := &mesh.Server{Process: process, ProcessDir: processes, Key: machine, LocalAddr: netip.MustParseAddr("fd7a:115c:a1e0::32"), AllowedPeers: map[key.NodePublic]netip.Addr{}, Logf: func(string, ...any) {}}
+		if err := engine.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = engine.Close() })
+		for deadline := time.Now().Add(10 * time.Second); len(engine.LocalEndpoints()) == 0; time.Sleep(50 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("the engine found no local endpoint")
+			}
+		}
+		a.mu.Lock()
+		a.server = &UDPServer{server: engine}
+		a.mu.Unlock()
+		t.Cleanup(func() { a.mu.Lock(); a.server = nil; a.mu.Unlock() })
+		client := networkAPIFunc{requests: func(r api.PeerNetworkConfigurationRequest) {
+			if r.Endpoints != nil {
+				stored = *r.Endpoints
+			}
+		}, configuration: func(context.Context, string) (string, error) {
+			c.Generation++
+			c.IssuedAt = time.Now().Unix()
+			c.ExpiresAt = c.IssuedAt + 60
+			c.Peers[0].Scopes[0].ExpiresAt = c.ExpiresAt
+			return networkToken(t, signer, c), nil
+		}}
+		return a, engine, func() []string {
+			t.Helper()
+			if err := a.Refresh(t.Context(), client); err != nil {
+				t.Fatal(err)
+			}
+			return stored
+		}
+	}
+	old, _, oldRenews := worker(7)
+	if len(oldRenews()) == 0 {
+		t.Fatal("the only worker did not report its addresses")
+	}
+	_, next, nextRenews := worker(8)
+	want := slices.Clone(nextRenews())
+	if len(want) == 0 || slices.Equal(want, old.localEndpointReport()) {
+		t.Fatalf("the new worker reported %v, want its own addresses", want)
+	}
+	old.endpointsReported([]string{"192.0.2.1:1234"}) // its set is another one since
+	if got := oldRenews(); !slices.Equal(got, want) {
+		t.Fatalf("the replaced worker's renewal left the server with %v, want the new worker's %v", got, want)
+	}
+	if got := nextRenews(); !slices.Equal(got, want) {
+		t.Fatalf("after the new worker's renewal the server holds %v, want %v", got, want)
+	}
+	if err := next.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, own := oldRenews(), old.localEndpointReport(); !slices.Equal(got, own) {
+		t.Fatalf("with the newer worker gone the server holds %v, want the remaining one's %v", got, own)
+	}
+}
+
+// The same for the home relay: every renewal names one, so the replaced worker names the new one's, which that one keeps in the file both
+// have, and leaves it there.
+func TestAReplacedWorkerNamesTheHomeRelayOfTheNewOne(t *testing.T) {
+	a, c, signer, _ := networkTestAuthority(t)
+	processes, machine := t.TempDir(), key.NewNode()
+	start := func(process uint32) *mesh.Server {
+		t.Helper()
+		engine := &mesh.Server{Process: process, ProcessDir: processes, Key: machine, LocalAddr: netip.MustParseAddr("fd7a:115c:a1e0::33"), AllowedPeers: map[key.NodePublic]netip.Addr{}, Logf: func(string, ...any) {}}
+		if err := engine.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = engine.Close() })
+		return engine
+	}
+	engine := start(7)
+	a.mu.Lock()
+	a.server = &UDPServer{server: engine}
+	a.mu.Unlock()
+	t.Cleanup(func() { a.mu.Lock(); a.server = nil; a.mu.Unlock() })
+	const own, other = "node_relay_a", "node_relay_b"
+	a.relay.mu.Lock()
+	a.relay.home = regionalID(own)
+	a.relay.nodes = map[tailcfg.DERPRegionID]RegionalNode{regionalID(own): {NodeID: own}, regionalID(other): {NodeID: other}}
+	a.relay.mu.Unlock()
+	var named string
+	client := networkAPIFunc{requests: func(r api.PeerNetworkConfigurationRequest) { named = r.HomeRelay }, configuration: func(context.Context, string) (string, error) {
+		c.Generation++
+		c.IssuedAt = time.Now().Unix()
+		c.ExpiresAt = c.IssuedAt + 60
+		c.Peers[0].Scopes[0].ExpiresAt = c.ExpiresAt
+		return networkToken(t, signer, c), nil
+	}}
+	renews := func(when, want string) {
+		t.Helper()
+		if err := a.Refresh(t.Context(), client); err != nil {
+			t.Fatal(err)
+		}
+		data, err := a.options.Store.LoadPeerNetworkRelays(a.options.Issuer, a.options.Self.AccountID, a.options.Self.EndpointID, maxPersistedRelaysBytes)
+		var saved persistedRelays
+		if err != nil || json.Unmarshal(data, &saved) != nil {
+			t.Fatalf("%s: the relay file: %v", when, err)
+		}
+		if named != want || saved.Home != want {
+			t.Errorf("%s: the renewal named %q and the file has %q, want %q", when, named, saved.Home, want)
+		}
+	}
+	renews("the only worker", own)
+	next := start(8)
+	data, err := json.Marshal(persistedRelays{Home: other}) // as the new worker saves the home it moved to
+	if err == nil {
+		err = a.options.Store.SavePeerNetworkRelays(a.options.Issuer, a.options.Self.AccountID, a.options.Self.EndpointID, data)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	renews("replaced", other)
+	renews("replaced, again", other)
+	if err := next.Close(); err != nil {
+		t.Fatal(err)
+	}
+	renews("the new worker is gone", own)
 }
 
 // Each replaced grant is refused by the relays for seconds and the engine drops its relay regions; the report must

@@ -1,3 +1,5 @@
+<!-- The title is the commit message: type(area): what changes, e.g. fix(edge): keep tunnels alive after a reconnect (CONTRIBUTING.md). -->
+
 ## What and why
 
 <!-- What broke or is missing, the cause, and the change. Link the issue if there is one. -->

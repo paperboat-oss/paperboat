@@ -65,6 +65,8 @@ type SharedTLSListener struct {
 	routeGrace   func() time.Duration
 	holdableName func(string) bool
 	moved        func(string) bool // PublicTCPListenerConfig.Moved
+	silent       func(context.Context, string) bool
+	justLost     func(string) bool
 	held         *holdSet
 	// handshakes is the per-address TLS handshake rate. A name has no connection limit: floods are bounded per
 	// client address.
@@ -271,9 +273,10 @@ func (l *SharedTLSListener) dispatch(conn net.Conn, forwarded bool) {
 		return
 	}
 	decisions, https, infrastructureHTTPS, authorizedHTTPS, selected := adm.decisions, adm.https, adm.infrastructureHTTPS, adm.authorizedHTTPS, adm.selected
-	// The machine moved: a new visitor goes to the edge it is on now. Until that one serves the name, this one does.
+	// The machine moved, or does not answer here: a new visitor goes to the edge it is on now. Until that one serves the name,
+	// this one does.
 	if !forwarded && hooks != nil && hooks.Forwarder != nil && len(hooks.Forwarder.Holders(host)) != 0 &&
-		(l.moved != nil && l.moved(host) || selected != nil && l.routes.serverFor(*selected).Moved()) && l.forwardVisitor(hooks, conn, replay, host, true) {
+		(l.moved != nil && l.moved(host) || selected != nil && l.routes.serverFor(*selected).Moved() || l.silentHere(l.ctx, host, selected)) && l.forwardVisitor(hooks, conn, replay, host, true) {
 		owned = false
 		return
 	}
@@ -299,7 +302,8 @@ func (l *SharedTLSListener) dispatch(conn net.Conn, forwarded bool) {
 	}
 	if !authorizedHTTPS && !infrastructureHTTPS {
 		// A stopped tunnel no holder took above gets TLS for its "machine offline" page, at once instead of a 404.
-		if l.tunnelOffline(host) || l.awaitAdmission(conn, host, hostInDecisions(decisions, host), https) {
+		// A machine that just lost its connection is waited for there, and is not "not found" either.
+		if l.tunnelOffline(host) || l.justLost != nil && l.justLost(host) || l.awaitAdmission(conn, host, hostInDecisions(decisions, host), https) {
 			authorizedHTTPS = true
 		} else {
 			if l.holdableName != nil && l.holdableName(host) {

@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
-	"strings"
 	"sync"
 	"time"
 
@@ -21,49 +20,22 @@ import (
 // exact names go, still encrypted, to that server's HTTPS proxy. The names come from pbh, not from the server, so they
 // are served while the server restarts. The proxy learns the visitor's address from a PROXY protocol header.
 type LocalHTTPS struct {
-	address string
-	names   map[string]bool
+	rule *httptransport.LocalHTTPS
 
 	mu      sync.Mutex
 	open    map[net.Conn]struct{}
 	stopped bool
 }
 
-const localHTTPSDialTimeout = 3 * time.Second
-
-// ParseLocalHTTPS reads "ADDRESS NAME...", the proxy's loopback address and the names; "" is no rule.
-func ParseLocalHTTPS(value string) (*LocalHTTPS, error) {
-	fields := strings.Fields(value)
-	if len(fields) == 0 {
-		return nil, nil
+// NewLocalHTTPS serves rule; nil is no rule.
+func NewLocalHTTPS(rule *httptransport.LocalHTTPS) *LocalHTTPS {
+	if rule == nil {
+		return nil
 	}
-	address, err := netip.ParseAddrPort(fields[0])
-	if err != nil || !address.Addr().IsLoopback() || address.Port() == 0 {
-		return nil, fmt.Errorf("local HTTPS: %q is not a loopback address with a port", fields[0])
-	}
-	if len(fields) == 1 {
-		return nil, errors.New("local HTTPS: no names")
-	}
-	l := &LocalHTTPS{address: address.String(), names: map[string]bool{}, open: map[net.Conn]struct{}{}}
-	for _, name := range fields[1:] {
-		if !validSNIHostname(name) {
-			return nil, fmt.Errorf("local HTTPS: %q is not a lowercase host name", name)
-		}
-		l.names[name] = true
-	}
-	return l, nil
+	return &LocalHTTPS{rule: rule, open: map[net.Conn]struct{}{}}
 }
 
-func (l *LocalHTTPS) serves(host string) bool { return l != nil && l.names[host] }
-
-// Dial is how this edge reaches its control plane: a name of this rule is dialed at the proxy itself, not through port 443,
-// which this edge opens only after it asked the control plane. Any other address is dialed as it is.
-func (l *LocalHTTPS) Dial(ctx context.Context, network, address string) (net.Conn, error) {
-	if host, _, err := net.SplitHostPort(address); err == nil && l.serves(host) {
-		return (&net.Dialer{Timeout: localHTTPSDialTimeout}).DialContext(ctx, "tcp", l.address)
-	}
-	return httptransport.DialIPv4First(ctx, network, address)
-}
+func (l *LocalHTTPS) serves(host string) bool { return l != nil && l.rule.Serves(host) }
 
 // pass carries visitor, whose ClientHello it replays, until either side ends. It owns visitor, which track counted.
 func (l *LocalHTTPS) pass(ctx context.Context, visitor net.Conn) error {
@@ -76,8 +48,8 @@ func (l *LocalHTTPS) pass(ctx context.Context, visitor net.Conn) error {
 	}
 	client = netip.AddrPortFrom(client.Addr().Unmap().WithZone(""), client.Port())
 	target = netip.AddrPortFrom(target.Addr().Unmap().WithZone(""), target.Port())
-	dialer := net.Dialer{Timeout: localHTTPSDialTimeout}
-	connection, err := dialer.DialContext(ctx, "tcp", l.address)
+	dialer := net.Dialer{Timeout: httptransport.LocalHTTPSDialTimeout}
+	connection, err := dialer.DialContext(ctx, "tcp", l.rule.Address)
 	if err != nil {
 		return fmt.Errorf("local HTTPS: %w", err)
 	}

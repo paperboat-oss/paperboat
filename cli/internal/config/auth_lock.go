@@ -10,13 +10,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/paperboat-oss/paperboat/cli/internal/filelock"
 	"github.com/paperboat-oss/paperboat/shared/diagnosticlog"
 )
-
-const sharedLockRemoteStaleAfter = 30 * time.Minute
 
 // A creator normally writes owner.json immediately. Allow its full acquisition
 // budget before reclaiming an empty directory left by an interrupted process.
@@ -40,7 +39,10 @@ type sharedLock struct {
 	path  string
 	token string
 	local *sync.Mutex
-	held  func() // gives the file lock back; nil without one
+	held  func() error // gives the file lock back; nil without one
+	stop  func()       // ends the beat; nil without one
+
+	beaten atomic.Int64 // when this holder last beat, by the clock that goes on while the computer sleeps
 }
 
 var sharedLockMu sync.Map
@@ -112,6 +114,7 @@ func (l *sharedLock) Lock() error {
 	// Longer than a holder's 30 s refresh request plus its keychain writes, so waiters outlast a slow holder.
 	deadline := time.Now().Add(sharedLockWait)
 	var lastOwnerErr error
+	var watch beatWatch
 	var invalidSince time.Time // since when every inspection of the other process's lock directory failed
 	for {
 		if err := createSharedLockDirectory(l.path); err == nil {
@@ -121,7 +124,7 @@ func (l *sharedLock) Lock() error {
 				err = writeSharedLockOwner(filepath.Join(l.path, "owner.json"), append(encoded, '\n'))
 			}
 			if err != nil {
-				defer l.releaseKernelLock()
+				defer l.releaseKernelLock(true)
 				writeErr := safeConfigCause("shared credential lock owner could not be written", err)
 				if cleanupErr := cleanupNewSharedLock(l.path); cleanupErr != nil {
 					writeErr = errors.Join(writeErr, safeConfigCause("failed shared credential lock could not be cleaned up", cleanupErr))
@@ -129,6 +132,7 @@ func (l *sharedLock) Lock() error {
 				return writeErr
 			}
 			locked = true
+			l.startBeat()
 			return nil
 		} else if sharedLockBeingRemoved(err) {
 			if invalidSince.IsZero() {
@@ -160,8 +164,12 @@ func (l *sharedLock) Lock() error {
 		invalidSince = time.Time{}
 		stale, err := sharedLockIsStale(l.path, hostname)
 		lastOwnerErr = err
-		if err == nil && (stale || movedOwnerGone(l.path, hostname) && false) {
-			reclaimed, err := reclaimSharedLock(l.path, hostname, deadline)
+		silent := ""
+		if beat := foreignBeat(l.path, hostname); watch.silentFor(beat) >= sharedLockSilence {
+			silent = beat
+		}
+		if err == nil && (stale || silent != "" || movedOwnerGone(l.path, hostname)) {
+			reclaimed, err := reclaimSharedLock(l.path, hostname, silent, deadline)
 			if reclaimed {
 				continue
 			}
@@ -179,7 +187,8 @@ func (l *sharedLock) Lock() error {
 
 // reclaimSharedLock removes a stale lock. One waiter at a time judges and removes: between an unserialized waiter's
 // judgement and its removal another waiter could reclaim the lock and own it, and the live owner's directory was removed.
-func reclaimSharedLock(path, hostname string, deadline time.Time) (reclaimed bool, resultErr error) {
+// silent is the value an owner elsewhere stopped at, "" for any other.
+func reclaimSharedLock(path, hostname, silent string, deadline time.Time) (reclaimed bool, resultErr error) {
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 	release, err := filelock.Lock(ctx, strings.TrimSuffix(path, ".d"))
@@ -188,7 +197,8 @@ func reclaimSharedLock(path, hostname string, deadline time.Time) (reclaimed boo
 	}
 	defer func() { resultErr = errors.Join(resultErr, release()) }()
 	stale, err := sharedLockIsStale(path, hostname)
-	if err != nil || !stale && !movedOwner(path, hostname) { // this process holds the file lock of a moved owner now
+	silence := silent != "" && foreignBeat(path, hostname) == silent
+	if err != nil || !stale && !silence && !movedOwner(path, hostname) { // this process holds the file lock of a moved owner now
 		return false, err
 	}
 	_, ownerErr := os.Lstat(filepath.Join(path, "owner.json"))
@@ -221,15 +231,8 @@ func (l *sharedLock) holdKernelLock() string {
 	if err != nil {
 		return ""
 	}
-	l.held = func() { filelock.Remove(path, release) }
+	l.held = release
 	return kernel
-}
-
-func (l *sharedLock) releaseKernelLock() {
-	if l.held != nil {
-		l.held()
-		l.held = nil
-	}
 }
 
 // movedOwner reports whether the owner held the file lock on this kernel under another host name: another container on the
@@ -276,15 +279,17 @@ func sharedLockIsStale(path, hostname string) (bool, error) {
 		return time.Since(info.ModTime()) > sharedLockOwnerlessStaleAfter, nil
 	}
 	if owner.Hostname != hostname {
-		return time.Since(owner.CreatedAt) > sharedLockRemoteStaleAfter, nil
+		return false, nil // its beat or its file lock says it
 	}
 	// A recycled PID belongs to a process that started after the lock was created; its owner is gone.
 	return !processAlive(owner.PID) || processStartedAfter(owner.PID, owner.CreatedAt), nil
 }
 
 func (l *sharedLock) Unlock() error {
+	l.stopBeat()
+	ours := false
 	defer func() {
-		l.releaseKernelLock()
+		l.releaseKernelLock(ours)
 		if l.local != nil {
 			l.local.Unlock()
 		}
@@ -309,6 +314,7 @@ func (l *sharedLock) Unlock() error {
 	if owner.Token != l.token {
 		return nil
 	}
+	ours = true
 	if err := removeSharedLock(l.path); err != nil {
 		return safeConfigCause("shared credential lock could not be removed", err)
 	}

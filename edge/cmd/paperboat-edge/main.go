@@ -27,6 +27,7 @@ import (
 	"github.com/paperboat-oss/paperboat/shared/buildinfo"
 	"github.com/paperboat-oss/paperboat/shared/edgeports"
 	"github.com/paperboat-oss/paperboat/shared/health"
+	"github.com/paperboat-oss/paperboat/shared/httptransport"
 	"github.com/paperboat-oss/paperboat/shared/logging"
 	sharedmetrics "github.com/paperboat-oss/paperboat/shared/metrics"
 	"github.com/paperboat-oss/paperboat/shared/safego"
@@ -358,7 +359,7 @@ func buildServiceAssembly(cfg config.Config, deployment config.Deployment, carri
 	if err != nil {
 		return nil, err
 	}
-	localHTTPS, err := edgehttp.ParseLocalHTTPS(os.Getenv(edgeports.LocalHTTPSEnv))
+	localHTTPS, err := httptransport.ParseLocalHTTPS(os.Getenv(edgeports.LocalHTTPSEnv))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", edgeports.LocalHTTPSEnv, err)
 	}
@@ -578,9 +579,11 @@ func buildServiceAssembly(cfg config.Config, deployment config.Deployment, carri
 		}
 		return false
 	}
-	publicTCP, err := edgehttp.NewPublicTCPListeners(edgehttp.PublicTCPListenerConfig{Local: localHTTPS, Maintenance: maintenanceMode, Entries: ingressAuthority.Entries, RouteGrace: routeGrace, HoldableName: holdableName, Moved: func(host string) bool {
+	publicTCP, err := edgehttp.NewPublicTCPListeners(edgehttp.PublicTCPListenerConfig{Local: edgehttp.NewLocalHTTPS(localHTTPS), Maintenance: maintenanceMode, Entries: ingressAuthority.Entries, RouteGrace: routeGrace, HoldableName: holdableName, Moved: func(host string) bool {
 		return runtimeRoutes.Moved(host) || durableRoutes.Moved(host, canonicalRoutes)
-	}, OnFailure: reportPublicTCPFailure(reporter), UnknownNameTLS: certificateSelector.WildcardTLSConfig(), ListenHost: publicListenHost, InfrastructureHostname: deployment.ConnectorAdvertiseHost, CarrierTunnelHostname: tunnelHost, Relay: ownRelay(deployment.SelfHosted, typedMetrics), Authority: ingressAuthority, Routes: durableRoutes, Interval: deployment.ControlInterval, StateDir: filepath.Dir(cfg.StatePath)})
+	}, Silent: func(ctx context.Context, host string) bool {
+		return runtimeRoutes.Silent(ctx, host) || durableRoutes.Silent(ctx, host, canonicalRoutes)
+	}, JustLost: runtimeRoutes.JustLost, OnFailure: reportPublicTCPFailure(reporter), UnknownNameTLS: certificateSelector.WildcardTLSConfig(), ListenHost: publicListenHost, InfrastructureHostname: deployment.ConnectorAdvertiseHost, CarrierTunnelHostname: tunnelHost, Relay: ownRelay(deployment.SelfHosted, typedMetrics), Authority: ingressAuthority, Routes: durableRoutes, Interval: deployment.ControlInterval, StateDir: filepath.Dir(cfg.StatePath)})
 	if err != nil {
 		return nil, fmt.Errorf("configure public TCP listeners: %w", err)
 	}

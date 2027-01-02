@@ -46,6 +46,7 @@ func (s ProfileStore) managedSSHIdentity(ref string, lock credentialLock) (ident
 	if err := lock.Lock(); err != nil {
 		return ManagedSSHIdentity{}, fmt.Errorf("lock managed SSH identity: %w", err)
 	}
+	s = s.under(lock)
 	defer func() {
 		resultErr = errors.Join(resultErr, lock.Unlock())
 		if resultErr != nil {

@@ -73,8 +73,31 @@ func restoreCommand(ctx context.Context, o restoreOptions, out io.Writer) error 
 	if err != nil {
 		return usage(err.Error())
 	}
-	if os.Geteuid() != 0 {
+	if !isRoot() {
 		return elevatedHere(ctx, out)
+	}
+	// The question comes before the locks: an open one must not keep every apply and update waiting.
+	asks, asked := o.to != "" && o.from == "" && !o.yes && !o.undo, false
+	if asks && database.Unfinished() == nil {
+		if file, err := settings.Load(settingsPath); err == nil && runsHere(file) {
+			if err := askGoBack(ctx, file, at, out); err != nil {
+				return err
+			}
+			asked = true
+		}
+	}
+	unlock, err := lockMachineAndUpdates(ctx, defaultState, "pbh restore", out)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := database.Unfinished(); err != nil && !o.undo {
+		return withMessage("a restore was cut off here: run pbh restore --undo first", err)
+	}
+	file, err := settings.Load(settingsPath)
+	here := err == nil && runsHere(file)
+	if asks && asked != here {
+		return commandError("Another command changed this machine meanwhile, so nothing was changed. Run pbh restore again")
 	}
 	if err := servicePackageReady(filepath.Join(defaultBinaries, "pbh")); err != nil {
 		return err
@@ -82,19 +105,15 @@ func restoreCommand(ctx context.Context, o restoreOptions, out io.Writer) error 
 	if o.undo {
 		return undoRestore(ctx, defaultState, out)
 	}
-	if err := database.Unfinished(); err != nil {
-		return withMessage("a restore was cut off here: run pbh restore --undo first", err)
-	}
-	file, err := settings.Load(settingsPath)
 	switch {
-	case err == nil && (containers.ServerInstalled(defaultState) || databaseAlone(file)):
+	case here:
 		if o.from != "" {
 			return commandError("a Paperboat runs on this machine. --from is for a new one; to go back in time here, use --to")
 		}
 		if o.to == "" {
 			return usage("a Paperboat runs on this machine. Say how far to go back: pbh restore --to '2026-12-22 14:30'")
 		}
-		return goBack(ctx, defaultState, file, at, o.yes, out)
+		return goBack(ctx, defaultState, file, at, out)
 	case !errors.Is(err, os.ErrNotExist):
 		return commandError(settingsPath + " is there already. A restore needs a machine without a Paperboat: move that file away, or run pbh uninstall --remove-data")
 	}
@@ -120,6 +139,11 @@ func restoreCommand(ctx context.Context, o restoreOptions, out io.Writer) error 
 		return err
 	}
 	return stopped(r.run(ctx))
+}
+
+// runsHere reports whether this machine runs a Paperboat, which a restore takes back in time.
+func runsHere(file *settings.File) bool {
+	return containers.ServerInstalled(defaultState) || databaseAlone(file)
 }
 
 // parseMoment reads a time as people write it; the zero time is the newest state.
@@ -534,6 +558,7 @@ func (r *restore) finish(ctx context.Context) error {
 var runApply = func(ctx context.Context, out io.Writer, flags ...string) error {
 	cmd := exec.CommandContext(ctx, filepath.Join(defaultBinaries, "pbh"), append([]string{"apply"}, flags...)...)
 	cmd.Stdout, cmd.Stderr = out, os.Stderr
+	passMachineLock(cmd)
 	return cmd.Run()
 }
 
@@ -565,8 +590,8 @@ var takeRelease = func(ctx context.Context, dir, target string, out io.Writer) e
 	return placeRelease(binary)
 }
 
-// goBack returns the database of this machine to an earlier moment. The settings and keys stay as they are.
-func goBack(ctx context.Context, dir string, file *settings.File, at time.Time, yes bool, out io.Writer) error {
+// canGoBack reports why the database of this machine cannot be taken back in time.
+func canGoBack(file *settings.File) error {
 	if !databaseIn(file) {
 		return commandError("pbh does not run your database, so it cannot take it back in time: whoever runs it can")
 	}
@@ -575,15 +600,29 @@ func goBack(ctx context.Context, dir string, file *settings.File, at time.Time, 
 	} else if b.Schedule == "" {
 		return commandError("there are no backups to go back to: " + installation.BackupToPrefix + "TYPE names no place")
 	}
-	if !yes {
-		if !isTerminal(os.Stdin) {
-			return usage("say --yes to replace the database without a question")
-		}
-		answer, err := terminalAsker(ctx, out).choose("Go back to "+shownMoment(at)+"?", "Everything that changed after it is taken back for everybody. Paperboat is away for a few minutes. The present database is kept for a week.", "no",
-			yesOrNo("Yes, go back", "No"))
-		if err != nil || answer != "yes" {
-			return stopped(errors.Join(err, notWanted(answer)))
-		}
+	return nil
+}
+
+// askGoBack returns nil when the person wants the database replaced.
+func askGoBack(ctx context.Context, file *settings.File, at time.Time, out io.Writer) error {
+	if err := canGoBack(file); err != nil {
+		return err
+	}
+	if !isTerminal(os.Stdin) {
+		return usage("say --yes to replace the database without a question")
+	}
+	answer, err := terminalAsker(ctx, out).choose("Go back to "+shownMoment(at)+"?", "Everything that changed after it is taken back for everybody. Paperboat is away for a few minutes. The present database is kept for a week.", "no",
+		yesOrNo("Yes, go back", "No"))
+	if err != nil || answer != "yes" {
+		return stopped(errors.Join(err, notWanted(answer)))
+	}
+	return nil
+}
+
+// goBack returns the database of this machine to an earlier moment. The settings and keys stay as they are.
+func goBack(ctx context.Context, dir string, file *settings.File, at time.Time, out io.Writer) error {
+	if err := canGoBack(file); err != nil { // again: the settings may have changed since the question
+		return err
 	}
 	server := containers.ServerInstalled(dir)
 	stop := func(ctx context.Context) error {

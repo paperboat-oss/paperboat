@@ -64,6 +64,7 @@ func (s ProfileStore) WithBrowserLogin(issuer string, fn func(*BrowserLoginState
 	} else if err != nil {
 		return err
 	}
+	s = s.under(lock)
 	defer func() { resultErr = errors.Join(resultErr, lock.Unlock()) }()
 	ref := s.browserLoginRef(normalized)
 	// A pending sign-in that cannot be read back (damaged, or in a store that is unreachable now) is

@@ -169,9 +169,28 @@ type AppDevice struct {
 	PushAddress string `json:"push_address,omitempty"`
 }
 
+// phoneVisitHeader says which visit of a phone a request belongs to.
+const phoneVisitHeader = "X-Paperboat-Phone-Visit"
+
+type phoneVisitKey struct{}
+
+// WithPhoneVisit names the phone's visit in the account wait and the goodbye sent with ctx. The phone numbers its visits in
+// rising order, so the server knows a goodbye that arrives after the next visit has begun.
+func WithPhoneVisit(ctx context.Context, visit int64) context.Context {
+	return context.WithValue(ctx, phoneVisitKey{}, visit)
+}
+
+func phoneVisit(ctx context.Context) http.Header {
+	visit, ok := ctx.Value(phoneVisitKey{}).(int64)
+	if !ok {
+		return nil
+	}
+	return http.Header{phoneVisitHeader: {strconv.FormatInt(visit, 10)}}
+}
+
 // SetAppDevice is PUT /v1/apps/{id}/device, for the calling phone itself.
 func (c *Client) SetAppDevice(ctx context.Context, appID string, device AppDevice) error {
-	return c.do(ctx, http.MethodPut, "/v1/apps/"+url.PathEscape(appID)+"/device", device, nil)
+	return c.doWithHeaders(ctx, http.MethodPut, "/v1/apps/"+url.PathEscape(appID)+"/device", device, nil, phoneVisit(ctx))
 }
 
 // AppTerminal is a terminal of the phone's person that needs them ("needs_you") or finished long work ("done").

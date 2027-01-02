@@ -7,6 +7,8 @@ import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Looper
 import cloud.paperboat.app.notify.Notices
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -107,6 +109,44 @@ class PaperboatVpnServiceTest {
         }
         assertTrue(shadowOf(controller.get()).isStoppedBySelf)
         assertNull(manager.getNotification(VpnNotification.ID))
+    }
+
+    /** Off, then quickly on: the stop that is still running must not end the service the new start runs in. */
+    @Test
+    fun aStartThatArrivesWhileTheVpnStopsStaysOn() {
+        val controller = Robolectric.buildService(PaperboatVpnService::class.java, Intent()).create()
+        val service = controller.get()
+        val shadow = shadowOf(service)
+        val (stopping, stopped, goOn) = List(3) { CountDownLatch(1) }
+        PaperboatVpnService.worker.execute { stopping.await() }
+        service.onStartCommand(PaperboatVpnService.stopIntent(context), 0, 1)
+        PaperboatVpnService.worker.execute { stopped.countDown(); goOn.await() } // the new start's own work waits here
+        service.onStartCommand(Intent(), 0, 2)
+        stopping.countDown()
+        try {
+            assertTrue(stopped.await(10, TimeUnit.SECONDS))
+            idle()
+            assertFalse("the service was stopped", shadow.isStoppedBySelf)
+            assertFalse("the service left the foreground", shadow.isForegroundStopped)
+            assertEquals("starting", VpnStatus.phase)
+        } finally {
+            goOn.countDown()
+            PaperboatVpnService.worker.submit {}.get(10, TimeUnit.SECONDS) // nothing of it runs into the next test
+            idle()
+        }
+    }
+
+    /** A start Android has not delivered yet: the service ends only by the newest start it knows, which Android then refuses. */
+    @Test
+    fun aStopEndsOnlyTheStartsThatArrived() {
+        val controller = Robolectric.buildService(PaperboatVpnService::class.java, Intent()).create()
+        controller.get().onStartCommand(PaperboatVpnService.stopIntent(context), 0, 7)
+        val deadline = System.currentTimeMillis() + 2_000
+        while (!shadowOf(controller.get()).isStoppedBySelf && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20)
+            idle()
+        }
+        assertEquals(7, shadowOf(controller.get()).stopSelfResultId)
     }
 
     /** "Stop using it" on a notice that outlived the VPN: nothing is turned on for it, and the service goes again. */

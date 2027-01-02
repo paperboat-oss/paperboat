@@ -20,12 +20,14 @@ import (
 )
 
 const (
-	stateDir  = "/var/lib/paperboat/backup"
 	cronFile  = "/etc/cron.d/paperboat-backup"
 	pgbrConf  = pgbackrestDir + "/pgbackrest.conf"
 	asyncLog  = "/var/log/pgbackrest/paperboat-archive-push-async.log"
 	logWindow = 256 << 10
 )
+
+// stateDir is replaced by tests.
+var stateDir = "/var/lib/paperboat/backup"
 
 // applied is what SetBackups last put in place completely; it holds the places' credentials and is owner-only.
 type applied struct {
@@ -124,6 +126,9 @@ func followPlan(ctx context.Context, out io.Writer, release string, current Back
 		return current, nil // a pbh apply or an earlier check is at it
 	}
 	defer unlock()
+	if !exists(filepath.Join(stateDir, "applied.json")) {
+		return current, nil // switched off since this check began
+	}
 	port, err := clusterPort()
 	if err != nil {
 		return current, nil // the check itself says that the database does not answer
@@ -237,6 +242,11 @@ func backupsOff(ctx context.Context) error {
 			return fmt.Errorf("restart the database: %w", err)
 		}
 	}
+	free, err := lockState("memory.lock", true) // a backup that still runs writes before this or not at all (remember)
+	if err != nil {
+		return err
+	}
+	defer free()
 	return removeFiles(filepath.Join(stateDir, "applied.json"), filepath.Join(stateDir, "memory.json"), filepath.Join(stateDir, "state.json"))
 }
 
@@ -342,13 +352,17 @@ func (m *memory) record(step string, err error, now time.Time) {
 	m.Failures[step] = failure{At: now.UTC(), Message: failureText[step]}
 }
 
-// remember changes memory.json under a lock: a check runs every five minutes, also while a long backup does.
+// remember changes memory.json under a lock: a check runs every five minutes, also while a long backup does. Once backups are switched
+// off it does nothing, because nobody would keep what it writes up to date.
 func remember(change func(*memory)) error {
 	unlock, err := lockState("memory.lock", true)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	if !exists(filepath.Join(stateDir, "applied.json")) {
+		return nil
+	}
 	path := filepath.Join(stateDir, "memory.json")
 	var m memory
 	if err := readJSON(path, &m); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -387,7 +401,7 @@ func check(ctx context.Context, out io.Writer, release string, b Backups, step s
 			s, sampleErr = takeSample(ctx, len(b.Places))
 		}
 	}
-	var report state
+	var writeErr error
 	err := remember(func(m *memory) {
 		var found map[string]string
 		if sampleErr != nil {
@@ -406,12 +420,9 @@ func check(ctx context.Context, out io.Writer, release string, b Backups, step s
 		if needsFull {
 			found["backup_fresh"] = strings.TrimPrefix(found["backup_fresh"]+"; changes were lost while a backup place was away, a new full backup is needed", "; ")
 		}
-		report = buildState(*m, found, time.Now())
+		writeErr = writeState(filepath.Join(stateDir, "state.json"), buildState(*m, found, time.Now()), 0o644)
 	})
-	if err != nil {
-		return err
-	}
-	return writeState(filepath.Join(stateDir, "state.json"), report, 0o644)
+	return errors.Join(err, writeErr)
 }
 
 // state is /var/lib/paperboat/backup/state.json. It holds no secrets, host or bucket names, or tool output.

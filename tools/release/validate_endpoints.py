@@ -39,7 +39,7 @@ def release(env):
 def host(env):
     value = env.get("RELEASE_HOST", "")
     if not value or value != value.strip() or any(c.isspace() for c in value) or "/" in value or ":" in value:
-        raise ValueError("PAPERBOAT_RELEASE_HOST must be a canonical SSH host name or IPv4 address")
+        raise ValueError("PAPERBOAT_RELEASE_HOST must be the name of the release host in the tailnet")
     return {"release_host": value}
 
 

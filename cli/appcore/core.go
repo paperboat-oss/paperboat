@@ -36,6 +36,7 @@ import (
 	"github.com/paperboat-oss/paperboat/cli/internal/splitdns"
 	"github.com/paperboat-oss/paperboat/cli/internal/tunnel"
 	"github.com/paperboat-oss/paperboat/shared/capver"
+	"github.com/paperboat-oss/paperboat/shared/httptransport"
 	"github.com/paperboat-oss/paperboat/shared/maintenance"
 	"github.com/paperboat-oss/paperboat/shared/sshnames"
 	"github.com/paperboat-oss/paperboat/shared/supportref"
@@ -72,8 +73,9 @@ type Core struct {
 	platform     Platform
 	store        config.ProfileStore
 	http         *http.Client
-	reportsVia   http.RoundTripper // error reports to the account's own server: apart from http, whose brake and maintenance watch act on what the app asked for
-	tls          *tls.Config       // peer relays and control plane: TLS 1.3 only, like the daemon (daemoncmd/main.go:283-290)
+	connections  *serverConnections // what http sends over
+	reportsVia   http.RoundTripper  // error reports to the account's own server: apart from http, whose brake and maintenance watch act on what the app asked for
+	tls          *tls.Config        // peer relays and control plane: TLS 1.3 only, like the daemon (daemoncmd/main.go:283-290)
 
 	lifetime context.Context
 	stop     context.CancelFunc
@@ -135,7 +137,7 @@ type Core struct {
 
 	scopes    atomic.Uint64 // hands out inventory generations: one per session and per workspace switch
 	switching sync.Mutex    // one workspace switch at a time (workspace.go)
-	vpnMu     sync.Mutex    // StopVPN and the stack rebuild of a switch, one at a time (vpn.go)
+	vpnMu     sync.Mutex    // StartVPN, StopVPN and the stack rebuild of a switch, one at a time (vpn.go)
 	// filesMu orders the session's saved files (workspace choice, pinned domain): written only while their session is
 	// current, removed by sign-out, so a late write never brings one back. Held without c.mu across the file I/O.
 	filesMu sync.Mutex
@@ -170,13 +172,18 @@ func New(dataDir, serverURL, deviceName string, platform Platform) (*Core, error
 	}
 	lifetime, stop := context.WithCancel(context.Background())
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: rootsWith(androidUserCAs())}
+	health := httptransport.DevelopmentConfig()
+	connections := newServerConnections(func() *http.Transport {
+		return &http.Transport{TLSClientConfig: tlsConfig.Clone(), Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 15 * time.Second,
+			HTTP2: &http.HTTP2Config{SendPingTimeout: health.HealthCheckInterval, PingTimeout: health.HealthCheckTimeout}} // one that died silently is replaced
+	})
 	c := &Core{
 		names:   new(sshnames.Checker),
 		proofs:  map[string]*privatedomain.Proof{},
 		dataDir: dataDir, slot: slot, issuer: issuer, buildIssuer: build, customServer: issuer != build, deviceName: strings.TrimSpace(deviceName),
 		platform: platform, store: slotStore(dataDir, platform, slot),
-		tls:        tlsConfig,
-		http:       &http.Client{Timeout: 60 * time.Second, Transport: capver.Transport(&http.Transport{TLSClientConfig: tlsConfig.Clone(), Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 15 * time.Second})}, // capver: signed peer configs then carry the home relay (shared/peernetwork/capver.go:26)
+		tls: tlsConfig, connections: connections,
+		http:       &http.Client{Timeout: 60 * time.Second, Transport: capver.Transport(connections)}, // capver: signed peer configs then carry the home relay (shared/peernetwork/capver.go:26)
 		reportsVia: &http.Transport{TLSClientConfig: tlsConfig.Clone(), Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true, IdleConnTimeout: 30 * time.Second},
 		lifetime:   lifetime, stop: stop,
 		terminals: map[string]*terminal{}, transfers: map[string]*transfer{}, downloads: make(chan struct{}, maxDownloads),
@@ -336,12 +343,12 @@ func (c *Core) state(a arguments) (any, error) {
 // Close stops every terminal, transfer and the VPN. Kotlin calls it when the process ends.
 func (c *Core) Close() {
 	c.stopDiagnostics()
-	c.StopVPN()
+	c.stop() // first: no session is loaded again from here on
 	c.mu.Lock()
 	s := c.session
 	c.session = nil
 	c.mu.Unlock()
-	c.stop()
+	c.StopVPN() // after the session went: a VPN still starting either is stopped here or finds it gone
 	if s != nil {
 		s.close()
 	}

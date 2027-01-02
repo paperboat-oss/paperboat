@@ -30,7 +30,7 @@ func (s ProfileStore) writeRefreshAttempt(issuer string, attempt refreshAttempt)
 	if err != nil {
 		return err
 	}
-	return atomicWrite(s.refreshAttemptPath(issuer), body, 0600)
+	return s.writeFile(s.refreshAttemptPath(issuer), body)
 }
 
 func (s ProfileStore) loadRefreshAttempt(issuer string) (refreshAttempt, error) {
@@ -81,7 +81,7 @@ func (s ProfileStore) clearRefreshAttempt(issuer string, attempt refreshAttempt)
 	if err := s.Secrets.Delete(attempt.SecretRef); err != nil && !credentialAbsenceOnly(err) {
 		return err
 	}
-	if err := os.Remove(s.refreshAttemptPath(issuer)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := s.removeFile(s.refreshAttemptPath(issuer)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil

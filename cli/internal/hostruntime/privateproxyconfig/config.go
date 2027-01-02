@@ -224,6 +224,21 @@ func (m *Manager) Recover(ctx context.Context) (resultErr error) {
 	return m.restoreJournal(ctx, j)
 }
 
+// Installed reports that the PAC of a finished Install or Refresh, also of a process before this one, is still the setting.
+func (m *Manager) Installed(ctx context.Context) (installed bool, resultErr error) {
+	defer protectProxyResult(&resultErr)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j, err := m.read()
+	if proxyMissingOnly(err) {
+		return false, nil
+	}
+	if err != nil || j.Adapter != m.adapter.Name() || j.Phase != "applied" {
+		return false, err
+	}
+	return m.ownsJournal(ctx, j)
+}
+
 // giveUp forgets an install whose setting the user changed since: it is theirs, and the next install starts from it. While one
 // of its fields still uses a PAC of Paperboat's, it stays a conflict.
 func (m *Manager) giveUp(ctx context.Context) error {

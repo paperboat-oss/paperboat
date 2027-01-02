@@ -47,6 +47,9 @@ var defaultAddressURL string
 // defaultReleaseURL is Paperboat's signed release feed (https://HOST/tuf), where every pbh gets its updates.
 var defaultReleaseURL string
 
+// defaultRepository is the owner/name on GitHub that publishes the releases.
+var defaultRepository string
+
 // defaultDocsURL is where the guide is, for the Docs link of the console and the admin panel.
 var defaultDocsURL string
 
@@ -54,8 +57,10 @@ const defaultState = "/var/lib/paperboat-selfhost"
 const defaultBinaries = "/usr/local/lib/paperboat-selfhost"
 
 func main() {
+	takePassedLock(machineLockPath(defaultState))
 	useOwnEnvironment()
 	containers.ReleaseHost = strings.TrimSuffix(strings.TrimPrefix(defaultReleaseURL, "https://"), "/tuf")
+	containers.ReleaseRepository = defaultRepository
 	reporter, err := reporting.NewOnNode("paperboat-selfhost", reportName(defaultState))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error reporting is off:", err)
@@ -125,7 +130,7 @@ func execute(ctx context.Context, reporter *reporting.Reporter, args []string, o
 		}
 		// A refusal carries no underlying error: its message is everything there is to say, to us too.
 		switch err.(type) {
-		case commandError, skewRefusal:
+		case commandError, skewRefusal, machineBusy:
 			fmt.Fprintf(diagnostic, "pbh: %s\n", err.Error())
 			return code
 		}
@@ -312,6 +317,11 @@ func install(ctx context.Context, o installOptions, out io.Writer) (err error) {
 	if !noService && dir != defaultState {
 		return commandError("system service requires default state directory")
 	}
+	unlock, err := lockMachine(ctx, dir, "pbh install", out)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if containers.ServerInstalled(dir) {
 		return commandError("this machine runs Paperboat from " + settingsPath + ": change the file and run pbh apply")
 	}

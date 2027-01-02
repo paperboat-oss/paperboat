@@ -154,7 +154,7 @@ func (e *accountEvents) begin(ctx context.Context, scope uint64) (context.Contex
 	}, !shown
 }
 
-// sayGoodbye tells the server the phone left, so it reads offline within seconds.
+// sayGoodbye tells the server the phone left (the visit that ctx names), so it reads offline within seconds.
 func (c *Core) sayGoodbye(ctx context.Context, s *session) {
 	client, err := c.client(s)
 	if err != nil {
@@ -188,6 +188,8 @@ func (e *accountEvents) run(ctx context.Context) {
 	_, scope := e.s.selected()
 	var backoff time.Duration
 	held := false // a wait was sent since the last goodbye
+	// visit numbers the time from coming online to the goodbye. The clock makes it rise across starts of the app.
+	var visit int64
 	for ctx.Err() == nil {
 		if _, now := e.s.selected(); now != scope {
 			known, scope = nil, now
@@ -196,7 +198,7 @@ func (e *accountEvents) run(ctx context.Context) {
 		if request == nil { // off screen with the VPN off: nothing runs until that changes
 			if held {
 				held = false
-				e.core.sayGoodbye(ctx, e.s)
+				e.core.sayGoodbye(api.WithPhoneVisit(ctx, visit), e.s)
 			}
 			select {
 			case <-ctx.Done():
@@ -205,7 +207,9 @@ func (e *accountEvents) run(ctx context.Context) {
 			}
 			continue
 		}
-		held = true
+		if !held {
+			held, visit = true, max(visit+1, time.Now().UnixMilli())
+		}
 		ask := known
 		switch {
 		case !filesOnly:
@@ -216,7 +220,7 @@ func (e *accountEvents) run(ctx context.Context) {
 		if filesOnly {
 			ask = files
 		}
-		moved, err := e.core.waitAccount(request, e.s, ask)
+		moved, err := e.core.waitAccount(api.WithPhoneVisit(request, visit), e.s, ask)
 		interrupted := errors.Is(context.Cause(request), errInterrupted)
 		end()
 		if ctx.Err() != nil {

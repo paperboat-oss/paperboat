@@ -48,6 +48,7 @@ func (s ProfileStore) UpdatePeerNetworkState(issuer, accountID, endpointID strin
 	if err := lock.Lock(); err != nil {
 		return err
 	}
+	s = s.under(lock)
 	defer func() { resultErr = errors.Join(resultErr, lock.Unlock()) }()
 	digest := sha256.Sum256([]byte(issuer + "\x00" + accountID + "\x00" + endpointID))
 	ref := "peer-network-v1-" + hex.EncodeToString(digest[:])

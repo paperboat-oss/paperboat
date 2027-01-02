@@ -30,6 +30,9 @@ jobs:
     runs-on: ${{ vars.RUNNER_LINUX_ARM || 'ubuntu-24.04-arm' }}
     timeout-minutes: 25
     environment: paperboat-tuf-published
+    permissions:
+      contents: read
+      id-token: write # the sign-in to the tailnet
     env:
       PAPERBOAT_TUF_CI: '1'
       RELEASE_URL: ${{ vars.PAPERBOAT_DEFAULT_RELEASE_URL }}
@@ -48,12 +51,11 @@ jobs:
         run: |
           set -euo pipefail
           python3 ../tools/release/validate_endpoints.py release host >/dev/null
-      - name: Configure protected release origin identity
-        env:
-          PAPERBOAT_RELEASE_SSH_KEY: ${{ secrets.PAPERBOAT_RELEASE_SSH_KEY }}
-          PAPERBOAT_RELEASE_KNOWN_HOSTS: ${{ secrets.PAPERBOAT_RELEASE_KNOWN_HOSTS }}
-        shell: bash
-        run: bash ../tools/release/origin-identity.sh
+      - name: Join the tailnet and prove access to the release host
+        uses: ./.github/actions/join-tailnet
+        with:
+          client-id: ${{ vars.PAPERBOAT_TAILSCALE_CLIENT_ID }}
+          host: ${{ env.RELEASE_HOST }}
       - name: Fetch and validate production TUF root and online signer
         env:
           PAPERBOAT_TUF_ONLINE_KEY: ${{ secrets.PAPERBOAT_TUF_ONLINE_KEY }}
@@ -65,7 +67,7 @@ jobs:
           done
           repository="$RUNNER_TEMP/tuf-production"
           mkdir -p "$repository/targets"
-          ssh -i "$HOME/.ssh/paperboat-release" -o BatchMode=yes -o StrictHostKeyChecking=yes "root@$RELEASE_HOST" \
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "root@$RELEASE_HOST" \
             'tar -C /opt/paperboat/releases/current/tuf -cf - metadata' | tar -C "$repository" -xf -
           go run ./tools/tuf-repository validate-signers \
             -repository "$repository" \
@@ -97,7 +99,7 @@ jobs:
           set -euo pipefail
           live_bundle="$RUNNER_TEMP/paperboat-live-release.tgz"
           staged="$RUNNER_TEMP/paperboat-tuf-rollout"
-          ssh -i "$HOME/.ssh/paperboat-release" -o BatchMode=yes -o StrictHostKeyChecking=yes "root@$RELEASE_HOST" \
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "root@$RELEASE_HOST" \
             'tar -C /opt/paperboat/releases/current -czf - tuf' > "$live_bundle"
           mkdir -p "$staged"
           tar -C "$staged" -xzf "$live_bundle"
@@ -150,11 +152,11 @@ jobs:
           set -euo pipefail
           remote_bundle="/opt/paperboat/releases/staging/paperboat-tuf-rollout-$PAPERBOAT_REFRESH_VERSION-$GITHUB_RUN_ID.tgz"
           remote_script="/opt/paperboat/releases/staging/publish-tuf-origin-refresh-$GITHUB_RUN_ID.sh"
-          scp -i "$HOME/.ssh/paperboat-release" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+          scp -o BatchMode=yes -o StrictHostKeyChecking=yes \
             "$PAPERBOAT_REFRESH_BUNDLE" "root@$RELEASE_HOST:$remote_bundle"
-          scp -i "$HOME/.ssh/paperboat-release" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+          scp -o BatchMode=yes -o StrictHostKeyChecking=yes \
             tools/publish-tuf-origin.sh "root@$RELEASE_HOST:$remote_script"
-          ssh -i "$HOME/.ssh/paperboat-release" -o BatchMode=yes -o StrictHostKeyChecking=yes "root@$RELEASE_HOST" \
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "root@$RELEASE_HOST" \
             "chmod 0700 '$remote_script' && '$remote_script' '$remote_bundle' /opt/paperboat/releases '$PAPERBOAT_REFRESH_VERSION' '$PAPERBOAT_REFRESH_BUNDLE_SHA256'"
       - name: Verify refreshed metadata is public and fresh
         shell: bash

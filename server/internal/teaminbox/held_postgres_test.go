@@ -39,8 +39,8 @@ func (f *storedFixture) signIn(machine, account string) string {
 	session := "signin_" + machine
 	f.exec(`INSERT INTO paperboat.cli_client_sessions(id,user_id,client_id,client_label,device_type,os,scopes,state,created_at,approved_at)
  VALUES($1,$2,'client','cli','desktop','linux',ARRAY['machines:connect'],'active',now(),now())`, session, account)
-	if err := f.s.ReportSignIn(f.ctx, machine, session); err != nil {
-		f.t.Fatal(err)
+	if saved, err := f.s.ReportSignIn(f.ctx, machine, session, time.Now()); err != nil || !saved {
+		f.t.Fatal(saved, err)
 	}
 	return session
 }

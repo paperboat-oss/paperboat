@@ -197,6 +197,7 @@ READ_BY_A_TEST = {
                "admin/app/(panel)/errors/[reference]/page.tsx", "cli/upstream/license-exceptions.json", "newfolder/x"),
     "console": ("admin/lib/x.ts",), "admin": ("console/components/new.tsx", "console/patches/x.patch"), "app": ("brand/styles/brand.css",),
     "scim": ("cli/go.mod", "relay/go.sum"),
+    "e2e": ("cli/tools/appcore-phone/new.go",),  # TestE2EAppCore builds it; its imports (cli/appcore) follow
 }
 
 

@@ -818,6 +818,8 @@ BEGIN
  RETURN allowed;
 END $$;
 
+-- A saved file has a new version, and its groups may be others. With the same version the company changed who is in a group: that
+-- renews nothing.
 CREATE FUNCTION paperboat.machine_service_session_renewed(session text) RETURNS boolean
     LANGUAGE plpgsql STABLE
     SET search_path TO 'paperboat', 'pg_catalog'
@@ -839,9 +841,9 @@ BEGIN
   WHERE a.id=session AND a.state='active' AND a.revoked_at IS NULL
    AND authority.source_kind=a.machine_service_source_kind AND authority.source_id=a.machine_service_source_id
    AND authority.source_generation=a.machine_service_source_generation AND authority.team_id=a.team_id
-   -- [team, membership, binding, policy version]; without a team it is the word personal
-   AND CASE WHEN a.team_id IS NOT NULL THEN a.machine_service_team_fence::jsonb - 3
-    = machine_service_team_fence(a.user_id,a.user_machine_id,a.machine_service_source_kind,a.machine_service_source_id,a.team_id)::jsonb - 3 END);
+   AND CASE WHEN a.team_id IS NOT NULL THEN (SELECT f.was - 4 - 3 = f.is_now - 4 - 3 AND f.was -> 3 IS DISTINCT FROM f.is_now -> 3
+    FROM (SELECT a.machine_service_team_fence::jsonb AS was,
+     machine_service_team_fence(a.user_id,a.user_machine_id,a.machine_service_source_kind,a.machine_service_source_id,a.team_id)::jsonb AS is_now) f) END);
  PERFORM set_config('paperboat.credential', asked, true);
  RETURN renewed;
 END $$;
@@ -865,14 +867,20 @@ CREATE FUNCTION paperboat.machine_service_session_stands(session text) RETURNS b
  AND a.machine_service_team_fence=machine_service_team_fence(a.user_id,a.user_machine_id,a.machine_service_source_kind,a.machine_service_source_id,a.team_id));
 $$;
 
+-- [role, membership, binding, policy version or grant, groups]: what the access answer itself cannot show. A published network or
+-- exit node stays open to somebody who lost one address behind it: there the person's role and the groups that a rule names count.
 CREATE FUNCTION paperboat.machine_service_team_fence(actor text, machine text, kind text, source text, team text) RETURNS text
     LANGUAGE sql STABLE
     SET search_path TO 'paperboat', 'pg_catalog'
     AS $$
  SELECT CASE WHEN team IS NULL THEN 'personal' ELSE (
- SELECT jsonb_build_array(t.generation,member.membership_generation,b.generation,
+ SELECT jsonb_build_array(CASE WHEN kind IN ('lan_service','exit') THEN CASE WHEN t.owner_account=actor THEN 'owner' ELSE member.role END END,
+ member.membership_generation,b.generation,
  CASE WHEN kind IN ('automatic','lan_service','exit') THEN (SELECT p.version FROM workspace_policies p WHERE p.team_id=t.team_id)
- ELSE (SELECT max(g.generation) FROM team_resource_grants g WHERE g.team_id=t.team_id AND g.account_id=actor AND g.resource_kind=kind AND g.resource_id=source AND g.active AND g.permission IN ('use','manage')) END)::text
+ ELSE (SELECT max(g.generation) FROM team_resource_grants g WHERE g.team_id=t.team_id AND g.account_id=actor AND g.resource_kind=kind AND g.resource_id=source AND g.active AND g.permission IN ('use','manage')) END,
+ CASE WHEN kind IN ('lan_service','exit') THEN (SELECT jsonb_agg(DISTINCT r.subject_id ORDER BY r.subject_id) FROM workspace_policies p
+  JOIN workspace_policy_rules r ON r.policy_id=p.id AND r.action='private_access' AND r.subject_kind='group'
+  JOIN workspace_policy_groups g ON g.policy_id=p.id AND g.group_name=r.subject_id AND g.account_id=actor WHERE p.team_id=t.team_id) END)::text
  FROM teams t JOIN team_members member ON member.team_id=t.team_id AND member.account_id=actor AND member.active
  JOIN team_resource_bindings b ON b.team_id=t.team_id AND b.resource_kind=CASE WHEN kind IN ('automatic','lan_service','exit') THEN 'machine' ELSE kind END
   AND b.resource_id=CASE WHEN kind IN ('automatic','lan_service','exit') THEN machine ELSE source END AND b.active

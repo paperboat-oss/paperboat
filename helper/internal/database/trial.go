@@ -18,6 +18,9 @@ import (
 
 const trialPort = 5499
 
+// trialDir is where the copy lies; beside it is the lock of the test that runs. Replaced by tests.
+var trialDir = "/var/lib/postgresql/restoretest"
+
 // contents is how much a database holds.
 type contents struct {
 	Tables    int64 `json:"tables"`
@@ -74,12 +77,28 @@ func (c trialCopy) clear(ctx context.Context) error {
 	return os.RemoveAll(c.dir)
 }
 
+// clearTrial deletes the copy that a cut-off restore test left. One that still runs deletes its own when it ends.
+func clearTrial(ctx context.Context) error {
+	unlock, err := lockFile(trialDir+".lock", false)
+	if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := (trialCopy{trialDir}).clear(ctx); err != nil {
+		return fmt.Errorf("delete the copy of the last restore test: %w", err)
+	}
+	return nil
+}
+
 // testRestore restores to at and returns what the copy holds. With zero it restores to now, and the copy must match the database.
 func testRestore(ctx context.Context, out io.Writer, at time.Time) (got contents, err error) {
 	if err := refuseUnfinishedRestore(dataDir); err != nil {
 		return got, err
 	}
-	unlock, err := lockFile("/var/lib/postgresql/restoretest.lock", false)
+	unlock, err := lockFile(trialDir+".lock", false)
 	if err != nil {
 		return got, fmt.Errorf("another restore test is running: %w", err)
 	}
@@ -89,7 +108,7 @@ func testRestore(ctx context.Context, out io.Writer, at time.Time) (got contents
 		return got, err
 	}
 	live := thisMachine{port}
-	trial := trialCopy{"/var/lib/postgresql/restoretest"}
+	trial := trialCopy{trialDir}
 	if err := trial.clear(ctx); err != nil {
 		return got, err
 	}

@@ -56,11 +56,17 @@ func (a *Authority) localEndpointReport() []string {
 
 // endpointReportDue is the endpoints this renewal reports: nil (field omitted) while they equal the last
 // accepted report, else the current set, which may be empty: a machine whose candidates are gone says so,
-// so peers stop dialing stale ones ([] stores "no candidates").
+// so peers stop dialing stale ones ([] stores "no candidates"). The worker an update has replaced serves its open streams on and reports
+// nothing: its set would take the place of the new worker's, which does not send an unchanged one again.
 func (a *Authority) endpointReportDue() *[]string {
 	current := a.localEndpointReport()
+	replaced := a.replaced()
 	a.reportMu.Lock()
 	defer a.reportMu.Unlock()
+	if replaced {
+		a.reported = nil // the server holds the new worker's; if that one ends first, this one reports again
+		return nil
+	}
 	if a.reported != nil && slices.Equal(*a.reported, current) {
 		return nil
 	}
@@ -71,6 +77,12 @@ func (a *Authority) endpointReportDue() *[]string {
 	// this client accepts endpoints on delivered peer entries, and a machine with no
 	// candidate must still receive its peers'.
 	return &current
+}
+
+// replaced reports whether an update has started a later worker of this machine, which still runs.
+func (a *Authority) replaced() bool {
+	engine := a.listeningEngine()
+	return engine != nil && engine.Replaced()
 }
 
 // holdFirstReportLocked reports whether the first report still waits for candidates: until endpointFirstReportHold has

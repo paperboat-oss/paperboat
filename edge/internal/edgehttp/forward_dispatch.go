@@ -13,6 +13,7 @@ import (
 	"github.com/paperboat-oss/paperboat/edge/internal/forward"
 	"github.com/paperboat-oss/paperboat/shared/connectorprotocol"
 	"github.com/paperboat-oss/paperboat/shared/httpaccess"
+	"github.com/paperboat-oss/paperboat/shared/nodemesh"
 	"github.com/paperboat-oss/paperboat/shared/safego"
 )
 
@@ -315,7 +316,13 @@ func (l *SharedTLSListener) HTTP3Elsewhere(host string) bool {
 	if !ok || adm.selected != nil || adm.infrastructureHTTPS {
 		return false
 	}
-	return !adm.authorizedHTTPS || adm.decisionOnly && !adm.https || l.moved != nil && l.moved(host)
+	return !adm.authorizedHTTPS || adm.decisionOnly && !adm.https || l.moved != nil && l.moved(host) || l.silentHere(held, host, nil)
+}
+
+// silentHere reports whether host's machine does not answer on its carrier here; selected is the decision of a TLS-passthrough
+// name. It waits for the answer no longer than ctx.
+func (l *SharedTLSListener) silentHere(ctx context.Context, host string, selected *connectorprotocol.IngressDecision) bool {
+	return l.silent != nil && l.silent(ctx, host) || selected != nil && l.routes.serverFor(*selected).Unresponsive(ctx)
 }
 
 // ServesHTTPS reports whether dispatch would terminate TLS for host here: the name is admitted by an attached carrier
@@ -353,6 +360,21 @@ func (p *PublicTCPListeners) Admit(host string) error {
 		return shared.Admit(host)
 	}
 	return errNotServed
+}
+
+// Silent reports whether the machine of key, a hostname or nodemesh.TCPKey, does not answer on its carrier here.
+func (p *PublicTCPListeners) Silent(ctx context.Context, key string) bool {
+	if port, tcp := nodemesh.ParseTCPKey(key); tcp {
+		decisions, err := p.cfg.Authority.Snapshot(ctx)
+		decision, ok := localPublicTCPDecision(decisions, port)
+		return err == nil && ok && p.cfg.Routes.serverFor(p.visitorDecision(ctx, decision)).Overdue()
+	}
+	shared := p.shared()
+	if shared == nil {
+		return false
+	}
+	adm, ok := shared.resolveHost(ctx, key)
+	return ok && shared.silentHere(ctx, key, adm.selected)
 }
 
 func (p *PublicTCPListeners) shared() *SharedTLSListener {

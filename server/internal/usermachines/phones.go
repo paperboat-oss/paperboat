@@ -54,6 +54,8 @@ type PhoneDevice struct {
 	TerminalNotices *bool `json:"terminal_notices,omitempty"`
 	// Offline is the app's goodbye (PhoneGoodbye): it carries nothing else.
 	Offline bool `json:"offline,omitempty"`
+	// Visit is the visit the goodbye ends (PhoneVisit). It comes in a header, as with the account wait.
+	Visit int64 `json:"-"`
 }
 
 // signedInPhone joins a phone p to its current sign-in s. The phone's machine id names it; only s gives it access.
@@ -174,6 +176,8 @@ const maxPhoneDeviceField = 120
 var (
 	ErrInvalidPhoneDevice = errors.New("invalid phone details")
 	ErrInvalidPhoneName   = errors.New("invalid phone name")
+	// ErrPhoneBack: the goodbye is late, a newer visit of the phone has begun.
+	ErrPhoneBack = errors.New("the phone is back")
 )
 
 // SetPhoneDevice stores what a phone says it runs on; session must be the phone's own sign-in. The console only shows
@@ -181,10 +185,10 @@ var (
 // learns its address later.
 func (s *Service) SetPhoneDevice(ctx context.Context, userID, session, machineID string, device PhoneDevice) error {
 	if device.Offline {
-		if device != (PhoneDevice{Offline: true}) {
+		if device != (PhoneDevice{Offline: true, Visit: device.Visit}) {
 			return ErrInvalidPhoneDevice
 		}
-		return s.phoneGoodbye(ctx, userID, session, machineID)
+		return s.phoneGoodbye(ctx, userID, session, machineID, device.Visit)
 	}
 	for _, field := range []*string{&device.Model, &device.OSVersion, &device.AppVersion} {
 		*field = strings.TrimSpace(*field)
@@ -212,11 +216,25 @@ func (s *Service) SetPhoneDevice(ctx context.Context, userID, session, machineID
 	return err
 }
 
+// PhoneVisit notes that a wait of the phone's visit came in, before its presence does. The phone numbers its visits, each
+// from coming online to its goodbye, in rising order; a sign-in that is no phone's matches nothing.
+func (s *Service) PhoneVisit(ctx context.Context, session string, visit int64) error {
+	_, err := s.db.SQL().ExecContext(ctx, `UPDATE phones SET visit=$2 WHERE session_id=$1 AND visit<$2`, session, visit)
+	return err
+}
+
 // phoneGoodbye: the app left the screen with its VPN off. The offline sweep takes the phone phoneGoodbyeGrace from now,
-// unless its wait comes back first.
-func (s *Service) phoneGoodbye(ctx context.Context, userID, session, machineID string) error {
-	return s.updatePhone(ctx, `UPDATE phones SET presence_server=NULL,seen_at=CASE WHEN presence_server IS NULL AND seen_at IS NULL THEN NULL ELSE $4::timestamptz END
- WHERE id IN (SELECT p.id FROM`+signedInPhone+`WHERE p.id=$1 AND p.user_id=$2 AND s.id=$3)`, machineID, userID, session, s.now().UTC().Add(phoneGoodbyeGrace-s.policy.OfflineAfter))
+// unless its wait comes back first. ErrPhoneBack when it came back before this goodbye arrived.
+func (s *Service) phoneGoodbye(ctx context.Context, userID, session, machineID string, visit int64) error {
+	// The visit is compared on the updated row itself: that is what PostgreSQL reads again after it waited for PhoneVisit.
+	err := s.updatePhone(ctx, `UPDATE phones SET presence_server=NULL,seen_at=CASE WHEN presence_server IS NULL AND seen_at IS NULL THEN NULL ELSE $4::timestamptz END
+ WHERE phones.visit<=$5 AND id IN (SELECT p.id FROM`+signedInPhone+`WHERE p.id=$1 AND p.user_id=$2 AND s.id=$3)`, machineID, userID, session, s.now().UTC().Add(phoneGoodbyeGrace-s.policy.OfflineAfter), visit)
+	if errors.Is(err, ErrNotFound) {
+		if phone, phoneErr := s.PhoneOf(ctx, userID, session); phoneErr == nil && phone == machineID {
+			return ErrPhoneBack
+		}
+	}
+	return err
 }
 
 // UpdatePhone names one of the account's phones and/or sets the icon chosen for it (devicetype.Valid; "" = Automatic),

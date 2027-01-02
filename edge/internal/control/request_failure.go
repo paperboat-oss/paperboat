@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 
@@ -42,6 +43,12 @@ func answeredFailure(ctx context.Context, path string, response *http.Response, 
 	var cause error
 	if _, on := maintenance.FromResponse(response.StatusCode, body); on {
 		cause = ErrMaintenance
+	}
+	var answer struct {
+		Code string `json:"code"`
+	}
+	if json.Unmarshal(body, &answer) == nil && answer.Code == "node_replaced" {
+		cause = ErrNodeReplaced
 	}
 	body = body[:min(len(body), responseExcerptBytes)]
 	responder := ""

@@ -214,11 +214,17 @@ func trackerMachineCommandC() *cobra.Command {
 func applyAgain(ctx context.Context, out io.Writer) error {
 	command := exec.CommandContext(ctx, filepath.Join(defaultBinaries, "pbh"), "apply", "--unattended")
 	command.Stdout, command.Stderr = out, out
+	passMachineLock(command)
 	return command.Run()
 }
 
 // changeTrackerMachine keeps m and applies; when that fails it goes back to what was kept before.
 func changeTrackerMachine(ctx context.Context, dir string, m *installation.TrackerMachine, apply func(context.Context, io.Writer) error, out io.Writer) error {
+	unlock, err := lockMachine(ctx, dir, "pbh apply", out)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	before, err := containers.LoadTrackerMachine(dir)
 	if err != nil {
 		return err

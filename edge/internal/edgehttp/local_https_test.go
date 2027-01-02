@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/paperboat-oss/paperboat/shared/httptransport"
 	"github.com/paperboat-oss/paperboat/shared/proxyprotocol"
 )
 
@@ -70,10 +71,11 @@ func TestLocalNamesGoEncryptedToTheProxyOnThisMachine(t *testing.T) {
 	clientConfig, serverConfig, _, _, _ := httpCertificates(t, host)
 	clientConfig.ServerName = host
 	address, clients := localProxy(t, serverConfig)
-	local, err := ParseLocalHTTPS(address + " api.boat.example.test " + host)
+	rule, err := httptransport.ParseLocalHTTPS(address + " api.boat.example.test " + host)
 	if err != nil {
 		t.Fatal(err)
 	}
+	local := NewLocalHTTPS(rule)
 	raw, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -117,7 +119,7 @@ func TestLocalNamesGoEncryptedToTheProxyOnThisMachine(t *testing.T) {
 	}
 
 	// The edge itself reaches its control plane without port 443, which it opens later.
-	direct, err := local.Dial(t.Context(), "tcp", net.JoinHostPort(host, "443"))
+	direct, err := rule.Dial(t.Context(), "tcp", net.JoinHostPort(host, "443"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,10 +148,11 @@ func TestTheDrainEndsWithTheLastLocalConnection(t *testing.T) {
 	const host = "app.boat.example.test"
 	_, serverConfig, _, _, _ := httpCertificates(t, host)
 	address, _ := localProxy(t, serverConfig)
-	local, err := ParseLocalHTTPS(address + " " + host)
+	rule, err := httptransport.ParseLocalHTTPS(address + " " + host)
 	if err != nil {
 		t.Fatal(err)
 	}
+	local := NewLocalHTTPS(rule)
 	closed := make(chan struct{})
 	close(closed)
 	began := time.Now()
@@ -164,16 +167,5 @@ func TestTheDrainEndsWithTheLastLocalConnection(t *testing.T) {
 	defer right.Close()
 	if local.track(left) {
 		t.Fatal("a stopped edge took another connection")
-	}
-}
-
-func TestParseLocalHTTPSTakesOnlyLoopbackAndNames(t *testing.T) {
-	if l, err := ParseLocalHTTPS(""); l != nil || err != nil || l.serves("app.example.test") {
-		t.Fatalf("no rule: %v %v", l, err)
-	}
-	for _, bad := range []string{"127.0.0.1:7281", "192.0.2.1:443 app.example.test", "localhost:7281 app.example.test", "127.0.0.1:0 app.example.test", "127.0.0.1:7281 *.example.test", "127.0.0.1:7281 App.example.test"} {
-		if _, err := ParseLocalHTTPS(bad); err == nil {
-			t.Errorf("%q accepted", bad)
-		}
 	}
 }

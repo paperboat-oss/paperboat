@@ -41,7 +41,8 @@ class AgreementCheckTest(unittest.TestCase):
         self.assertNotIn("pull_request_target", WORKFLOW)
         self.assertIn("github.event_name == 'pull_request'", WORKFLOW)
         self.assertIn("\npermissions: {}\n", WORKFLOW)
-        self.assertNotIn("uses:", WORKFLOW)
+        self.assertEqual([line.split()[2].split("@")[0] for line in WORKFLOW.splitlines() if "uses:" in line], ["actions/checkout"])
+        self.assertNotIn(": write", WORKFLOW)
         self.assertNotIn("secrets.", WORKFLOW)
 
 

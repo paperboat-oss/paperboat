@@ -872,6 +872,8 @@ WHERE id = sqlc.arg(id) AND state = 'dead_letter';
 -- Carrier fields are optional: an edge that sends none keeps the carrier identity it registered before.
 -- A drained node (draining, or offline with drain_deadline once the drain expired) registers but stays drained, with its
 -- deadline, until a resume: refusing it made the edge exit and restart until then (as relays, relay_nodes.go).
+-- A new process gets the node at once. One that was replaced does not take it back while its successor is heard: two hosts with
+-- one identity took it from each other at every heartbeat. The last 8 are enough: each start of a process adds one.
 INSERT INTO control_tunnel_nodes (id, edge_pool, protocol_version, process_epoch, endpoint_host, endpoint_tcp_port, endpoint_quic_port, carrier_endpoint_host, carrier_endpoint_tcp_port, carrier_endpoint_quic_port, carrier_server_spki_sha256, carrier_server_certificate_chain_pem, public_https_port, state, ready, capacity, last_heartbeat_at)
 VALUES (sqlc.arg(id), sqlc.arg(edge_pool), sqlc.arg(protocol_version), sqlc.arg(process_epoch), sqlc.arg(endpoint_host), sqlc.arg(endpoint_tcp_port), sqlc.arg(endpoint_quic_port), sqlc.narg(carrier_endpoint_host), sqlc.narg(carrier_endpoint_tcp_port), sqlc.narg(carrier_endpoint_quic_port), sqlc.narg(carrier_server_spki_sha256), sqlc.narg(carrier_server_certificate_chain_pem), sqlc.narg(public_https_port), 'registered', false,
         coalesce(sqlc.arg(capacity)::jsonb, '{}'::jsonb), sqlc.arg(now))
@@ -889,8 +891,12 @@ SET edge_pool = EXCLUDED.edge_pool,
     ready = false, capacity = EXCLUDED.capacity,
     observation = '{}'::jsonb, last_heartbeat_at = EXCLUDED.last_heartbeat_at,
     drain_deadline = CASE WHEN control_tunnel_nodes.state IN ('draining','offline') THEN control_tunnel_nodes.drain_deadline END,
+    replaced_epochs = CASE WHEN control_tunnel_nodes.process_epoch = EXCLUDED.process_epoch THEN control_tunnel_nodes.replaced_epochs
+      ELSE (array_prepend(control_tunnel_nodes.process_epoch, array_remove(control_tunnel_nodes.replaced_epochs, EXCLUDED.process_epoch)))[1:8] END,
     version = control_tunnel_nodes.version + 1, updated_at = EXCLUDED.last_heartbeat_at
-WHERE (NOT EXISTS (SELECT 1 FROM selfhost_installations i WHERE i.node_id=control_tunnel_nodes.id)
+WHERE (control_tunnel_nodes.process_epoch = EXCLUDED.process_epoch OR NOT EXCLUDED.process_epoch = ANY(control_tunnel_nodes.replaced_epochs)
+   OR control_tunnel_nodes.last_heartbeat_at IS NULL OR control_tunnel_nodes.last_heartbeat_at <= EXCLUDED.last_heartbeat_at - interval '1 minute')
+  AND ((NOT EXISTS (SELECT 1 FROM selfhost_installations i WHERE i.node_id=control_tunnel_nodes.id)
    AND NOT EXISTS (SELECT 1 FROM managed_node_authority m WHERE m.node_id=control_tunnel_nodes.id))
    OR EXISTS (SELECT 1 FROM managed_node_authority m JOIN operator_regions r ON r.id=m.region_id
        WHERE m.node_id=control_tunnel_nodes.id AND m.retired_at IS NULL AND r.enabled
@@ -916,8 +922,13 @@ WHERE (NOT EXISTS (SELECT 1 FROM selfhost_installations i WHERE i.node_id=contro
          AND EXCLUDED.endpoint_quic_port=control_tunnel_nodes.endpoint_quic_port
          AND coalesce(EXCLUDED.carrier_endpoint_host, control_tunnel_nodes.endpoint_host)=control_tunnel_nodes.endpoint_host
          AND coalesce(EXCLUDED.carrier_endpoint_tcp_port, control_tunnel_nodes.endpoint_tcp_port)=control_tunnel_nodes.endpoint_tcp_port
-         AND coalesce(EXCLUDED.carrier_endpoint_quic_port, control_tunnel_nodes.endpoint_quic_port)=control_tunnel_nodes.endpoint_quic_port)
+         AND coalesce(EXCLUDED.carrier_endpoint_quic_port, control_tunnel_nodes.endpoint_quic_port)=control_tunnel_nodes.endpoint_quic_port))
 RETURNING id, edge_pool, endpoint_host, carrier_endpoint_host, carrier_endpoint_quic_port, carrier_server_spki_sha256, public_https_port;
+
+-- name: NoteReplacedTunnelNodeAsked :execrows
+-- After a refused registration: whether it came from a process that was replaced. The operators see the time as a problem.
+UPDATE control_tunnel_nodes SET replaced_asked_at = sqlc.arg(now)
+WHERE id = sqlc.arg(id) AND state <> 'retired' AND process_epoch <> sqlc.arg(process_epoch) AND sqlc.arg(process_epoch)::text = ANY(replaced_epochs);
 
 -- name: GetControlConnectorGenerationForUpdate :one
 SELECT * FROM control_connector_generations

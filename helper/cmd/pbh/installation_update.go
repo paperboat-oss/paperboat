@@ -46,7 +46,7 @@ func writeTask(dir string, report installation.TaskReport) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(taskFile(dir)), 0o700); err != nil {
+	if err := makeUpdateDir(filepath.Dir(taskFile(dir))); err != nil {
 		return err
 	}
 	return containers.WritePrivateFile(taskFile(dir), data)
@@ -111,14 +111,14 @@ func followInstallation(ctx context.Context, dir string, out io.Writer) {
 // ask tells the server how this machine and its task are, and starts the task it gets.
 func (f *updateFollower) ask(ctx context.Context, m containers.Machine) (busy bool, err error) {
 	report := installation.UpdateReport{Version: installedVersion(f.dir)}
-	if report.Task, err = readTask(f.dir); err != nil {
-		return false, err
-	}
 	halfway, err := readUnfinished(f.dir)
 	if err != nil {
 		return false, err
 	}
-	running := f.active(ctx) || halfway != nil
+	running := f.active(ctx) || halfway != nil // before the task is read, which may end meanwhile
+	if report.Task, err = readTask(f.dir); err != nil {
+		return false, err
+	}
 	if t := report.Task; t != nil && t.State == installation.TaskRunning && !running {
 		// It died without a last word: this machine restarted, or it was stopped.
 		t.State, t.Detail, t.SupportReference = installation.TaskFailed, "the update stopped before it finished; pbh or the machine restarted", supportref.New()
@@ -335,6 +335,22 @@ func updateTask(ctx context.Context, o updateTaskOptions, out io.Writer) error {
 	}
 	say := taskReport(dir, id, target, out)
 	fail := func(err error) error { say(installation.TaskFailed, err.Error(), supportref.New()); return err }
+	waiting := saidBy(func(line string) { say(installation.TaskRunning, line, "") })
+	// The server never tries a version again that failed. Without a last word it still wants the task, and the service starts it again.
+	later := func(err error) error {
+		if errors.As(err, new(machineBusy)) {
+			if gone := os.Remove(taskFile(dir)); !errors.Is(gone, os.ErrNotExist) {
+				err = errors.Join(err, gone)
+			}
+			return err
+		}
+		return fail(err)
+	}
+	unlock, err := lockForUpdate(ctx, dir, waiting)
+	if err != nil {
+		return later(err)
+	}
+	defer unlock()
 	if kind == installation.TaskBackup {
 		say(installation.TaskRunning, "Making a backup.", "")
 		if err := database.RunScheduled(ctx, out, version, []string{"backup", "auto"}); err != nil {
@@ -343,11 +359,11 @@ func updateTask(ctx context.Context, o updateTaskOptions, out io.Writer) error {
 		say(installation.TaskSucceeded, "", "")
 		return nil
 	}
-	unlock, err := beginUpdate(dir)
+	free, err := lockMachine(ctx, dir, updateCommandName, waiting)
 	if err != nil {
-		return fail(err)
+		return later(err)
 	}
-	defer unlock()
+	defer free()
 	if version == target { // a try before this one got that far
 		say(installation.TaskSucceeded, "", "")
 		return nil

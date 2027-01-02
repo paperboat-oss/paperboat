@@ -454,6 +454,9 @@ type edgeUsageRequest struct {
 
 const controlTunnelNodeStaleAfter = 2 * time.Minute
 
+// errNodeReplaced refuses an edge process that another one with the same identity replaced and that is still heard.
+var errNodeReplaced = errors.New("another process with this node's identity serves now")
+
 func (s *EdgeService) RegisterNode(ctx context.Context, r edgeNodeRegistration) error {
 	if r.NodeID == "" || r.EdgePool == "" || r.Protocol == "" || r.ProcessEpoch == "" || r.Endpoint.Host == "" || r.Endpoint.TCPPort == 0 || r.Endpoint.QUICPort == 0 {
 		return invalidUsage("edge.go:636")
@@ -481,6 +484,15 @@ func (s *EdgeService) RegisterNode(ctx context.Context, r edgeNodeRegistration) 
 		PublicHttpsPort:                  sql.NullInt32{Int32: int32(r.PublicHTTPSPort), Valid: r.PublicHTTPSPort != 0},
 		Capacity:                         capacity, Now: now,
 	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		replaced, noteErr := s.store.Queries().NoteReplacedTunnelNodeAsked(ctx, dbsqlc.NoteReplacedTunnelNodeAskedParams{ID: r.NodeID, ProcessEpoch: r.ProcessEpoch, Now: now})
+		if noteErr != nil {
+			return noteErr
+		}
+		if replaced > 0 {
+			return errNodeReplaced
+		}
+	}
 	return err
 }
 
@@ -771,6 +783,10 @@ func (s *EdgeService) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.RegisterNode(r.Context(), input); err != nil {
+		if errors.Is(err, errNodeReplaced) {
+			writeEdgeError(w, r, http.StatusConflict, "node_replaced", false, 0, err)
+			return
+		}
 		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, pgx.ErrNoRows) {
 			// The conditional upsert matched nothing: the node is retired, its region is disabled, or it changed the
 			// endpoint it was enrolled with. A refusal, not an outage: the edge backs off on it (control.ErrNodeRefused).

@@ -26,7 +26,7 @@ var ErrMachineGuardUnavailable = errors.New("private temporary tunnels need the 
 type guardPAC struct {
 	// set registers body with the guard (empty withdraws); after an error the next call reconnects.
 	set      func(ctx context.Context, body string) error
-	leave    func() error // closes the connection without withdrawing
+	leave    func(context.Context) error // closes the connection without withdrawing
 	fetch    func(ctx context.Context, url string) (string, error)
 	interval time.Duration // zero means guardPACRefresh
 	state    *guardPACState
@@ -39,7 +39,7 @@ type guardPACState struct {
 	done   chan struct{}
 }
 
-func newGuardPAC(set func(context.Context, string) error, leave func() error, interval time.Duration) guardPAC {
+func newGuardPAC(set func(context.Context, string) error, leave func(context.Context) error, interval time.Duration) guardPAC {
 	return guardPAC{set: set, leave: leave, fetch: fetchLoopbackPAC, interval: interval, state: &guardPACState{}}
 }
 
@@ -117,9 +117,9 @@ func (g guardPAC) stopRefresh() {
 
 // Release ends this hostd's registration for the one that takes over. The PAC is not withdrawn: until the new hostd
 // registers, the guard refuses what it routes instead of letting browsers go direct.
-func (g guardPAC) Release(context.Context) error {
+func (g guardPAC) Release(ctx context.Context) error {
 	g.stopRefresh()
-	return g.leave()
+	return g.leave(ctx)
 }
 
 // ownPACRead is hostd's end of the connection it last read its own PAC on (switchToExit).

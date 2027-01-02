@@ -314,12 +314,17 @@ on a mkdir /var/lib/postgresql/17/paperboat.before-restore
 grep -q 'finish or undo the restore first' "$work/out" || fail "$(cat "$work/out")"
 on a rmdir /var/lib/postgresql/17/paperboat.before-restore
 on a mkdir /var/lib/postgresql/17/paperboat.replaced-20261224T000000Z
+# What a restore test leaves that is cut off: a copy, here with its server still running.
+copy=/var/lib/postgresql/restoretest
+on a runuser -u postgres -- sh -c "/usr/lib/postgresql/17/bin/initdb -D $copy >/dev/null && /usr/lib/postgresql/17/bin/pg_ctl -D $copy -w -l $copy/server.log -o \"-c listen_addresses= -c port=5499 -c unix_socket_directories=$copy\" start >/dev/null"
 it a uninstall IT_KEEP=true >/dev/null
+on a test -d $copy || fail "keeping data removed the copy of a restore test"
 on a test -d /var/lib/postgresql/17/paperboat.replaced-20261224T000000Z || fail "keeping data removed a replaced copy"
 [ "$(it a install)" = "$dsn" ] || fail "install after an uninstall that kept the data"
 [ "$(q 'select count(*) from paperboat.users')" = 50 ] || fail "data lost by uninstall"
 it a uninstall IT_KEEP=false >/dev/null
 [ -z "$(on a pg_lsclusters -h)" ] || fail "the cluster is still there"
+! on a test -e $copy || fail "the copy of a restore test is left"
 ! on a test -e /var/lib/postgresql/17/paperboat.replaced-20261224T000000Z || fail "a replaced copy is left"
 on a test -d /mnt/nas/paperboat/backup/paperboat || fail "uninstall deleted backups at a place"
 echo "test-selfhost-database: PASS"

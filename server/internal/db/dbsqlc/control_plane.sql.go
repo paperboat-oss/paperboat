@@ -3447,6 +3447,26 @@ func (q *Queries) MarkControlTunnelNodeOffline(ctx context.Context, arg MarkCont
 	return result.RowsAffected(), nil
 }
 
+const noteReplacedTunnelNodeAsked = `-- name: NoteReplacedTunnelNodeAsked :execrows
+UPDATE control_tunnel_nodes SET replaced_asked_at = $1
+WHERE id = $2 AND state <> 'retired' AND process_epoch <> $3 AND $3::text = ANY(replaced_epochs)
+`
+
+type NoteReplacedTunnelNodeAskedParams struct {
+	Now          sql.NullTime
+	ID           string
+	ProcessEpoch string
+}
+
+// After a refused registration: whether it came from a process that was replaced. The operators see the time as a problem.
+func (q *Queries) NoteReplacedTunnelNodeAsked(ctx context.Context, arg NoteReplacedTunnelNodeAskedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, noteReplacedTunnelNodeAsked, arg.Now, arg.ID, arg.ProcessEpoch)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const reactivateHelperRouteForEnvironment = `-- name: ReactivateHelperRouteForEnvironment :one
 UPDATE control_routes
 SET desired_state = 'attached', desired_revision = desired_revision + 1,
@@ -3764,8 +3784,12 @@ SET edge_pool = EXCLUDED.edge_pool,
     ready = false, capacity = EXCLUDED.capacity,
     observation = '{}'::jsonb, last_heartbeat_at = EXCLUDED.last_heartbeat_at,
     drain_deadline = CASE WHEN control_tunnel_nodes.state IN ('draining','offline') THEN control_tunnel_nodes.drain_deadline END,
+    replaced_epochs = CASE WHEN control_tunnel_nodes.process_epoch = EXCLUDED.process_epoch THEN control_tunnel_nodes.replaced_epochs
+      ELSE (array_prepend(control_tunnel_nodes.process_epoch, array_remove(control_tunnel_nodes.replaced_epochs, EXCLUDED.process_epoch)))[1:8] END,
     version = control_tunnel_nodes.version + 1, updated_at = EXCLUDED.last_heartbeat_at
-WHERE (NOT EXISTS (SELECT 1 FROM selfhost_installations i WHERE i.node_id=control_tunnel_nodes.id)
+WHERE (control_tunnel_nodes.process_epoch = EXCLUDED.process_epoch OR NOT EXCLUDED.process_epoch = ANY(control_tunnel_nodes.replaced_epochs)
+   OR control_tunnel_nodes.last_heartbeat_at IS NULL OR control_tunnel_nodes.last_heartbeat_at <= EXCLUDED.last_heartbeat_at - interval '1 minute')
+  AND ((NOT EXISTS (SELECT 1 FROM selfhost_installations i WHERE i.node_id=control_tunnel_nodes.id)
    AND NOT EXISTS (SELECT 1 FROM managed_node_authority m WHERE m.node_id=control_tunnel_nodes.id))
    OR EXISTS (SELECT 1 FROM managed_node_authority m JOIN operator_regions r ON r.id=m.region_id
        WHERE m.node_id=control_tunnel_nodes.id AND m.retired_at IS NULL AND r.enabled
@@ -3791,7 +3815,7 @@ WHERE (NOT EXISTS (SELECT 1 FROM selfhost_installations i WHERE i.node_id=contro
          AND EXCLUDED.endpoint_quic_port=control_tunnel_nodes.endpoint_quic_port
          AND coalesce(EXCLUDED.carrier_endpoint_host, control_tunnel_nodes.endpoint_host)=control_tunnel_nodes.endpoint_host
          AND coalesce(EXCLUDED.carrier_endpoint_tcp_port, control_tunnel_nodes.endpoint_tcp_port)=control_tunnel_nodes.endpoint_tcp_port
-         AND coalesce(EXCLUDED.carrier_endpoint_quic_port, control_tunnel_nodes.endpoint_quic_port)=control_tunnel_nodes.endpoint_quic_port)
+         AND coalesce(EXCLUDED.carrier_endpoint_quic_port, control_tunnel_nodes.endpoint_quic_port)=control_tunnel_nodes.endpoint_quic_port))
 RETURNING id, edge_pool, endpoint_host, carrier_endpoint_host, carrier_endpoint_quic_port, carrier_server_spki_sha256, public_https_port
 `
 
@@ -3826,6 +3850,8 @@ type RegisterControlTunnelNodeRow struct {
 // Carrier fields are optional: an edge that sends none keeps the carrier identity it registered before.
 // A drained node (draining, or offline with drain_deadline once the drain expired) registers but stays drained, with its
 // deadline, until a resume: refusing it made the edge exit and restart until then (as relays, relay_nodes.go).
+// A new process gets the node at once. One that was replaced does not take it back while its successor is heard: two hosts with
+// one identity took it from each other at every heartbeat. The last 8 are enough: each start of a process adds one.
 func (q *Queries) RegisterControlTunnelNode(ctx context.Context, arg RegisterControlTunnelNodeParams) (RegisterControlTunnelNodeRow, error) {
 	row := q.db.QueryRow(ctx, registerControlTunnelNode,
 		arg.ID,

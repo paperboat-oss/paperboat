@@ -156,11 +156,16 @@ func updateCommand(ctx context.Context, src flagSource, out io.Writer) error {
 	if shortStop {
 		install = append(install, "--short-stop")
 	}
-	unlock, err := beginUpdate(dir)
+	unlock, err := lockForUpdate(ctx, dir, out)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	free, err := lockMachine(ctx, dir, updateCommandName, out)
+	if err != nil {
+		return err
+	}
+	defer free()
 	u := unfinishedUpdate{To: target, Args: append(installArgs(dir), install...), Limit: installReleaseTimeout + upgrade.Duration()}
 	steps, err := updateStepsFor(feed, dir, u, func(state, detail, reference string) {
 		if reference != "" {

@@ -33,6 +33,10 @@ pb doctor my-server           # the connection, and what to do
 
 On a Paperboat account, web tunnels on your own nodes need your own domain: see [Tunnels](/tunnels#your-own-edges).
 
+## When a node runs on two servers
+
+A copy of a server, such as a restored snapshot, has the same identity as the original. Only the edge that started last then serves. The admin panel lists the edge under **Problems**, and the other one logs `edge node refused` with the reason `node_replaced`. Stop one of the two. To keep both, run `pbh uninstall --remove-data` on the copy and add it as a new node; do not remove the node in the panel, the original needs it. When the one that serves is gone, the other takes over within two minutes.
+
 ## Take a node out of service
 
 In the admin panel, open the node's menu and choose **Take out of service**. Machines move to other nodes within 90 seconds. **Put back in service** returns it. Do this before you restart or replace a server.

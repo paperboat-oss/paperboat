@@ -307,8 +307,7 @@ func newProductionHost(ctx context.Context, version string, environ func(string)
 		}
 		updaterClient := adminUpdateState{}
 		sender := &runtimeObservationSender{recorded: make(chan struct{}), endpoint: runtimeEndpoint, tokens: observationTokens, proofs: enrollment.ProofSource{StateRoot: runtimeConfig.StateRoot}, operationID: operationID, environmentID: identity.EnvironmentID, machineID: machineID, reporterVersion: version, reporterSHA256: executableSHA256(), client: &http.Client{Transport: errorreport.TransportOperation(transport, controlURL.String(), "runtime_observation"), Timeout: 10 * time.Second, CheckRedirect: rejectRuntimePolicyRedirect}, availability: updateHealthAvailability{availabilityService, updaterClient}, receiptPath: ServerHeartbeatReceiptPath(runtimeConfig.StateRoot), machineServicesNoticePath: filepath.Join(runtimeConfig.StateRoot, "runtime", MachineServicesNoticeFile), installationGeneration: uint64(machineRegistration.InstallationGeneration), workerGeneration: bootState.Generation, osBootID: bootState.OSBootID, lazyBootID: lazyBootID, lazyStartedAt: lazyStartedAt, serviceScope: scope, transferPolicy: transferPolicy, capabilitiesController: capabilityController, capabilities: capabilities}
-		// Revoked access, a withdrawn port, a moved route or a policy change drops every remembered grant at once.
-		sender.machineServiceGrants.changed = machineEvents.Subscribe(machineevents.TopicMachineAccess, machineevents.TopicMachineServices, machineevents.TopicPrivateRoutes, machineevents.TopicConfig).Changed()
+		sender.machineServiceGrants.changed = grantChanges(machineEvents)
 		sender.takeOverMachineServices(machineServicesHandoverPath(runtimeConfig.StateRoot), environ(TakeoverEnv) != "")
 		machineServiceObserver = sender
 		if runtimeLayers != nil {

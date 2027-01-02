@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/machineevents"
 	"github.com/paperboat-oss/paperboat/cli/internal/nativeprivate"
 	"github.com/paperboat-oss/paperboat/shared/admission"
 	"github.com/paperboat-oss/paperboat/shared/safego"
@@ -42,6 +43,12 @@ type machineServiceGrants struct {
 	// confirmed is when the server last confirmed each access (accessOf). A change of access does not clear it: what is open
 	// then still ends at outageLimit when the server never answers again.
 	confirmed map[nativeprivate.Binding]time.Time
+}
+
+// grantChanges signals what drops every remembered grant at once: revoked access, a withdrawn port, a moved route or a policy
+// change. A server that is back after a break has named those that moved meanwhile, so the break itself drops nothing.
+func grantChanges(events *machineevents.Hub) <-chan struct{} {
+	return events.SubscribeMoves(machineevents.TopicMachineAccess, machineevents.TopicMachineServices, machineevents.TopicPrivateRoutes, machineevents.TopicConfig).Changed()
 }
 
 // accessOf is the access a binding is under: who, to what. Through an exit node it covers every destination at the port; for

@@ -1,0 +1,23 @@
+name: Join the tailnet
+description: Joins the private network of our servers as a short-lived tag:ci node, signed in with this run's GitHub identity (no stored secret), and proves SSH as root to the release host. The job needs id-token write and the environment paperboat-tuf-published. The node leaves at the end of the job.
+
+inputs:
+  client-id: {description: 'client ID of the federated identity in Tailscale (not a secret)', required: true}
+  host: {description: 'the name of the release host in the tailnet', required: true}
+
+runs:
+  using: composite
+  steps:
+    - uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+      with:
+        oauth-client-id: ${{ inputs.client-id }}
+        audience: api.tailscale.com/${{ inputs.client-id }}
+        tags: tag:ci
+        version: 1.106.6
+        sha256sum: 76acc25127c51ea02241030e996e986144d8b9e1097140bba84bd37853ed0c28 # arm64, like the runners of these jobs
+        use-cache: 'false' # other workflows can write the cache
+    - name: Trust the release host's keys from the tailnet and prove SSH
+      shell: bash
+      env:
+        RELEASE_HOST: ${{ inputs.host }}
+      run: python3 tools/release/origin_access.py

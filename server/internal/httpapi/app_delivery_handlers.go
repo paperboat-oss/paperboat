@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 
 	"github.com/paperboat-oss/paperboat/server/internal/auth"
 	"github.com/paperboat-oss/paperboat/server/internal/teaminbox"
@@ -51,6 +52,34 @@ func presenceOf(opts Options) accountPresence {
 	return opts.MeteringRepo
 }
 
+// PhoneVisitHeader is on each account wait of a phone and on its goodbye: the number of the visit they belong to.
+const PhoneVisitHeader = "X-Paperboat-Phone-Visit"
+
+// phoneVisitOf is 0 without a valid number, which is before every visit.
+func phoneVisitOf(r *http.Request) int64 {
+	visit, err := strconv.ParseInt(r.Header.Get(PhoneVisitHeader), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return max(visit, 0)
+}
+
+// notePhoneVisit stores the visit of a phone's account wait before the wait makes the phone online, so that from then on
+// an older goodbye is known as late.
+func notePhoneVisit(service *usermachines.Service, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if p, ok := principalFromContext(r.Context()); ok && p.Client != nil {
+			if visit := phoneVisitOf(r); visit > 0 {
+				if err := service.PhoneVisit(r.Context(), p.Client.SessionID, visit); err != nil {
+					writeTunnelAPIError(w, r, http.StatusServiceUnavailable, "events_unavailable", "Account events are temporarily unavailable.", "unchanged", true, "retry", err)
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func appSetDevice(service *usermachines.Service, presence accountPresence) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, ok := principalFromContext(r.Context())
@@ -63,11 +92,19 @@ func appSetDevice(service *usermachines.Service, presence accountPresence) http.
 		if !decodeStrictJSON(w, r, &body) {
 			return
 		}
-		if body.Offline && presence != nil {
-			presence.ForgetPresence(p.Client.SessionID)
+		if body.Offline {
+			body.Visit = phoneVisitOf(r)
+			if presence != nil {
+				presence.ForgetPresence(p.Client.SessionID)
+			}
 		}
 		switch err := service.SetPhoneDevice(r.Context(), p.User.ID, p.Client.SessionID, r.PathValue("app_id"), body); {
 		case err == nil:
+			w.WriteHeader(http.StatusNoContent)
+		case errors.Is(err, usermachines.ErrPhoneBack):
+			if presence != nil { // what was forgotten above may have been the newer visit's claim
+				_ = presence.TouchMachinePresence(r.Context(), p.Client.SessionID)
+			}
 			w.WriteHeader(http.StatusNoContent)
 		case errors.Is(err, usermachines.ErrNotFound):
 			writeError(w, r, http.StatusNotFound, "app_not_found", "That app machine is not signed in to this account.")

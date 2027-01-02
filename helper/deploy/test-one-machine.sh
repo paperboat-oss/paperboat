@@ -162,7 +162,7 @@ mkdir -p "$work/feed"
 PAPERBOAT_TUF_ONLINE_KEY=$(cat "$work/keys/online.key") && export PAPERBOAT_TUF_ONLINE_KEY
 "$work/tuf" init -repository "$work/feed/tuf" -trusted-root "$work/keys/root.json"
 pbh_of() { # VERSION OUT [RELEASE HOST]
-  (cd "$root/helper" && CGO_ENABLED=0 go build -trimpath -tags e2etest -ldflags "-X github.com/paperboat-oss/paperboat/shared/buildinfo.Version=$1 -X main.defaultReleaseURL=https://${3:-$feed}/tuf \
+  (cd "$root/helper" && CGO_ENABLED=0 go build -trimpath -tags e2etest -ldflags "-X github.com/paperboat-oss/paperboat/shared/buildinfo.Version=$1 -X main.defaultReleaseURL=https://${3:-$feed}/tuf -X main.defaultRepository=$repository \
     -X $shared/releaseindex.e2eDownloadHost=$feed -X $shared/tufroot.e2eRoot=$(base64 -w0 <"$work/keys/root.json")" -o "$2" ./cmd/pbh)
 }
 release() { # VERSION: signs it as the newest release
@@ -232,6 +232,10 @@ sites=/etc/paperboat/sites # other websites of the owner
 docker run -d --name pb-test-shop --network host "$proxy" caddy respond --listen 127.0.0.1:8099 shop >/dev/null
 site() { printf '%s {\n\treverse_proxy 127.0.0.1:8099\n}\n' "$1" | sudo tee "$sites/$2.caddy" >/dev/null; } # NAME FILE
 running() { docker ps -q --filter ancestor="$registry/relay:1" --filter ancestor="$registry/edge:1" | sort; }
+first_start() { # SINCE, in seconds of the clock: no part of the node failed to start and was started again
+  local failed; failed=$(sudo journalctl --no-pager -u paperboat-selfhost --since "@$1" | grep -E ' stopped(;| during )') || return 0
+  fail "a part of the node did not start the first time: $failed"
+}
 
 lifecycle() {
 step "the install command on an empty machine asks what to set up"
@@ -393,6 +397,7 @@ runs "$v3"
 step "a node beside the server"
 sudo sed -i 's/^PAPERBOAT_PARTS=.*/PAPERBOAT_PARTS=server,console,admin,node/' "$settings"
 printf 'PAPERBOAT_REGION_NAME=Frankfurt\nPAPERBOAT_REGION_ID=frankfurt\nPAPERBOAT_NODE_ID=frankfurt-1\n' | sudo tee -a "$settings" >/dev/null
+began=$(date +%s)
 pbh apply --force
 answers || fail "the server does not answer behind the edge"
 [ "$(page app)" = page-console:1 ] || fail "the console does not answer behind the edge"
@@ -400,6 +405,7 @@ answers || fail "the server does not answer behind the edge"
 [ -n "$(sudo ss -Hltnp 'sport = :443' | grep paperboat-edge)" ] || fail "port 443 is not the edge's: $(sudo ss -ltnp 'sport = :443')"
 nodes=$(running)
 [ "$(echo "$nodes" | wc -w)" = 2 ] || fail "relay and edge do not both run"
+first_start "$began"
 pbh apply
 [ "$(running)" = "$nodes" ] || fail "an apply without a change replaced the node"
 
@@ -529,7 +535,9 @@ if pbh apply >"$work/refused" 2>&1; then fail "a name that leads elsewhere was a
 grep -q "app.$domain already points to 203.0.113.9" "$work/refused" || { cat "$work/refused"; fail "the refusal does not say what leads where"; }
 [ "$(record "app.$domain")" = 203.0.113.9 ] && ! sudo test -e "$state/server.json" || fail "a refused name changed something"
 echo "update delete app.$domain" | change
+began=$(date +%s)
 pbh apply >"$work/applied" 2>&1 || { sed 's/pbrk-[a-z0-9-]*/(key)/' "$work/applied"; fail "pbh apply"; }
+first_start "$began"
 all_open
 grep -o 'pbrk-[a-z0-9-]*' "$work/applied" | sudo install -m 0600 /dev/stdin /root/recovery-key
 sudo test -s /root/recovery-key || fail "no recovery key was shown"
@@ -818,7 +826,7 @@ PAPERBOAT_STATUS_ADMIN_URL=https://status.example.test
 PAPERBOAT_STATUS_ADMIN_TOKEN=status-token-0123456789
 SETTINGS
 pbh apply >"$work/applied" 2>&1 || { sed 's/pbrk-[a-z0-9-]*/(key)/' "$work/applied"; fail "pbh apply"; }
-visit() { sudo curl -fsS --max-time 10 --cacert /etc/ssl/certs/ca-certificates.crt "https://$1"; }
+visit() { sudo curl -fsS --max-time 10 --cacert /etc/ssl/certs/ca-certificates.crt "${@:2}" "https://$1"; }
 for name in rpc start panel files; do
   for _ in $(seq 60); do [ "$(record "$name.$other")" = "$here" ] && break; sleep 1; done
   [ "$(record "$name.$other")" = "$here" ] || fail "$name.$other leads to '$(record "$name.$other")'"
@@ -835,6 +843,21 @@ echo '{}' | sudo tee "$releases/current/tuf/targets/probe.json" >/dev/null
 [ "$(record "get.$other")" = "$here" ] || fail "get.$other leads to '$(record "get.$other")'"
 for _ in $(seq 60); do [ "$(visit "get.$other/tuf/targets/probe.json" 2>/dev/null)" = '{}' ] && break; sleep 1; done # its certificate is on the way
 [ "$(visit "get.$other/tuf/targets/probe.json")" = '{}' ] || fail "the releases are not served"
+leads() { # PATH WHERE [CURL OPTION...]: the install command of one kind of client leads there, for GET and HEAD
+  local path=$1 want="302 https://$feed/$repository/releases/latest/download/$2" method got; shift 2
+  for method in '' --head; do
+    got=$(sudo curl -sS --max-time 10 --cacert /etc/ssl/certs/ca-certificates.crt -o /dev/null -w '%{http_code} %{redirect_url}' $method "$@" "https://get.$other$path")
+    [ "$got" = "$want" ] || fail "get.$other$path $method $* answers '$got', not '$want'"
+  done
+}
+leads / install.sh
+leads / install.sh -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140.0.0.0' -H 'Accept: text/html'
+leads / install.ps1 -A 'Mozilla/5.0 (Windows NT; Windows NT 10.0; en-US) WindowsPowerShell/5.1.20348.1'
+leads / install.ps1 -A 'Mozilla/5.0 (Windows NT 10.0; Microsoft Windows 10.0.26100; en-US) PowerShell/7.5.0'
+leads /selfhost selfhost-install.sh
+leads '/?to=https://elsewhere.example.test' install.sh
+visit "get.$other/" -I | tr -d '\r' >"$work/installer"
+grep -qix 'cache-control: private, max-age=300' "$work/installer" && grep -qix 'vary: user-agent' "$work/installer" || { cat "$work/installer"; fail "the install address may be kept for too long or for another client"; }
 echo "update add shop.$domain 5 A $here" | change
 site "shop.$domain" shop
 pbh apply >/dev/null

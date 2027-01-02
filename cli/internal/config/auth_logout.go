@@ -39,6 +39,7 @@ func (s ProfileStore) TakeLogoutCredentials(issuer string) (credentials []Creden
 	if err := profileLock.Lock(); err != nil {
 		return nil, err
 	}
+	s = s.under(profileLock)
 	defer func() {
 		if err := profileLock.Unlock(); err != nil {
 			resultErr = errors.Join(resultErr, err)
@@ -80,7 +81,7 @@ func (s ProfileStore) TakeLogoutCredentials(issuer string) (credentials []Creden
 		for _, ref := range active.ObsoleteSecretRefs {
 			cleanupErrs = append(cleanupErrs, s.Secrets.Delete(ref))
 		}
-		if removeErr := os.Remove(profilePath); removeErr != nil && !os.IsNotExist(removeErr) {
+		if removeErr := s.removeFile(profilePath); removeErr != nil && !os.IsNotExist(removeErr) {
 			cleanupErrs = append(cleanupErrs, removeErr)
 		}
 		if err := errors.Join(cleanupErrs...); err != nil {

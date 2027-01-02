@@ -25258,7 +25258,10 @@ export interface operations {
     post_v1_account_events_wait: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description A phone numbers its visits, each from coming online to its goodbye, in rising order, and names the visit in every wait. The wait is what makes the phone online. */
+                "X-Paperboat-Phone-Visit"?: number;
+            };
             path?: never;
             cookie?: never;
         };
@@ -27951,7 +27954,10 @@ export interface operations {
                 /** @description Explicit workspace: personal or canonical team slug. Validated against current authority; never falls back to Personal. */
                 workspace?: string;
             };
-            header?: never;
+            header?: {
+                /** @description The visit a goodbye ends, as the phone's account waits named it. A goodbye of an earlier visit than the phone's latest is late and changes nothing. */
+                "X-Paperboat-Phone-Visit"?: number;
+            };
             path: {
                 app_id: string;
             };

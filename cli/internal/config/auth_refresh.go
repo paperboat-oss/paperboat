@@ -64,6 +64,7 @@ func (s ProfileStore) credentialWithRefresh(issuer string, refreshBefore time.Du
 	if err := lock.Lock(); err != nil {
 		return Credential{}, err
 	}
+	s = s.under(lock)
 	defer func() {
 		resultErr = errors.Join(resultErr, lock.Unlock())
 		if resultErr != nil {
@@ -95,6 +96,10 @@ func (s ProfileStore) credentialWithRefresh(issuer string, refreshBefore time.Du
 	if err != nil {
 		return Credential{}, err
 	}
+	// The next holder may have used this token up already, and the server ends a session that sends a used one.
+	if err := s.stillHeld(); err != nil {
+		return Credential{}, err
+	}
 	next, sessionID, err := refresh(original, attempt.ID)
 	if err != nil {
 		return Credential{}, err
@@ -110,7 +115,7 @@ func (s ProfileStore) credentialWithRefresh(issuer string, refreshBefore time.Du
 		var cleanupErrs []error
 		cleanupErrs = append(cleanupErrs, s.clearRefreshAttempt(issuer, attempt))
 		cleanupErrs = append(cleanupErrs, s.Secrets.Delete(p.AccessSecretRef), s.Secrets.Delete(p.RefreshSecretRef))
-		if removeErr := os.Remove(path); removeErr != nil && !os.IsNotExist(removeErr) {
+		if removeErr := s.removeFile(path); removeErr != nil && !os.IsNotExist(removeErr) {
 			cleanupErrs = append(cleanupErrs, removeErr)
 		}
 		return Credential{}, errors.Join(errors.New("refreshed credential changed client session"), errors.Join(cleanupErrs...))

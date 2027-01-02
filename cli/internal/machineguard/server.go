@@ -364,11 +364,7 @@ func (g *guardServer) serveConnection(ctx context.Context, conn controlConn) {
 	defer safego.Report()
 	defer g.wg.Done()
 	defer conn.Close()
-	uid, err := conn.Identity()
-	if err != nil || usermode.Enabled() && uid != strconv.Itoa(os.Geteuid()) {
-		return
-	}
-	defer func() {
+	defer func() { // also for a refused connection: it has a place since Accept
 		g.mu.Lock()
 		defer g.mu.Unlock()
 		g.withdraw(ctx, conn)
@@ -378,6 +374,10 @@ func (g *guardServer) serveConnection(ctx context.Context, conn controlConn) {
 			delete(g.departed, conn)
 		}
 	}()
+	uid, err := conn.Identity()
+	if err != nil || usermode.Enabled() && uid != strconv.Itoa(os.Geteuid()) {
+		return
+	}
 
 	g.mu.Lock()
 	sameOwner := 0
@@ -665,6 +665,9 @@ func (g *guardServer) handle(ctx context.Context, conn controlConn, uid string, 
 			return nil, errors.New("only the user Paperboat is installed for can set the browsers' exit node")
 		}
 		return nil, g.setLeasePAC(conn, in.PAC)
+	case "tunnel_pac_handover":
+		g.handOverLeasePAC(conn)
+		return nil, nil
 	case "switch":
 		if runtime.GOOS == "darwin" || in.Self { // hostd read the PAC to register it: the programs read it here
 			return nil, g.armSwitch(uid, in.Keep)
@@ -776,7 +779,7 @@ func (g *guardServer) withdraw(ctx context.Context, conn controlConn) {
 	delete(g.names, conn)
 	delete(g.aliases, conn)
 	delete(g.certificates, conn)
-	g.dropLeasePAC(conn)
+	g.loseLeasePAC(conn)
 	// If nft updates fail, retained kernel rules still demand the root-marked
 	// listener; shutting down the shared listening socket disables every SCM_RIGHTS copy.
 	// Existing unmarked replacement sockets still fail the retained SYN mark rule.

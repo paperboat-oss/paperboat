@@ -9,6 +9,7 @@ package agenttokens
 import (
 	"cmp"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -49,14 +50,19 @@ const (
 	codeLifetime    = time.Minute
 	AccessLifetime  = time.Hour
 	refreshLifetime = 30 * 24 * time.Hour
-	maxRedirects    = 10
-	maxAddress      = 2048
+	// refreshAgain is how long after a refresh token was replaced it still gets the one that replaced it: its answer was
+	// lost, or two processes of the agent refreshed at once.
+	refreshAgain = 30 * time.Second
+	maxRedirects = 10
+	maxAddress   = 2048
 )
 
 type Service struct {
 	DB *db.DB
 	// Issuer is this server's public address, ConsoleOrigin where the person decides, Resource what the tokens are for.
 	Issuer, ConsoleOrigin, Resource string
+	// Key makes the next refresh token out of the one before (next). Without it no token is answered a second time.
+	Key []byte
 }
 
 // Register stores an agent that introduced itself. Nobody has said yes to it, so it can do nothing yet; one that nobody
@@ -278,7 +284,7 @@ func (s *Service) Exchange(ctx context.Context, clientID, code, redirect, verifi
 		if _, err = tx.Exec(ctx, `UPDATE agent_consents SET used_at=now() WHERE id=$1`, id); err != nil {
 			return err
 		}
-		out, err = issueTx(ctx, tx, id, userID, client)
+		out, err = issueTx(ctx, tx, id, userID, client, credentials.Token())
 		return err
 	})
 	if err == nil && stolen {
@@ -287,32 +293,56 @@ func (s *Service) Exchange(ctx context.Context, clientID, code, redirect, verifi
 	return out, err
 }
 
-// Refresh exchanges a refresh token for a new pair, once. One that comes a second time ends the agent's connection.
+// next is the refresh token that replaces token. It follows from token and the server's key, so a repeated request gets the
+// same one although only hashes are stored; neither the database nor an old token alone gives it away.
+func (s *Service) next(token string) string {
+	if len(s.Key) == 0 {
+		return credentials.Token()
+	}
+	mac := hmac.New(sha256.New, s.Key)
+	_, _ = mac.Write([]byte(token))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// Refresh exchanges a refresh token for a new pair. For refreshAgain after that, the token replaced last and the new one are
+// both answered with the new one and another access token, and nothing is replaced again: a burst leaves one refresh token.
+// Any other token that comes a second time ends the agent's connection.
 func (s *Service) Refresh(ctx context.Context, clientID, token string) (out Tokens, err error) {
 	var stolen bool
 	err = s.DB.InTx(ctx, func(ctx context.Context, tx *db.Tx) error {
 		out, stolen = Tokens{}, false
 		var consent, userID, client string
-		var used, live bool
-		err := tx.QueryRow(ctx, `SELECT t.consent_id,t.user_id,t.client_id,t.used_at IS NOT NULL,t.expires_at>now() AND u.status='active' FROM agent_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=$1 AND t.kind='refresh' FOR UPDATE OF t`, credentials.Hash(token)).
-			Scan(&consent, &userID, &client, &used, &live)
+		var used, live, again bool
+		next := s.next(token)
+		// again: the sign-in's last replacement is recent, and token is the one it replaced or the one it made.
+		err := tx.QueryRow(ctx, `SELECT t.consent_id,t.user_id,t.client_id,t.used_at IS NOT NULL,
+ t.expires_at>now() AND u.status='active' AND NOT EXISTS(SELECT 1 FROM mcp_authorizations a WHERE a.consent_id=t.consent_id AND a.revoked_at IS NOT NULL),
+ CASE WHEN t.used_at IS NULL THEN EXISTS(SELECT 1 FROM agent_tokens p WHERE p.consent_id=t.consent_id AND p.kind='refresh' AND p.used_at>now()-make_interval(secs=>$3))
+  ELSE t.used_at>now()-make_interval(secs=>$3) AND EXISTS(SELECT 1 FROM agent_tokens n WHERE n.token_hash=$2 AND n.consent_id=t.consent_id AND n.used_at IS NULL) END
+ FROM agent_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=$1 AND t.kind='refresh' FOR UPDATE OF t`, credentials.Hash(token), credentials.Hash(next), refreshAgain.Seconds()).
+			Scan(&consent, &userID, &client, &used, &live, &again)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errGrant
 		}
 		if err != nil {
 			return err
 		}
-		if used {
+		again = again && len(s.Key) > 0
+		if used && !(again && live && client == clientID) {
 			stolen = true
 			return endStolen(ctx, tx, userID, consent, client)
 		}
 		if !live || client != clientID {
 			return errGrant
 		}
-		if _, err = tx.Exec(ctx, `UPDATE agent_tokens SET used_at=now() WHERE token_hash=$1`, credentials.Hash(token)); err != nil {
-			return err
+		if !again {
+			if _, err = tx.Exec(ctx, `UPDATE agent_tokens SET used_at=now() WHERE token_hash=$1`, credentials.Hash(token)); err != nil {
+				return err
+			}
+		} else if !used {
+			next = token
 		}
-		out, err = issueTx(ctx, tx, consent, userID, client)
+		out, err = issueTx(ctx, tx, consent, userID, client, next)
 		return err
 	})
 	if err == nil && stolen {
@@ -321,12 +351,13 @@ func (s *Service) Refresh(ctx context.Context, clientID, token string) (out Toke
 	return out, err
 }
 
-func issueTx(ctx context.Context, tx *db.Tx, consent, userID, client string) (Tokens, error) {
+// issueTx answers with a new access token and refresh, which may be stored already (Refresh).
+func issueTx(ctx context.Context, tx *db.Tx, consent, userID, client, refresh string) (Tokens, error) {
 	if _, err := tx.Exec(ctx, `DELETE FROM agent_tokens WHERE expires_at<now()`); err != nil {
 		return Tokens{}, err
 	}
-	out := Tokens{AccessToken: credentials.Token(), TokenType: "Bearer", ExpiresIn: int(AccessLifetime / time.Second), RefreshToken: credentials.Token()}
-	_, err := tx.Exec(ctx, `INSERT INTO agent_tokens(token_hash,kind,consent_id,user_id,client_id,expires_at) VALUES($1,'access',$3,$4,$5,$6),($2,'refresh',$3,$4,$5,$7)`,
+	out := Tokens{AccessToken: credentials.Token(), TokenType: "Bearer", ExpiresIn: int(AccessLifetime / time.Second), RefreshToken: refresh}
+	_, err := tx.Exec(ctx, `INSERT INTO agent_tokens(token_hash,kind,consent_id,user_id,client_id,expires_at) VALUES($1,'access',$3,$4,$5,$6),($2,'refresh',$3,$4,$5,$7) ON CONFLICT (token_hash) DO NOTHING`,
 		credentials.Hash(out.AccessToken), credentials.Hash(out.RefreshToken), consent, userID, client, time.Now().Add(AccessLifetime), time.Now().Add(refreshLifetime))
 	return out, err
 }
