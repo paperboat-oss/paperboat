@@ -324,13 +324,16 @@ func TestTunnelConnectionsChangeInParallel(t *testing.T) {
 	}
 	newest, machine := testEdgeLeaseCarrierPair(t, pinnedIdentity())
 	attachPinned(t, routes, newest)
+	finished := make(chan struct{})
 	go func() {
 		for {
 			stream, _, err := machine.AcceptStream(context.Background())
 			if err != nil {
 				return
 			}
+			_, _ = io.Copy(io.Discard, stream) // closing at once could reset the edge's write of the stream's first line
 			_ = stream.Close()
+			finished <- struct{}{}
 		}
 	}()
 	const rounds = 100
@@ -366,6 +369,11 @@ func TestTunnelConnectionsChangeInParallel(t *testing.T) {
 				t.Errorf("open: %v", err)
 			} else {
 				_ = stream.Close()
+				select {
+				case <-finished:
+				case <-ctx.Done():
+					t.Error("the machine did not see the stream end")
+				}
 			}
 			cancel()
 		}
