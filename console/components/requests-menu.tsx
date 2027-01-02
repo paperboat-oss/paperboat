@@ -83,8 +83,13 @@ export function RequestsMenu() {
           machines={machines}
           configSync={configSync}
           notices={announcements?.notices ?? []}
-          loading={unknown.some((read) => read.isPending)}
-          failed={unknown.some((read) => read.isError)}
+          none={
+            unknown.some((read) => read.isPending)
+              ? "Loading…"
+              : unknown.length > 0
+                ? "Couldn’t load everything"
+                : "Nothing waiting"
+          }
           addPasskey={() => setAdding(true)}
         />
       </BellMenu>
@@ -98,17 +103,15 @@ function RequestList({
   machines,
   configSync,
   notices,
-  loading,
-  failed,
+  none,
   addPasskey,
 }: {
   counts: Record<RequestKind, number>
   machines: MachineRequest[]
   configSync: ConfigTeamSyncRequest[]
   notices: AnnouncementNotice[]
-  /** One of the lists has not answered yet, or could not be read. */
-  loading: boolean
-  failed: boolean
+  /** What stands there when no request is known. */
+  none: string
   addPasskey: () => void
 }) {
   // Read announcements stay listed: only the unread count is a number to answer.
@@ -119,13 +122,12 @@ function RequestList({
   const [asked, setPage] = useShellState("requests-menu.tsx:asked", 1)
   const kind = kinds.find((entry) => entry.id === chosen)?.id ?? kinds[0]?.id
   if (!kind) {
-    return <BellEmpty>{loading ? "Loading…" : failed ? "Couldn’t load everything" : "Nothing waiting"}</BellEmpty>
+    return <BellEmpty>{none}</BellEmpty>
   }
   // Answering the last row of the last page leaves that page empty: show the one before it.
   const page = Math.min(asked, Math.max(1, Math.ceil(counts[kind] / requestsPageSize)))
   return (
     <div className="flex flex-col gap-2">
-      {failed && <p className="text-muted-foreground">Couldn’t load everything</p>}
       <PageTabs
         id="requests"
         label="Requests"
