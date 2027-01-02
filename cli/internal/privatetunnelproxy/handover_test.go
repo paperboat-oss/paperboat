@@ -34,6 +34,7 @@ func grabPort(t *testing.T, address string) (has func() bool) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = command.Process.Kill(); _ = command.Wait() })
+		t.Logf("another user of the computer tries to take %s", address)
 		lines := bufio.NewScanner(output)
 		if !lines.Scan() || lines.Text() != "ready" {
 			t.Fatalf("the other user's program did not start: %q", lines.Text())
@@ -117,7 +118,11 @@ func portFile(t *testing.T) string {
 
 func handoverService(t *testing.T, file string, configurator *accessConfiguratorStub, takeover bool) *AccessService {
 	t.Helper()
-	source := &accessTestSource{routes: []AccessRoute{{Hostname: "private.example.test"}}}
+	return handoverServiceOf(t, &accessTestSource{routes: []AccessRoute{{Hostname: "private.example.test"}}}, file, configurator, takeover)
+}
+
+func handoverServiceOf(t *testing.T, source AccessSource, file string, configurator *accessConfiguratorStub, takeover bool) *AccessService {
+	t.Helper()
 	service, err := NewAccessService(AccessServiceConfig{Proxy: AccessProxyConfig{Source: source, LAN: &lanTestSource{}, AddressFile: file, Takeover: takeover}, Configurator: configurator, PollInterval: 10 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
@@ -246,4 +251,99 @@ func TestAPortNobodyTakesOverIsGivenUp(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("an update would wait for it")
 	}
+}
+
+// ends waits until a hostd's StopAccepting is through.
+func ends(t *testing.T, name string, stopped <-chan error) {
+	t.Helper()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	case <-time.After(30 * time.Second): // an offer that is busy with another hostd takes 10 s
+		t.Fatalf("%s still waits", name)
+	}
+}
+
+func answersAt(t *testing.T, file, address string) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		got := SOCKSAddress(t.Context(), file)
+		if got == address {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("SOCKS5 at %q, want %s", got, address)
+		}
+	}
+}
+
+// pb update, then pb daemon restart before the first handover is through, which the unreachable server holds up on Linux and macOS
+// and the browsers on Windows: the third one gets the port from the second, and the first one's end takes nothing away.
+func TestTwoUpdatesAtOnceKeepTheProxysPort(t *testing.T) {
+	quickBrowsers(t)
+	file, configurator := portFile(t), &accessConfiguratorStub{}
+	first := handoverService(t, file, configurator, false)
+	if err := first.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	address := first.proxy.ProxyAddress
+	stolen := func() bool { return false }
+	if runtime.GOOS != "windows" {
+		stolen = grabPort(t, address)
+	}
+	stop := func(service *AccessService) <-chan error {
+		stopped := make(chan error, 1)
+		go func() { stopped <- service.StopAccepting(t.Context()) }()
+		return stopped
+	}
+	firstStopped := stop(first)
+	second := handoverServiceOf(t, &accessTestSource{snapshot: ErrAccessTemporarilyUnavailable}, file, configurator, true)
+	if err := second.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	secondStopped := stop(second)
+	third := handoverService(t, file, configurator, true)
+	started := make(chan error, 1)
+	go func() { started <- third.Start(t.Context()) }()
+	ends(t, "the third's start", started)
+	ends(t, "the second", secondStopped)
+	ends(t, "the first", firstStopped)
+	answersAt(t, file, address)
+	if stolen() {
+		t.Fatal("the port was free")
+	}
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(file), "port-offer*")); len(left) != 0 {
+		t.Fatalf("offers left: %v", left)
+	}
+}
+
+// The server cannot be reached after an update, or the computer is signed out: apps with the SOCKS5 address keep their proxy.
+func TestTheRecordedPortIsServedWithoutTheServer(t *testing.T) {
+	quickBrowsers(t)
+	file, configurator := portFile(t), &accessConfiguratorStub{}
+	old := handoverService(t, file, configurator, false)
+	if err := old.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	address := old.proxy.ProxyAddress
+	stopped := make(chan error, 1)
+	go func() { stopped <- old.StopAccepting(t.Context()) }()
+	source := &accessTestSource{snapshot: ErrAccessTemporarilyUnavailable}
+	next := handoverServiceOf(t, source, file, configurator, true)
+	if err := next.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		ends(t, "the one before", stopped)
+		answersAt(t, file, address)
+		return
+	}
+	answersAt(t, file, address) // the one before accepts nothing since the next has the socket
+	source.mu.Lock()
+	source.snapshot = nil
+	source.mu.Unlock()
+	ends(t, "the one before", stopped)
+	answersAt(t, file, address)
 }
