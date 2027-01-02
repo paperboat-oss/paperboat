@@ -86,6 +86,7 @@ func TestBrowserViewerPolicyPostgres(t *testing.T) {
 ($1,$2,'a','http','managed',$3,'/a',100,'http','127.0.0.1:3100','active',1,$4,$4,$5,$5),
 ($6,$2,'b','http','managed',$3,'/b',100,'http','127.0.0.1:3200','active',1,$4,$4,$5,$5)`, routeA, tunnel, host, owner, now, routeB)
 	exec(`INSERT INTO paperboat.teams(team_id,owner_account,generation) VALUES($1,$2,1)`, team, owner)
+	exec(`INSERT INTO paperboat.billing_workspaces(id,team_id,state,product_code,quantity,period_start,period_end) VALUES('bw_'||$1,$1,'active','team-pro',3,now()-interval '1 hour',now()+interval '1 hour')`, team)
 	// The resource owner is deliberately not a team member; owner access remains
 	// independent from the selected team's browser audience.
 	exec(`INSERT INTO paperboat.team_members(team_id,account_id,membership_generation,role,active) VALUES($1,$2,1,'member',true)`, team, teamViewer)
@@ -164,7 +165,7 @@ func TestBrowserViewerPolicyPostgres(t *testing.T) {
 	if err = store.SQL().QueryRowContext(ctx, `SELECT viewer_policy_team_id,viewer_policy_team_generation,viewer_policy_membership_generation,viewer_policy_binding_generation FROM paperboat.browser_access_sessions WHERE account_id=$1 AND route_id=$2 AND revoked_at IS NULL ORDER BY issued_at DESC LIMIT 1`, teamViewer, routeA).Scan(&policyTeam, &policyTeamGeneration, &policyMembershipGeneration, &policyBindingGeneration); err != nil {
 		t.Fatal(err)
 	}
-	if policyTeam != team || policyTeamGeneration != 1 || policyMembershipGeneration != 1 || policyBindingGeneration != 1 {
+	if policyTeam != team || policyTeamGeneration != 2 || policyMembershipGeneration != 1 || policyBindingGeneration != 1 {
 		t.Fatalf("stored viewer-policy team authority = %s/%d/%d/%d", policyTeam, policyTeamGeneration, policyMembershipGeneration, policyBindingGeneration)
 	}
 	ownerToken := issueBrowserToken(t, svc, ctx, owner, sessionIDs[owner], host, "/a/page", now)
@@ -219,6 +220,23 @@ func TestBrowserViewerPolicyPostgres(t *testing.T) {
 	if _, err = svc.Redeem(ctx, RedeemRequest{TransactionID: begin.TransactionID, State: begin.State, Handoff: signingIn.Handoff, Host: host, Origin: begin.LoginOrigin}); err != nil {
 		t.Errorf("sign-in during an invitation: %v", err)
 	}
+	exec(`UPDATE paperboat.billing_workspaces SET state='canceled' WHERE team_id=$1`, team)
+	if _, err = svc.Authorize(ctx, AuthorizeRequest{Token: reboundTeamToken, Host: host, ResourceKind: "tunnel", ResourceID: tunnel, RouteID: routeA}); !errors.Is(err, ErrNotAuthorized) {
+		t.Errorf("team member after the plan ended: %v", err)
+	}
+	if _, err = issueBrowserTokenResult(svc, ctx, teamViewer, sessionIDs[teamViewer], host, "/a/page", now); !errors.Is(err, ErrAccessDenied) {
+		t.Errorf("sign-in after the plan ended: %v", err)
+	}
+	exec(`UPDATE paperboat.billing_workspaces SET state='active' WHERE team_id=$1`, team)
+	if _, err = svc.Authorize(ctx, AuthorizeRequest{Token: issueBrowserToken(t, svc, ctx, teamViewer, sessionIDs[teamViewer], host, "/a/page", now), Host: host, ResourceKind: "tunnel", ResourceID: tunnel, RouteID: routeA}); err != nil {
+		t.Errorf("sign-in with the plan back: %v", err)
+	}
+	if begin, err = svc.Begin(ctx, BeginRequest{Host: host, ReturnPath: "/a/page"}); err != nil {
+		t.Fatal(err)
+	}
+	if signingIn, err = svc.Issue(ctx, IssueRequest{TransactionID: begin.TransactionID, Principal: auth.Session{ID: sessionIDs[teamViewer], UserID: teamViewer}}); err != nil || signingIn.Denied {
+		t.Fatalf("sign in: %+v, %v", signingIn, err)
+	}
 	exec(`UPDATE paperboat.teams SET suspended=true,suspended_at=$2,suspended_by=$3,generation=generation+1 WHERE team_id=$1`, team, now, owner)
 	if _, err = svc.Authorize(ctx, AuthorizeRequest{Token: reboundTeamToken, Host: host, ResourceKind: "tunnel", ResourceID: tunnel, RouteID: routeA}); !errors.Is(err, ErrNotAuthorized) {
 		t.Fatalf("suspended team retained browser access: %v", err)
@@ -226,6 +244,9 @@ func TestBrowserViewerPolicyPostgres(t *testing.T) {
 	exec(`UPDATE paperboat.teams SET suspended=false,suspended_at=NULL,suspended_by=NULL,generation=generation+1 WHERE team_id=$1`, team)
 	if _, err = svc.Authorize(ctx, AuthorizeRequest{Token: reboundTeamToken, Host: host, ResourceKind: "tunnel", ResourceID: tunnel, RouteID: routeA}); !errors.Is(err, ErrNotAuthorized) {
 		t.Fatalf("suspended-and-reactivated team revived an old browser session: %v", err)
+	}
+	if _, err = svc.Redeem(ctx, RedeemRequest{TransactionID: begin.TransactionID, State: begin.State, Handoff: signingIn.Handoff, Host: host, Origin: begin.LoginOrigin}); !errors.Is(err, ErrNotAuthorized) {
+		t.Errorf("sign-in from before the suspension: %v", err)
 	}
 	reactivatedTeamToken := issueBrowserToken(t, svc, ctx, teamViewer, sessionIDs[teamViewer], host, "/a/page", now)
 	if _, err = svc.Authorize(ctx, AuthorizeRequest{Token: reactivatedTeamToken, Host: host, ResourceKind: "tunnel", ResourceID: tunnel, RouteID: routeA}); err != nil {
