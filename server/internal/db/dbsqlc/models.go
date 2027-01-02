@@ -2685,6 +2685,7 @@ type Phone struct {
 	PresenceServer     sql.NullString
 	SeenAt             sql.NullTime
 	TerminalNotices    bool
+	Visit              int64
 }
 
 type PhoneDelivery struct {
