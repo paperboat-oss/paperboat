@@ -55,9 +55,8 @@ type machineCapabilityController struct {
 	policyPath string
 	saveFailed bool
 	// transfers are the machine's file transfer limits, saved beside desired for a retired worker (follow); nil without
-	// files. savedTransfers are the ones in the file.
-	transfers      *filetransfer.PolicyStore
-	savedTransfers filetransfer.Policy
+	// files.
+	transfers *filetransfer.PolicyStore
 }
 
 type persistedMachineCapabilities struct {
@@ -153,9 +152,7 @@ func (c *machineCapabilityController) saveLocked() {
 	if err != nil {
 		c.saveFailed = true
 		slog.Warn("machine capabilities could not be saved for a restart while Paperboat is unreachable", "error", err)
-		return
 	}
-	c.savedTransfers = saved.Transfers
 }
 
 func (c *machineCapabilityController) transferLimits() filetransfer.Policy {
@@ -266,14 +263,20 @@ func (c *machineCapabilityController) Apply(ctx context.Context, policy machineC
 	c.applying.Lock()
 	defer c.applying.Unlock()
 	c.mu.Lock()
-	if policy.Desired == c.desired && policy.Desired == c.applied {
-		if c.transferLimits() != c.savedTransfers {
-			c.saveLocked()
-		}
-		c.mu.Unlock()
-		return nil
-	}
 	previous := c.desired
+	if policy.Desired == c.desired && policy.Desired == c.applied {
+		saved, ok := savedMachineCapabilities(c.statePath, c.generation)
+		if c.statePath == "" || !ok || saved.Desired == c.desired {
+			if !ok || saved.Transfers != c.transferLimits() {
+				c.saveLocked()
+			}
+			c.mu.Unlock()
+			return nil
+		}
+		// While an update hands over, the other worker was told otherwise and acted on it: a service it turned off (the
+		// workers share the SSH keys) is turned on again like any other.
+		previous, c.applied = saved.Desired, saved.Desired
+	}
 	c.desired = policy.Desired
 	// Before the cleanup, which can take long or fail: a retired worker closes its part from this file (follow).
 	c.saveLocked()

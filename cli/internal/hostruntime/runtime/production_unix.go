@@ -400,6 +400,7 @@ func newProductionHost(ctx context.Context, version string, environ func(string)
 		return productionBrowserTerminalIdentity(runtimeConfig.StateRoot, machineID, uint64(machineRegistration.InstallationGeneration))
 	}, AuthorizationService: authorizationRefresh, NetworkMonitor: networkChanges, PrivateTCPAccess: leaseAssembly.PrivateTCPAccess(), CreateTunnel: leaseAssembly.createTunnel, PlanConfigSync: configPlanner(resolvedDirectory(comparisonHome), resolvedDirectory(runtimeConfig.StateRoot)), LeaseRecovery: leaseAssembly, LeaseOwnerSessions: leaseAssembly.OwnerSessionLeases(), RuntimeObservationService: runtimeService, Retire: func(ctx context.Context) {
 		inspectorStore.StopSaving()
+		runtimeLayers.Retire()
 		runtimeObservation.Retire(ctx)
 	}, RecordTerminalJoin: runtimeObservation.sender.RecordTerminalJoin, RecordExecEnd: ExecEndAudit(offlineAudit), ManagedEnvironment: managedEnvironment, Metrics: metrics, HealthTracker: healthTracker, LocalControlToken: localControlToken, Inspector: inspectorService, ManagedSSH: managedSSHHost, ManagedSSHService: managedSSHService, Capabilities: capabilityController}
 	if descriptor := environ("PAPERBOAT_RUNTIME_LISTEN_FD"); descriptor != "" {

@@ -14,6 +14,7 @@ import (
 	"slices"
 
 	"github.com/paperboat-oss/paperboat/cli/internal/api"
+	"github.com/paperboat-oss/paperboat/cli/internal/filelock"
 	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/envinject"
 )
 
@@ -84,10 +85,61 @@ func (s *layerEnvironmentService) keptLayers() []api.VaultLayerContext {
 	return kept
 }
 
+// Retire leaves the kept answers to the next worker: this one's may be older. Only a refusal it still gets takes the
+// answer before it away (withdrawAnswer).
+func (s *layerEnvironmentService) Retire() {
+	if s == nil {
+		return
+	}
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	s.retired = true
+}
+
+// keepAnswer saves Paperboat's answer for binding.
+func (s *layerEnvironmentService) keepAnswer(binding envinject.LaunchContext, refused bool) {
+	s.saveMu.Lock()
+	retired := s.retired
+	s.saveMu.Unlock()
+	if !retired {
+		s.saveAnswers()
+	} else if refused {
+		s.withdrawAnswer(binding)
+	}
+}
+
+// withdrawAnswer takes the answer for binding out of the file and leaves the others.
+func (s *layerEnvironmentService) withdrawAnswer(binding envinject.LaunchContext) {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	defer filelock.Briefly(s.answersFile() + ".lock")()
+	keys, err := productionEnvironmentKeySourceForState(s.stateRoot, s.registration)
+	var answers []envinject.Answer
+	if err == nil {
+		answers, err = envinject.ReadAnswers(context.Background(), s.answersFile(), keys)
+	}
+	left := slices.DeleteFunc(slices.Clone(answers), func(answer envinject.Answer) bool { return answer.Context == binding })
+	if err == nil && len(left) == len(answers) {
+		return
+	}
+	if err == nil && len(left) > 0 {
+		err = envinject.WriteAnswers(context.Background(), s.answersFile(), keys, left)
+	}
+	if err != nil || len(left) == 0 { // one that cannot be changed must not come back
+		err = errors.Join(err, os.Remove(s.answersFile()))
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Warn("a refused ENV answer could not be taken out of those kept for a restart", "error", err)
+	}
+}
+
 // saveAnswers writes the good answers when they changed. A refusal is left out, which takes the answer before it away.
 func (s *layerEnvironmentService) saveAnswers() {
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
+	if s.retired {
+		return
+	}
 	s.lookupMu.Lock()
 	contexts := s.keptContexts()
 	slices.SortFunc(contexts, func(a, b envinject.LaunchContext) int { // the same answers are the same file
@@ -102,6 +154,7 @@ func (s *layerEnvironmentService) saveAnswers() {
 	if err != nil || bytes.Equal(raw, s.savedLayers) {
 		return
 	}
+	defer filelock.Briefly(s.answersFile() + ".lock")()
 	if len(answers) == 0 {
 		if err := os.Remove(s.answersFile()); err != nil && !errors.Is(err, os.ErrNotExist) {
 			slog.Warn("the ENV answers kept for a restart could not be removed", "error", err)

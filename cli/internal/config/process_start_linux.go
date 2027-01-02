@@ -9,6 +9,12 @@ import (
 	"time"
 )
 
+// kernelID names this boot of the kernel, the same in all its containers.
+func kernelID() string {
+	id, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	return strings.TrimSpace(string(id))
+}
+
 // linuxUserHZ is the kernel's fixed USER_HZ for the tick fields of /proc/<pid>/stat.
 const linuxUserHZ = 100
 

@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/paperboat-oss/paperboat/cli/internal/api"
 	env "github.com/paperboat-oss/paperboat/cli/internal/environmente2ee"
+	"github.com/paperboat-oss/paperboat/cli/internal/filelock"
 	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/environmentkey"
 	"github.com/paperboat-oss/paperboat/shared/hybridkem"
 )
@@ -68,6 +70,25 @@ func NewLayerStore(c LayerConfig) (*LayerStore, error) {
 	}
 	return &LayerStore{config: c, write: writeLayerState}, nil
 }
+
+// stateLockWait is longer than a launch may take to fetch its records, which it does while it holds the lock.
+const stateLockWait = 15 * time.Second
+
+// lock is held from reading the state to writing it: the old and the new worker of an update share the file, and a write
+// from an older read would lower the floors. After stateLockWait the caller goes on: a stuck worker stops no launch.
+func (s *LayerStore) lock(ctx context.Context) func() {
+	s.mu.Lock()
+	_ = os.MkdirAll(filepath.Dir(s.config.Path), 0o700) // the write says when it cannot be made
+	waitCtx, cancel := context.WithTimeout(ctx, stateLockWait)
+	defer cancel()
+	release, err := filelock.Lock(waitCtx, s.config.Path+".lock")
+	return func() {
+		if err == nil {
+			_ = release()
+		}
+		s.mu.Unlock()
+	}
+}
 func layerCoordinate(s api.VaultLayerSource) string {
 	return s.WorkspaceID + "\x00" + s.OwnerKind + "\x00" + s.OwnerID + "\x00" + s.MachineID
 }
@@ -95,8 +116,7 @@ func (s *LayerStore) environment(ctx context.Context, binding LaunchContext, bun
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.lock(ctx)()
 	c := s.config
 	r := bundle.Recipient
 	if bundle.WorkspaceID != binding.WorkspaceID || bundle.ActorAccountID != binding.ActorAccountID || bundle.MachineID != c.MachineID || r.RecipientAccount != c.AccountID || r.MachineID != c.MachineID || r.InstallationGeneration != c.InstallationGeneration || len(bundle.Layers) > 3 {
@@ -345,8 +365,7 @@ func (c LayerConfig) keptCoordinates() []string {
 // ForgetRecords removes the sealed values no kept context needs from the state on disk. The floors stay: an older value
 // is still refused.
 func (s *LayerStore) ForgetRecords(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.lock(ctx)()
 	floor, key, err := s.pendingState(ctx)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -391,8 +410,7 @@ func (s *LayerStore) PendingObservations(ctx context.Context) ([]api.VaultLayerO
 	return reports, nil
 }
 func (s *LayerStore) AcknowledgeObservations(ctx context.Context, reports []api.VaultLayerObservation) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.lock(ctx)()
 	floor, key, err := s.pendingState(ctx)
 	if err != nil {
 		return err

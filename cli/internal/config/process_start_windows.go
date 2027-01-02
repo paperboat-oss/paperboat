@@ -8,6 +8,9 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// kernelID is not needed: Windows takes a new name only with a restart.
+func kernelID() string { return "" }
+
 // processStartedAfter reports whether pid started after t (plus processStartSlack). Unknown is false: the
 // caller then trusts the PID.
 func processStartedAfter(pid int, t time.Time) bool {
