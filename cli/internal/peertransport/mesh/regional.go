@@ -220,35 +220,15 @@ func (s *Server) SetProvisionalRelayRegion(peer key.NodePublic, id tailcfg.DERPR
 	return s.lb.setReplyRoute(peer, id, true)
 }
 
-// SettleProvisionalRelays ends the guesses of SetProvisionalRelayRegion once a relay is confirmed: peer has answered on relay id and is
-// reached there, every other peer guessed before the given time is reached on its signed home again. What was heard on its guess stays.
-func (s *Server) SettleProvisionalRelays(peer key.NodePublic, id tailcfg.DERPRegionID, before time.Time) {
-	b := s.lb
-	if b == nil {
-		return
+// PeerRelayUnproven is whether peer's reply route is a provisional one on which nothing of the peer arrived since.
+func (s *Server) PeerRelayUnproven(peer key.NodePublic) bool {
+	if s.lb == nil {
+		return false
 	}
-	b.policyMu.Lock()
-	defer b.policyMu.Unlock()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.closed {
-		return
-	}
-	moved := false
-	for k, route := range b.replyRoutes {
-		if !route.unproven {
-			continue
-		}
-		if k == peer {
-			route.region, route.at, route.unproven = id, time.Now(), false
-		} else if route.at.Before(before) {
-			b.dropReplyRouteLocked(k)
-		}
-		moved = b.syncClientRegionLocked(k) || moved
-	}
-	if moved {
-		b.updateServerMapLocked()
-	}
+	s.lb.mu.Lock()
+	defer s.lb.mu.Unlock()
+	route := s.lb.replyRoutes[peer]
+	return route != nil && route.unproven
 }
 
 func (b *locoBackend) setReplyRoute(peer key.NodePublic, id tailcfg.DERPRegionID, unproven bool) error {

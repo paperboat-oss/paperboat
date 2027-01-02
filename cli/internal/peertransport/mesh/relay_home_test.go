@@ -396,41 +396,30 @@ func TestHeardOnRenewsTheReplyRoute(t *testing.T) {
 	awaitRegion(t, s, peer, one.RegionID, time.Second)
 }
 
-// A confirmed relay ends the guesses: the peer that answered there is reached there, the others on their home. A peer heard on its guess, one
-// with a real reply route and one guessed a moment ago keep what they have; what arrives on another relay proves nothing.
-func TestAConfirmedRelayEndsTheProvisionalRoutes(t *testing.T) {
-	answered, other, heard, real, fresh := key.NewNode().Public(), key.NewNode().Public(), key.NewNode().Public(), key.NewNode().Public(), key.NewNode().Public()
-	s, one, two, three := startRoutesServer(t, time.Hour, answered, other, heard, real, fresh)
-	contacts := map[key.NodePublic]PeerContact{}
-	for _, peer := range []key.NodePublic{answered, other, heard, real, fresh} {
-		contacts[peer] = PeerContact{Disco: key.NewDisco().Public(), Home: one.RegionID}
-	}
-	if err := s.SetPeerContacts(contacts); err != nil {
+// A provisional route is a guess until the peer is heard on it or a real reply route takes its place; what arrives on another relay
+// proves nothing about it.
+func TestAProvisionalRouteIsUnprovenUntilThePeerIsHeardOnIt(t *testing.T) {
+	peer := key.NewNode().Public()
+	s, one, two, three := startRoutesServer(t, time.Hour, peer)
+	if err := s.SetPeerContacts(map[key.NodePublic]PeerContact{peer: {Disco: key.NewDisco().Public(), Home: one.RegionID}}); err != nil {
 		t.Fatal(err)
 	}
-	guess := func(peer key.NodePublic) {
-		t.Helper()
+	for name, prove := range map[string]func(){
+		"heard on it":   func() { s.lb.heardOn(peer, two.RegionID) },
+		"a reply route": func() { _ = s.lb.setPeerRelayRegion(peer, three.RegionID) },
+	} {
 		if err := s.SetProvisionalRelayRegion(peer, two.RegionID); err != nil {
 			t.Fatal(err)
 		}
 		awaitRegion(t, s, peer, two.RegionID, time.Second)
+		s.lb.heardOn(peer, three.RegionID)
+		if !s.PeerRelayUnproven(peer) {
+			t.Fatal("a provisional route counts as proven")
+		}
+		if prove(); s.PeerRelayUnproven(peer) {
+			t.Fatalf("%s: the route still counts as unproven", name)
+		}
 	}
-	for _, peer := range []key.NodePublic{answered, other, heard, real} {
-		guess(peer)
-	}
-	before := time.Now()
-	guess(fresh)
-	s.lb.heardOn(other, three.RegionID)
-	s.lb.heardOn(heard, two.RegionID)
-	if err := s.SetPeerRelayRegion(real, two.RegionID); err != nil {
-		t.Fatal(err)
-	}
-	s.SettleProvisionalRelays(answered, three.RegionID, before)
-	for peer, want := range map[key.NodePublic]tailcfg.DERPRegionID{answered: three.RegionID, other: one.RegionID, heard: two.RegionID, real: two.RegionID, fresh: two.RegionID} {
-		awaitRegion(t, s, peer, want, time.Second)
-	}
-	s.SettleProvisionalRelays(answered, three.RegionID, time.Now()) // the next sweep
-	awaitRegion(t, s, fresh, one.RegionID, time.Second)
 }
 
 // A machine that reports no home drops what its peers held as its home; a route pinned since stays.

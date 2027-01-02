@@ -127,6 +127,12 @@ func (e *answeringRegionalEngine) SettleProvisionalRelays(peer key.NodePublic, i
 	maps.DeleteFunc(e.guessed, func(_ key.NodePublic, at time.Time) bool { return at.Before(before) })
 }
 
+func (e *answeringRegionalEngine) PeerRelayUnproven(peer key.NodePublic) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return !e.guessed[peer].IsZero()
+}
+
 // guess gives every peer a provisional route, as dials do while no relay is confirmed.
 func (e *answeringRegionalEngine) guess() {
 	e.mu.Lock()
