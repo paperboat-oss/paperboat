@@ -310,6 +310,11 @@ func DownloadURL(repository, version, assetName string) string {
 	return "https://" + DownloadHost + "/" + repository + "/releases/download/" + version + "/" + assetName
 }
 
+// LatestDownloadURL always leads to the asset of the release marked Latest. Only the installers, which check what they fetch, are linked this way.
+func LatestDownloadURL(repository, assetName string) string {
+	return "https://" + DownloadHost + "/" + repository + "/releases/latest/download/" + assetName
+}
+
 // ValidDownloadURL binds a signed target to an immutable GitHub release asset.
 // No server-hosted target or mutable latest/download endpoint is accepted.
 func ValidDownloadURL(raw, repository, version, assetName string) bool {

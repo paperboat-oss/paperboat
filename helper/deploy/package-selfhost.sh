@@ -25,6 +25,8 @@ case "$address_url" in *[!A-Za-z0-9:/._-]*) echo 'Address endpoint contains unsu
 case "$docs_url" in *[!A-Za-z0-9:/._-]*|"") echo 'Documentation address contains unsupported characters.' >&2; exit 2;; https://*) ;; *) echo 'Documentation address must use HTTPS.' >&2; exit 2;; esac
 case "$release_url" in https://*/tuf) ;; *) echo 'Release feed must be https://HOST/tuf.' >&2; exit 2;; esac
 case "$release_url" in *[!A-Za-z0-9:/._-]*) echo 'Release feed contains unsupported characters.' >&2; exit 2;; esac
+repository=${PAPERBOAT_GITHUB_REPOSITORY:?set the owner/name that publishes the releases}
+printf '%s\n' "$repository" | LC_ALL=C grep -Eqx '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+' || { echo 'PAPERBOAT_GITHUB_REPOSITORY must be owner/name.' >&2; exit 2; }
 # Where pbh reports its own errors. Only a release has it; empty is no reports.
 sentry_dsn=${SENTRY_DSN:-}
 case "$sentry_dsn" in *[!A-Za-z0-9:/@.-]*) echo 'SENTRY_DSN contains unsupported characters.' >&2; exit 2;; esac

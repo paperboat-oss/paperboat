@@ -47,6 +47,9 @@ var defaultAddressURL string
 // defaultReleaseURL is Paperboat's signed release feed (https://HOST/tuf), where every pbh gets its updates.
 var defaultReleaseURL string
 
+// defaultRepository is the owner/name on GitHub that publishes the releases.
+var defaultRepository string
+
 // defaultDocsURL is where the guide is, for the Docs link of the console and the admin panel.
 var defaultDocsURL string
 
@@ -57,6 +60,7 @@ func main() {
 	takePassedLock(machineLockPath(defaultState))
 	useOwnEnvironment()
 	containers.ReleaseHost = strings.TrimSuffix(strings.TrimPrefix(defaultReleaseURL, "https://"), "/tuf")
+	containers.ReleaseRepository = defaultRepository
 	reporter, err := reporting.NewOnNode("paperboat-selfhost", reportName(defaultState))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error reporting is off:", err)

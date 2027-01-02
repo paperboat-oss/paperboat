@@ -26,6 +26,10 @@ storage and proxy as containers, a node beside them, all under one systemd servi
 
 A failed check before step 5 sends everything back to the old server.
 
+Only the installation that publishes the releases serves `get.<domain>`. Its proxy redirects (302) to the release marked Latest in the
+repository pbh was built for (`PAPERBOAT_GITHUB_REPOSITORY`): `/` to `install.ps1` for PowerShell and to `install.sh` for everyone else,
+`/selfhost` to `selfhost-install.sh`. Until the first release is marked Latest, GitHub answers 404 there.
+
 ## Run it
 
 Supported hosts are Ubuntu and Debian on amd64 or arm64 with systemd; the installer adds Docker. The installer is

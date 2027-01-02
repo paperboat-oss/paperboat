@@ -363,6 +363,7 @@ jobs:
           PAPERBOAT_SELFHOST_ADDRESS_URL: https://api.example.test/selfhost/address
           PAPERBOAT_SELFHOST_DOCS_URL: https://docs.example.test
           PAPERBOAT_SELFHOST_RELEASE_URL: https://get.example.test/tuf
+          PAPERBOAT_GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           helper/deploy/build-pbh.sh "$RELEASE_VERSION" "${TARGET#*-}" "$RUNNER_TEMP/pbh"
           version=$("$RUNNER_TEMP/pbh" version); echo "$version"
