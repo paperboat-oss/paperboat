@@ -194,6 +194,7 @@ READERS = {
     "tools/hooks/": (), "tools/browser-files/": (), "tools/README.md": (),
     ".github/tests/": ("server",),
     ".github/actions/android-apk/": ("app", "server"),
+    ".github/actions/join-tailnet/": ("server",),
     ".github/actions/notify-main-red/": ("server",),
     # inside a module, which its other readers only build
     "helper/deploy/test-": ("helper", "helper-two", "server"),
