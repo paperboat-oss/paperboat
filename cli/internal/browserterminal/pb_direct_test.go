@@ -75,6 +75,7 @@ type wireEdge struct {
 	machine    string // the machine's own listener
 	cutShakes  atomic.Int32
 	deaf       atomic.Bool // what pb sends is lost, as on a network that died
+	mute       atomic.Bool // and what the machine sends to it alone
 	mu         sync.Mutex
 	admissions map[string]drainTicket // by ticket subprotocol
 	browsers   map[*websocket.Conn]string
@@ -161,7 +162,10 @@ func (e *wireEdge) bridge(w http.ResponseWriter, r *http.Request) {
 		defer browser.CloseNow()
 		for {
 			_, record, err := machine.Read(ctx)
-			if err != nil || browser.Write(ctx, websocket.MessageBinary, append([]byte{0}, record...)) != nil {
+			if err != nil {
+				return
+			}
+			if !e.mute.Load() && browser.Write(ctx, websocket.MessageBinary, append([]byte{0}, record...)) != nil {
 				return
 			}
 		}
@@ -186,6 +190,28 @@ func (e *wireEdge) hangUp() {
 	}
 }
 
+// issuedTickets numbers the tickets: each has an attachment of its own, as the server's do.
+var issuedTickets atomic.Int64
+
+// joiner is a person's pb at this edge. The ticket says role, and the machine is told scope.
+func (e *wireEdge) joiner(t *testing.T, m *drainMachine, role *string, scope func() string) *Joiner {
+	return &Joiner{SessionID: m.created.ID, Origin: "https://console.example.test", Transport: e.server.Client().Transport,
+		RoleNotice: func(viewOnly bool) string {
+			return map[bool]string{true: "now watching", false: "now typing"}[viewOnly]
+		},
+		Ticket: func(_ context.Context, key string) (api.TerminalTicket, error) {
+			secret := make([]byte, 32)
+			_, _ = rand.Read(secret)
+			ticket := terminalprotocol.BrowserTicketPrefix + base64.RawURLEncoding.EncodeToString(secret)
+			e.mu.Lock()
+			e.admissions[ticket] = m.scopedTicket(t, int(issuedTickets.Add(1)), key, scope())
+			e.mu.Unlock()
+			root := accountRootKeyID(m.rootPublic)
+			return api.TerminalTicket{StreamURL: "wss://" + e.server.Listener.Addr().String() + "/v1/browser-terminal", Subprotocols: []string{websocketSubprotocol, ticket},
+				Role: *role, OwnerAccountID: drainAccount, MachineID: drainMachineID, RootKeyID: root, RootPublicKey: base64.RawURLEncoding.EncodeToString(m.rootPublic), RootFingerprint: root[4:]}, nil
+		}}
+}
+
 // TestPBJoinsASharedTerminal is pb's side with a real machine, on every system pb runs on: what a person sees when the
 // connection is lost, at each point it can be.
 func TestPBJoinsASharedTerminal(t *testing.T) {
@@ -208,28 +234,10 @@ func TestPBJoinsASharedTerminal(t *testing.T) {
 	open("joined")
 	edge := newWireEdge(t, ctx, m, m.terminalID)
 
-	issued := 0
-	joiner := func(e *wireEdge, role *string) *Joiner {
-		return &Joiner{SessionID: m.created.ID, Origin: "https://console.example.test", Transport: e.server.Client().Transport,
-			RoleNotice: func(viewOnly bool) string {
-				return map[bool]string{true: "now watching", false: "now typing"}[viewOnly]
-			},
-			Ticket: func(_ context.Context, key string) (api.TerminalTicket, error) {
-				secret := make([]byte, 32)
-				_, _ = rand.Read(secret)
-				ticket := terminalprotocol.BrowserTicketPrefix + base64.RawURLEncoding.EncodeToString(secret)
-				issued++
-				scope := map[string]string{"viewer": "terminal:view", "interactive": "terminal:control"}[*role]
-				e.mu.Lock()
-				e.admissions[ticket] = m.scopedTicket(t, issued, key, scope)
-				e.mu.Unlock()
-				root := accountRootKeyID(m.rootPublic)
-				return api.TerminalTicket{StreamURL: "wss://" + e.server.Listener.Addr().String() + "/v1/browser-terminal", Subprotocols: []string{websocketSubprotocol, ticket},
-					Role: *role, OwnerAccountID: drainAccount, MachineID: drainMachineID, RootKeyID: root, RootPublicKey: base64.RawURLEncoding.EncodeToString(m.rootPublic), RootFingerprint: root[4:]}, nil
-			}}
-	}
 	role := "interactive"
-	person := joiner(edge, &role)
+	scopes := map[string]string{"viewer": "terminal:view", "interactive": "terminal:control"}
+	scope := func() string { return scopes[role] }
+	person := edge.joiner(t, m, &role, scope)
 	dial := func() (*Terminal, *pbReader) {
 		t.Helper()
 		terminal, err := person.Dial(ctx)
@@ -314,7 +322,7 @@ func TestPBJoinsASharedTerminal(t *testing.T) {
 	_, other := mustKey(t)
 	impostor := m.terminalID
 	impostor.TLSCertificate = tls.Certificate{Certificate: m.terminalID.TLSCertificate.Certificate, PrivateKey: other}
-	if _, err := joiner(newWireEdge(t, ctx, m, impostor), &role).Dial(ctx); !errors.Is(err, errOtherMachine) || errors.Is(err, tunnel.ErrTransportLost) {
+	if _, err := newWireEdge(t, ctx, m, impostor).joiner(t, m, &role, scope).Dial(ctx); !errors.Is(err, errOtherMachine) || errors.Is(err, tunnel.ErrTransportLost) {
 		t.Fatalf("a machine without its key: %v", err)
 	}
 
