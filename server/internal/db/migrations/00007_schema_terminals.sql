@@ -696,6 +696,7 @@ CREATE INDEX user_machine_access_sessions_machine_active ON paperboat.user_machi
 CREATE INDEX user_machine_access_sessions_network_authority_idx ON paperboat.user_machine_access_sessions USING btree (user_id, cli_client_session_id, user_machine_id, expires_at) WHERE ((state = 'active'::text) AND (revoked_at IS NULL));
 CREATE INDEX user_machine_access_sessions_pending_revocation ON paperboat.user_machine_access_sessions USING btree (created_at) WHERE ((state = 'revoked'::text) AND (helper_revoked_at IS NULL));
 CREATE INDEX user_machine_access_sessions_revocation_expiry ON paperboat.user_machine_access_sessions USING btree (expires_at) WHERE (revoked_at IS NOT NULL);
+CREATE INDEX user_machine_access_sessions_policy_renewed ON paperboat.user_machine_access_sessions USING btree (team_id) WHERE (revocation_reason = 'policy_renewed'::text);
 CREATE INDEX user_machine_access_sessions_account_cli ON paperboat.user_machine_access_sessions USING btree (user_id, cli_client_session_id, user_machine_id);
 CREATE INDEX user_machine_access_sessions_account_machine ON paperboat.user_machine_access_sessions USING btree (user_id, user_machine_id, cli_client_session_id);
 CREATE INDEX user_machine_access_sessions_account_environment ON paperboat.user_machine_access_sessions USING btree (user_id, environment_id);

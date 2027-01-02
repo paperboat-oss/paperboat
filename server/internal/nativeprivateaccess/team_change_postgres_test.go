@@ -118,6 +118,28 @@ func TestATeamChangeLeavesTheConnectionsOfOthersPostgres(t *testing.T) {
 	}
 }
 
+// hasMoreRights makes the one who loses an admin and a member of a group of the company, and returns the group's rule.
+func (f *savedTeam) hasMoreRights() string {
+	f.t.Helper()
+	domain := "net" + f.suffix + ".example.test"
+	f.exec(`UPDATE paperboat.team_members SET role='admin' WHERE team_id=$1 AND account_id=$2`, f.team, f.loses)
+	f.exec(`INSERT INTO paperboat.team_sso_domains(domain,team_id) VALUES($1,$2)`, domain, f.team)
+	f.exec(`INSERT INTO paperboat.team_scim(team_id) VALUES($1)`, f.team)
+	f.exec(`INSERT INTO paperboat.team_scim_groups(team_id,id,name) VALUES($1,'scg_net','Net')`, f.team)
+	f.exec(`INSERT INTO paperboat.team_scim_users(team_id,id,user_name,email,active,attributes) VALUES($1,'scu_loses','loses',$2||'@example.test',true,'{}')`, f.team, f.loses)
+	f.exec(`INSERT INTO paperboat.team_scim_members(team_id,group_id,user_id) VALUES($1,'scg_net','scu_loses')`, f.team)
+	return allow("group:Net@"+domain, "service:gateway/office/10.1.0.9")
+}
+
+// leavesGroup takes the one who loses out of the company's group.
+func (f *savedTeam) leavesGroup(ctx context.Context, tx *db.Tx) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM team_scim_members WHERE team_id=$1`, f.team); err != nil {
+		return err
+	}
+	_, err := teams.FollowProviderGroupsTx(ctx, tx, f.team)
+	return err
+}
+
 // together runs both at once: second starts while first has changed everything and has not committed, and has to wait for it.
 func (f *savedTeam) together(first, second func(context.Context, *db.Tx) error) {
 	f.t.Helper()
@@ -172,13 +194,7 @@ func TestALostRightIsCutWithAnyOtherTeamChangePostgres(t *testing.T) {
 			return err
 		}},
 		{name: "the company takes them out of a group", to: func(f *savedTeam) []destination { return []destination{{f.network, "10.1.0.9:80"}} },
-			do: func(f *savedTeam, ctx context.Context, tx *db.Tx) error {
-				if _, err := tx.Exec(ctx, `DELETE FROM team_scim_members WHERE team_id=$1`, f.team); err != nil {
-					return err
-				}
-				_, err := teams.FollowProviderGroupsTx(ctx, tx, f.team)
-				return err
-			}},
+			do: (*savedTeam).leavesGroup},
 		{name: "private access is turned off", to: func(f *savedTeam) []destination {
 			return []destination{{ownPort, "127.0.0.1:8080"}, {f.nas, "192.168.1.10:80"}, {f.network, "10.1.0.8:80"}}
 		}, do: func(f *savedTeam, ctx context.Context, tx *db.Tx) error {
@@ -214,14 +230,7 @@ func TestALostRightIsCutWithAnyOtherTeamChangePostgres(t *testing.T) {
 		} {
 			t.Run(lost.name+"/"+order, func(t *testing.T) {
 				f := newSavedTeam(t)
-				domain := "net" + f.suffix + ".example.test"
-				f.exec(`UPDATE paperboat.team_members SET role='admin' WHERE team_id=$1 AND account_id=$2`, f.team, f.loses)
-				f.exec(`INSERT INTO paperboat.team_sso_domains(domain,team_id) VALUES($1,$2)`, domain, f.team)
-				f.exec(`INSERT INTO paperboat.team_scim(team_id) VALUES($1)`, f.team)
-				f.exec(`INSERT INTO paperboat.team_scim_groups(team_id,id,name) VALUES($1,'scg_net','Net')`, f.team)
-				f.exec(`INSERT INTO paperboat.team_scim_users(team_id,id,user_name,email,active,attributes) VALUES($1,'scu_loses','loses',$2||'@example.test',true,'{}')`, f.team, f.loses)
-				f.exec(`INSERT INTO paperboat.team_scim_members(team_id,group_id,user_id) VALUES($1,'scg_net','scu_loses')`, f.team)
-				f.saveByRole(allow("group:Net@"+domain, "service:gateway/office/10.1.0.9"))
+				f.saveByRole(f.hasMoreRights())
 
 				to := f.forMembers()
 				if lost.to != nil {
@@ -268,5 +277,112 @@ func TestALostRightIsCutWithAnyOtherTeamChangePostgres(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A policy save ends the sessions of whoever keeps the right, and the relays keep what they hold until they open the next one. Who loses
+// the right before that is cut as from an open session, and a change that takes nothing cuts nobody.
+func TestARightLostAfterAPolicySaveIsCutPostgres(t *testing.T) {
+	sql := func(query string) func(*savedTeam, context.Context, *db.Tx) error {
+		return func(f *savedTeam, ctx context.Context, tx *db.Tx) error {
+			_, err := tx.Exec(ctx, query, f.machine)
+			return err
+		}
+	}
+	unshare := sql(`UPDATE team_resource_bindings SET active=false,generation=generation+1 WHERE resource_kind='machine' AND resource_id=$1`)
+	for _, lost := range []struct {
+		name     string
+		from     func(*savedTeam) []destination // the sessions that the loss ends; each when nil
+		do       func(*savedTeam, context.Context, *db.Tx) error
+		save     bool // the loss is another save
+		at       bool // the save and the loss are one change
+		everyone bool // the others lose it too
+	}{
+		{name: "the machine is unshared", do: unshare, everyone: true},
+		{name: "the machine is unshared with the save", at: true, everyone: true, do: func(f *savedTeam, ctx context.Context, tx *db.Tx) error {
+			if _, err := tx.Exec(ctx, `UPDATE workspace_policies SET version=version+1 WHERE team_id=$1`, f.team); err != nil {
+				return err
+			}
+			return unshare(f, ctx, tx)
+		}},
+		{name: "another save takes the rule", save: true, everyone: true},
+		{name: "the service is taken away", do: sql(`DELETE FROM machine_port_names WHERE machine_id=$1 AND name='nas'`), everyone: true,
+			from: func(f *savedTeam) []destination { return []destination{{f.nas, "192.168.1.10:80"}} }},
+		{name: "the exit node is taken away", do: sql(`DELETE FROM machine_exit_offers WHERE machine_id=$1`), everyone: true,
+			from: func(*savedTeam) []destination { return []destination{{exitNode, "93.184.216.34:443"}} }},
+		{name: "an admin is made member", from: func(*savedTeam) []destination { return []destination{{exitNode, "93.184.216.34:443"}} },
+			do: func(f *savedTeam, ctx context.Context, tx *db.Tx) error {
+				_, err := tx.Exec(ctx, `UPDATE team_members SET role='member' WHERE team_id=$1 AND account_id=$2`, f.team, f.loses)
+				return err
+			}},
+		{name: "the company takes them out of a group", do: (*savedTeam).leavesGroup,
+			from: func(*savedTeam) []destination { return []destination{{exitNode, "93.184.216.34:443"}} }},
+	} {
+		t.Run(lost.name, func(t *testing.T) {
+			f := newSavedTeam(t)
+			group := f.hasMoreRights()
+			f.saveByRole(group)
+			to := []destination{{ownPort, "127.0.0.1:8080"}, {exitNode, "93.184.216.34:443"}, {f.nas, "192.168.1.10:80"}}
+			sessions := f.connect(f.loses, to...)
+			f.connect(f.keeps, to...)
+			change := func(do func(context.Context, *db.Tx) error) {
+				t.Helper()
+				f.must(f.store.InTx(f.ctx, func(ctx context.Context, tx *db.Tx) error {
+					if err := teams.Lock(ctx, tx); err != nil {
+						return err
+					}
+					return do(ctx, tx)
+				}))
+			}
+			all := []string{f.loses, f.keeps, f.machine}
+			before := map[string]generations{}
+			for _, endpoint := range all {
+				before[endpoint] = f.read(endpoint)
+			}
+			if !lost.at {
+				f.saveByRole(group)
+				f.saveByRole(group) // and one more, after which the right is still there
+				change(f.number)
+				for d, session := range sessions {
+					if state, reason := f.ended(session); state != "revoked" || reason != "policy_renewed" {
+						t.Fatalf("after the saves the session to %+v is %s %q, so this checks nothing", d, state, reason)
+					}
+				}
+				for _, endpoint := range all {
+					now := f.read(endpoint)
+					if now.relay != before[endpoint].relay {
+						t.Errorf("saves that take nothing cut %s: %+v to %+v", endpoint, before[endpoint], now)
+					}
+					before[endpoint] = now
+				}
+			}
+
+			if lost.save {
+				f.save(group)()
+			} else {
+				change(func(ctx context.Context, tx *db.Tx) error { return lost.do(f, ctx, tx) })
+			}
+			if lost.from != nil {
+				to = lost.from(f)
+			}
+			for _, d := range to {
+				if state, reason := f.ended(sessions[d]); state != "revoked" || reason != "machine_permission_revoked" {
+					t.Errorf("the session to %+v is %s %q, want it ended for the lost right", d, state, reason)
+				}
+			}
+			for _, endpoint := range []string{f.loses, f.machine} {
+				if now := f.read(endpoint); now.relay <= before[endpoint].config {
+					t.Errorf("the relays keep what %s holds: %+v to %+v", endpoint, before[endpoint], now)
+				}
+			}
+			if now := f.read(f.keeps); !lost.everyone && now.relay != before[f.keeps].relay {
+				t.Errorf("the relays drop what %s holds: %+v to %+v", f.keeps, before[f.keeps], now)
+			}
+			once := f.read(f.loses)
+			change(f.number)
+			if now := f.read(f.loses); now.relay != once.relay {
+				t.Errorf("the next change of the team cuts %s again: %+v to %+v", f.loses, once, now)
+			}
+		})
 	}
 }

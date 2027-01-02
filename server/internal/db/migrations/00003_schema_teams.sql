@@ -1190,6 +1190,7 @@ BEGIN
    OR (a.capabilities && ARRAY['terminal','exec'] AND NOT m.configured_capabilities @> ARRAY['terminal_host'])
    OR ('managed_ssh'=ANY(a.capabilities) AND NOT m.configured_capabilities @> ARRAY['ssh_host'])
    OR ('files'=ANY(a.capabilities) AND NOT m.configured_capabilities @> ARRAY['file_receive']))));
+ PERFORM fence_lost_renewals(affected_teams,NULL);
  -- Whoever watches a terminal its owner shared: their access ends with the owner's, whichever team it is shared in.
  IF TG_OP = 'DELETE' THEN
    UPDATE user_machine_access_sessions a SET state='revoked',revoked_at=now(),updated_at=now(),revocation_reason='terminal_session_permission_revoked',

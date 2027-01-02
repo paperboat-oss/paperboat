@@ -649,6 +649,31 @@ BEGIN
   WHERE l.account_id = account AND l.machine_id = ANY (machine_ids);
 END $$;
 
+-- A policy save ends a session as policy_renewed and the relays keep what its two computers hold, for up to 12 hours (relaylimits). When
+-- the right goes in that time, the relays drop it as for an open session. Only the newest session of a right counts: one that was opened
+-- again ends by itself. The fence follows each save, so that a changed group shows.
+CREATE FUNCTION paperboat.fence_lost_renewals(wanted_teams text[], wanted_machines text[]) RETURNS void
+    LANGUAGE plpgsql
+    SET search_path TO 'paperboat', 'pg_catalog'
+    AS $$
+BEGIN
+ WITH r AS MATERIALIZED (
+  SELECT s.id, machine_service_session_renewed(s.id) AS held,
+   machine_service_team_fence(s.user_id,s.user_machine_id,s.machine_service_source_kind,s.machine_service_source_id,s.team_id) AS fence
+  FROM user_machine_access_sessions s
+  WHERE s.revocation_reason='policy_renewed' AND s.revoked_at>now()-interval '12 hours'
+   AND (s.team_id=ANY(wanted_teams) OR s.user_machine_id=ANY(wanted_machines))
+   AND NOT EXISTS(SELECT 1 FROM user_machine_access_sessions n WHERE n.user_id=s.user_id AND n.cli_client_session_id=s.cli_client_session_id
+    AND n.user_machine_id=s.user_machine_id AND n.team_id=s.team_id AND n.machine_service_source_kind=s.machine_service_source_kind
+    AND n.machine_service_source_id=s.machine_service_source_id AND n.machine_service_port IS NOT DISTINCT FROM s.machine_service_port
+    AND (n.created_at,n.id)>(s.created_at,s.id)))
+ UPDATE user_machine_access_sessions a SET machine_service_team_fence=coalesce(r.fence,a.machine_service_team_fence),updated_at=now(),
+  -- not now(): the save may be in this transaction, and only a later time is a change
+  revoked_at=CASE WHEN r.held THEN a.revoked_at ELSE clock_timestamp() END,
+  revocation_reason=CASE WHEN r.held THEN a.revocation_reason ELSE 'machine_permission_revoked' END
+ FROM r WHERE a.id=r.id AND a.revocation_reason='policy_renewed' AND (NOT r.held OR a.machine_service_team_fence IS DISTINCT FROM r.fence);
+END $$;
+
 CREATE FUNCTION paperboat.fence_peer_network_local_identity() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
@@ -838,10 +863,11 @@ BEGIN
    UNION ALL
    SELECT * FROM machine_exit_authorities(a.user_id,a.user_machine_id) WHERE a.machine_service_source_kind='exit'
   ) authority
-  WHERE a.id=session AND a.state='active' AND a.revoked_at IS NULL
+  WHERE a.id=session AND (a.state='active' AND a.revoked_at IS NULL OR a.revocation_reason='policy_renewed')
    AND authority.source_kind=a.machine_service_source_kind AND authority.source_id=a.machine_service_source_id
    AND authority.source_generation=a.machine_service_source_generation AND authority.team_id=a.team_id
-   AND CASE WHEN a.team_id IS NOT NULL THEN (SELECT f.was - 4 - 3 = f.is_now - 4 - 3 AND f.was -> 3 IS DISTINCT FROM f.is_now -> 3
+   AND CASE WHEN a.team_id IS NOT NULL THEN (SELECT f.was - 4 - 3 = f.is_now - 4 - 3
+     AND (f.was -> 3 IS DISTINCT FROM f.is_now -> 3 OR a.state<>'active' AND f.was -> 4 = f.is_now -> 4)
     FROM (SELECT a.machine_service_team_fence::jsonb AS was,
      machine_service_team_fence(a.user_id,a.user_machine_id,a.machine_service_source_kind,a.machine_service_source_id,a.team_id)::jsonb AS is_now) f) END);
  PERFORM set_config('paperboat.credential', asked, true);
@@ -1135,9 +1161,10 @@ BEGIN
  ELSE
   offered_in := OLD.team_id;
  END IF;
- UPDATE paperboat.user_machine_access_sessions a SET state='revoked',revoked_at=now(),updated_at=now(),revocation_reason='machine_permission_revoked',
+ UPDATE paperboat.user_machine_access_sessions a SET state='revoked',revoked_at=clock_timestamp(),updated_at=now(),revocation_reason='machine_permission_revoked',
   helper_revoked_at=CASE WHEN a.credential_kind='control_plane_signed' THEN now() ELSE a.helper_revoked_at END
- WHERE a.state='active' AND a.user_machine_id=OLD.machine_id AND a.machine_service_source_kind=source
+ WHERE (a.state='active' OR a.revocation_reason='policy_renewed' AND a.revoked_at>now()-interval '12 hours')
+  AND a.user_machine_id=OLD.machine_id AND a.machine_service_source_kind=source
   AND CASE WHEN service IS NULL THEN a.team_id IS NOT DISTINCT FROM offered_in ELSE a.machine_service_source_id=service END;
  RETURN NULL;
 END $$;

@@ -186,6 +186,8 @@ BEGIN
    OR ('terminal'=ANY(a.capabilities) AND NOT m.configured_capabilities @> ARRAY['terminal_host'])
    OR ('managed_ssh'=ANY(a.capabilities) AND NOT m.configured_capabilities @> ARRAY['ssh_host'])
    OR ('files'=ANY(a.capabilities) AND NOT m.configured_capabilities @> ARRAY['file_receive']))));
+ PERFORM fence_lost_renewals(ARRAY[affected_team],CASE WHEN affected_owner IS NULL THEN ARRAY[affected_machine]
+  ELSE ARRAY(SELECT id FROM user_machines WHERE user_id=affected_owner AND owner_team_id IS NULL) END);
  -- Whoever watches a terminal its owner shared: their access ends with the owner's, whichever team it is shared in.
  UPDATE user_machine_access_sessions a SET state='revoked',revoked_at=now(),updated_at=now(),revocation_reason='terminal_session_permission_revoked',
   helper_revoked_at=CASE WHEN a.credential_kind='control_plane_signed' THEN now() ELSE a.helper_revoked_at END
