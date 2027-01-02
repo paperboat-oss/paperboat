@@ -631,6 +631,13 @@ func TestRequestToAnUnreachableMachineIsNotNotFound(t *testing.T) {
 			lose(t, e)
 			withdraw(t, e, redial(t, e))
 		}, http.StatusNotFound, carrierReattachWait / 2},
+		"route gone from the server's list after a redial": {func(t *testing.T, e *runtimeEdge) {
+			lose(t, e)
+			redial(t, e)
+			if err := e.registry.Detach(e.route.RouteID, e.route.Identity, e.route.Revision); err != nil {
+				t.Fatal(err)
+			}
+		}, http.StatusNotFound, carrierReattachWait / 2},
 		"route withdrawn from two connections after a redial": {func(t *testing.T, e *runtimeEdge) {
 			lose(t, e)
 			older, newer := redial(t, e), redial(t, e)
@@ -655,6 +662,68 @@ func TestRequestToAnUnreachableMachineIsNotNotFound(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A visitor who looked for the name just before the redial attached asks only afterwards whether it was lost: the route
+// is live by then, and the visitor must be served.
+func TestVisitorWhoLookedJustBeforeTheRedialIsServed(t *testing.T) {
+	lost := func(t *testing.T) (*runtimeEdge, RuntimeRoute) {
+		e := newRuntimeEdge(t)
+		only, _ := namedMachine(t, "only")
+		e.attach(t, only)
+		_ = only.Close()
+		waitFor(t, "the ended connection to leave", func() bool { _, ok := e.registry.Lookup(e.route.Hostname); return !ok })
+		redialed := e.route
+		redialed.Server, _ = namedMachine(t, "redialed")
+		return e, redialed
+	}
+	t.Run("request", func(t *testing.T) {
+		e, redialed := lost(t)
+		if _, ok := e.registry.Lookup(e.route.Hostname); ok {
+			t.Fatal("the name is served before the redial")
+		}
+		if err := e.registry.Attach(redialed); err != nil {
+			t.Fatal(err)
+		}
+		if !e.registry.JustLost(e.route.Hostname) {
+			t.Fatal("the request is answered not found while its route is live")
+		}
+	})
+	t.Run("TLS connection", func(t *testing.T) {
+		e, redialed := lost(t)
+		raw, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		looked := func(host string) bool {
+			_, ok := e.registry.Lookup(host)
+			if err := e.registry.Attach(redialed); err != nil { // the redial comes right after the look
+				t.Errorf("attach: %v", err)
+			}
+			return ok
+		}
+		shared := newSharedTLSListener(raw, &takedownAuthority{}, newTunnelRoutes(t), func(string) bool { return false }, "", looked, nil)
+		defer shared.Close()
+		shared.justLost = e.registry.JustLost
+		go func() {
+			visitor, err := tls.Dial("tcp", raw.Addr().String(), &tls.Config{ServerName: e.route.Hostname, InsecureSkipVerify: true})
+			if err == nil {
+				_ = visitor.Close()
+			}
+		}()
+		accepted := make(chan net.Conn, 1)
+		go func() {
+			if visitor, err := shared.Accept(); err == nil {
+				accepted <- visitor
+			}
+		}()
+		select {
+		case visitor := <-accepted:
+			_ = visitor.Close()
+		case <-time.After(5 * time.Second):
+			t.Fatal("the visitor did not reach the HTTP layer")
+		}
+	})
 }
 
 // A new TLS connection for a machine that just lost its connection here goes to the HTTP layer, and to another edge when one
