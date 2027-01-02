@@ -2,7 +2,6 @@ package browseraccess
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"os"
 	"testing"
@@ -13,8 +12,8 @@ import (
 	"github.com/paperboat-oss/paperboat/server/internal/machineservices"
 )
 
-// A kept machine joins with another key: what was allowed for its port addresses ends, and the same addresses open again for
-// whoever may reach the machine now.
+// A kept machine joins with another key. Its automatic port addresses open again, as new ones, for whoever may reach the machine
+// now. A saved one ends and can be saved again; one that somebody removed stays removed.
 func TestPortAddressesOfAReinstalledMachineOpenAgainPostgres(t *testing.T) {
 	dsn := os.Getenv("PAPERBOAT_TEST_DATABASE_DSN")
 	if dsn == "" {
@@ -65,38 +64,39 @@ func TestPortAddressesOfAReinstalledMachineOpenAgainPostgres(t *testing.T) {
 		})
 		return out, err
 	}
-	policy := func(id string) (ended sql.NullTime) {
+	count := func(where string, args ...any) (n int) {
 		t.Helper()
-		if err := store.SQL().QueryRowContext(ctx, `SELECT deleted_at FROM paperboat.lazy_access_policies WHERE id=$1`, id).Scan(&ended); err != nil {
+		if err := store.SQL().QueryRowContext(ctx, `SELECT count(*) FROM paperboat.lazy_access_policies WHERE `+where, args...).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
-		return ended
+		return n
 	}
-	hosts, before := map[string]string{"automatic": reserve(3000), "saved": reserve(3001)}, map[string]authority{}
+	hosts, before := map[string]string{"automatic": reserve(3000), "saved": reserve(3001), "removed": reserve(3002)}, map[string]authority{}
 	for name, host := range hosts {
 		if before[name], err = open(owner, host); err != nil {
 			t.Fatalf("%s before: %v", name, err)
 		}
 	}
 	exec(`UPDATE paperboat.lazy_access_policies SET authorization_source='explicit' WHERE id=$1`, before["saved"].id)
+	exec(`UPDATE paperboat.lazy_access_policies SET deleted_at=now() WHERE id=$1`, before["removed"].id)
 	exec(`UPDATE paperboat.user_machines SET alias='office-2',installation_generation=installation_generation WHERE id=$1`, machine)
-	if policy(before["saved"].id).Valid {
+	if count(`machine_id=$1 AND deleted_at IS NULL`, machine) != 2 {
 		t.Fatal("an update that changes no installation ended a port address")
 	}
 	for range 2 { // and once more
 		exec(`UPDATE paperboat.user_machines SET installation_generation=installation_generation+1 WHERE id=$1`, machine)
-		for name, host := range hosts {
-			if !policy(before[name].id).Valid {
-				t.Errorf("%s: what was allowed for the old installation stands", name)
+		if n := count(`machine_id=$1 AND deleted_at IS NULL`, machine); n != 0 {
+			t.Errorf("%d port addresses of the old installation stand in the way", n)
+		}
+		after, err := open(owner, hosts["automatic"])
+		if err != nil || after.id == before["automatic"].id || after.machine != machine {
+			t.Errorf("the automatic one opened again = %+v, %v", after, err)
+		}
+		before["automatic"] = after
+		for _, refused := range []struct{ actor, name string }{{stranger, "automatic"}, {owner, "saved"}, {owner, "removed"}} {
+			if _, err := open(refused.actor, hosts[refused.name]); err != ErrNotAuthorized {
+				t.Errorf("%s opens the %s one: %v", refused.actor, refused.name, err)
 			}
-			after, err := open(owner, host)
-			if err != nil || after.id == before[name].id || after.machine != machine {
-				t.Errorf("%s: opened again = %+v, %v", name, after, err)
-			}
-			if _, err := open(stranger, host); err != ErrNotAuthorized {
-				t.Errorf("%s: a stranger = %v", name, err)
-			}
-			before[name] = after
 		}
 	}
 }

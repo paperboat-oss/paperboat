@@ -74,6 +74,7 @@ func (s *Service) RecordTerminalStates(ctx context.Context, environment, machine
 	news := `o.attention NOT IN ('',s.attention)`
 	free := `coalesce(s.attention_at<now()-interval '` + attentionGap + `',true)`
 	closedReason := strings.ReplaceAll(terminalSnapshotClosedReasonSQL, "$2", "o.state")
+	presumedGone := strings.ReplaceAll(terminalPresumedGoneSQL, "closed_reason", "s.closed_reason")
 	rows, err := s.db.Pool().Query(ctx, `WITH settled AS (UPDATE user_machine_terminal_session_operations op SET state='applied',completed_at=now(),updated_at=now(),last_error=NULL
  WHERE op.user_machine_id=$2 AND op.state='pending'
  AND EXISTS(SELECT 1 FROM user_machines m WHERE m.id=$2 AND m.environment_id=$1 AND m.deleted_at IS NULL)
@@ -97,6 +98,7 @@ func (s *Service) RecordTerminalStates(ctx context.Context, environment, machine
  AND (s.desired_state='open' OR o.state IN ('closed','exited','deleted'))
  AND o.generation >= coalesce(s.runtime_generation,0)
  AND (s.runtime_state IS DISTINCT FROM o.state OR s.runtime_generation IS DISTINCT FROM nullif(o.generation,0) OR s.in_use<>o.in_use OR s.attention<>o.attention
+  OR o.state IN ('closed','exited','deleted') AND `+presumedGone+`
   OR s.last_runtime_sync_at IS NULL OR s.last_runtime_sync_at < now()-interval '5 minutes')
  RETURNING s.owner_account,s.attention<>'' AND s.attention_at=now() AS news)`+phonesToWake,
 		environment, machine, ids, states, generations, inUse, attention, partial)
