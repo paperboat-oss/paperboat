@@ -611,11 +611,18 @@ func (c *Client) reportLease(ctx context.Context, err error) {
 // observeTimeout bounds one heartbeat once the lease has run out.
 const observeTimeout = 10 * time.Second
 
+// listenWait is long for a relay that only has to take over sockets that are bound already.
+const listenWait = 500 * time.Millisecond
+
 // Run keeps the relay serving while the control plane does not answer: admitted connections carry signed
 // grants and end-to-end encrypted traffic, so only an explicit fence (another process, a retired node, a
 // refused authority) drains it. Exiting on a run-out lease would end every live relayed session whenever
 // the control plane is slow.
 func (c *Client) Run(ctx context.Context, server *derpquic.Server) error {
+	// The first report waits until the relay listens: one that says "not ready" keeps it off every list until the next, an Interval later.
+	for began := time.Now(); !server.Serving() && time.Since(began) < listenWait && ctx.Err() == nil; {
+		time.Sleep(5 * time.Millisecond)
+	}
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
