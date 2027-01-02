@@ -35,7 +35,7 @@ func endingSession(wait func(cancel context.CancelFunc) error, open func(ctx con
 func TestAdmitNamesRefusalsWhenCanceledBeforeTheNextOpen(t *testing.T) {
 	ctx, s := endingSession(func(cancel context.CancelFunc) error { cancel(); return nil },
 		func(context.Context, context.CancelFunc) error { t.Fatal("opened after ctx ended"); return nil })
-	_, err := s.admit(ctx, refusingConn{}, nil, "terminal", "r", "terminal", nil)
+	_, err := s.admit(ctx, refusingConn{}, nil, "r", "terminal", nil)
 	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "host refused 1 time as") {
 		t.Fatalf("admit = %v, want the cancel after 1 refusal", err)
 	}
@@ -46,7 +46,7 @@ func TestAdmitNamesRefusalsOnlyWhenTheOpenEndsWithTheContext(t *testing.T) {
 	for name, cause := range map[string]func(ctx context.Context) error{"ctx": context.Cause, "other": func(context.Context) error { return other }} {
 		ctx, s := endingSession(func(context.CancelFunc) error { return nil },
 			func(ctx context.Context, cancel context.CancelFunc) error { cancel(); return cause(ctx) })
-		_, err := s.admit(ctx, refusingConn{}, nil, "terminal", "r", "terminal", nil)
+		_, err := s.admit(ctx, refusingConn{}, nil, "r", "terminal", nil)
 		if name == "ctx" && (!errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "host refused 1 time as")) {
 			t.Fatalf("open ended by ctx = %v, want the cancel after 1 refusal", err)
 		}
@@ -72,7 +72,7 @@ func (timedOutConn) SetReadDeadline(time.Time) error { return nil }
 func TestAdmitReportsContextDeadlineWhenTheStreamTimerFiresFirst(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	_, err := (&Session{}).admit(ctx, timedOutConn{}, nil, "terminal", "r", "terminal", nil)
+	_, err := (&Session{}).admit(ctx, timedOutConn{}, nil, "r", "terminal", nil)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("admit = %v, want the context deadline, not the stream's timeout", err)
 	}

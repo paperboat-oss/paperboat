@@ -8,7 +8,6 @@ import (
 
 	"github.com/paperboat-oss/paperboat/cli/internal/peertransport/tailnet"
 	"github.com/paperboat-oss/paperboat/shared/diagnosticlog"
-	"github.com/paperboat-oss/paperboat/shared/peerconsumer"
 	"github.com/paperboat-oss/paperboat/shared/safego"
 )
 
@@ -18,7 +17,8 @@ const (
 	// however slow its admission is, and sends a keepalive every 3 s.
 	silentAfter = 4 * time.Second
 	// heldBackAfter is how long a stream waits once the machine is heard again after an outage while it holds its data back
-	// (peerquic HeldBack). It must stay above CatchUpTimeout: a healthy machine may first ask Paperboat for that long.
+	// (peerquic HeldBack). It must stay above CatchUpTimeout: a healthy machine may first ask Paperboat for that long, and
+	// a stream ended meanwhile is not always opened again (private TCP).
 	heldBackAfter = tailnet.CatchUpTimeout + 500*time.Millisecond
 	// replacedCheck is how soon a waiting stream notices that another one replaced its silent association.
 	replacedCheck = 250 * time.Millisecond
@@ -35,13 +35,11 @@ var errReplaced = errors.New("the machine stopped answering on this connection a
 func (s *Session) received() uint64 { return s.quic.Connection.ConnectionStats().PacketsReceived }
 
 // untilSilent is ctx for the wait on the admission of connection. It also ends, with a ReconnectRequiredError as its cause,
-// once the shared association carried nothing from the machine while a new one reached it. Only a terminal leaves early:
-// it is opened again, and another stream's admission may take the machine a good 20 s (authorizeIncoming).
-func (s *Session) untilSilent(ctx context.Context, connection net.Conn, consumer string) (context.Context, context.CancelCauseFunc) {
+// once the shared association carried nothing from the machine while a new one reached it.
+func (s *Session) untilSilent(ctx context.Context, connection net.Conn) (context.Context, context.CancelCauseFunc) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	if stream, ok := connection.(*streamConn); ok && s.base != nil {
-		early := consumer == peerconsumer.Terminal
-		go s.replaceWhenSilent(ctx, stream.received, early, func() { cancel(&ReconnectRequiredError{PeerID: s.peerID, Err: errReplaced}) })
+		go s.replaceWhenSilent(ctx, stream.received, func() { cancel(&ReconnectRequiredError{PeerID: s.peerID, Err: errReplaced}) })
 	}
 	return ctx, cancel
 }
@@ -50,11 +48,10 @@ func (s *Session) untilSilent(ctx context.Context, connection net.Conn, consumer
 // packets. A machine whose worker was killed says nothing, and every open would wait on that association until it
 // ended by itself, tens of seconds later. While nothing arrives it dials the machine again; when that gets
 // through, new callers get the new association and replaced is called. The old one keeps its streams and closes as
-// usual. Every packet from the machine starts the wait again. An early stream does not count those of a machine that holds
-// its data back after an outage, and follows at once when another stream replaced the association.
-func (s *Session) replaceWhenSilent(ctx context.Context, before uint64, early bool, replaced func()) {
+// usual. Every packet from the machine starts the wait again, unless the machine holds its data back after an outage.
+func (s *Session) replaceWhenSilent(ctx context.Context, before uint64, replaced func()) {
 	defer safego.Report()
-	heard := func() bool { return s.received() != before && !(early && s.quic.HeldBack()) }
+	heard := func() bool { return s.received() != before && !s.quic.HeldBack() }
 	since, wait := time.Now(), silentAfter
 	tick := time.NewTicker(replacedCheck)
 	defer tick.Stop()
@@ -73,10 +70,10 @@ func (s *Session) replaceWhenSilent(ctx context.Context, before uint64, early bo
 		if wait == silentAfter && s.received() != before {
 			since, wait = time.Now(), heldBackAfter
 		}
-		if time.Since(since) < wait && (!early || s.owner.hands(s.base)) {
+		if time.Since(since) < wait && s.owner.hands(s.base) {
 			continue
 		}
-		if s.owner.replaceShared(ctx, s.base, heard) && (early || !heard()) {
+		if s.owner.replaceShared(ctx, s.base, heard) {
 			replaced()
 			return
 		}
