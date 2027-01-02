@@ -364,11 +364,7 @@ func (g *guardServer) serveConnection(ctx context.Context, conn controlConn) {
 	defer safego.Report()
 	defer g.wg.Done()
 	defer conn.Close()
-	uid, err := conn.Identity()
-	if err != nil || usermode.Enabled() && uid != strconv.Itoa(os.Geteuid()) {
-		return
-	}
-	defer func() {
+	defer func() { // also for a refused connection: it has a place since Accept
 		g.mu.Lock()
 		defer g.mu.Unlock()
 		g.withdraw(ctx, conn)
@@ -378,6 +374,10 @@ func (g *guardServer) serveConnection(ctx context.Context, conn controlConn) {
 			delete(g.departed, conn)
 		}
 	}()
+	uid, err := conn.Identity()
+	if err != nil || usermode.Enabled() && uid != strconv.Itoa(os.Geteuid()) {
+		return
+	}
 
 	g.mu.Lock()
 	sameOwner := 0
