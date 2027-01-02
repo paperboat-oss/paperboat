@@ -239,6 +239,7 @@ func (r *RuntimeRouteRegistry) watchEntry(entry *runtimeRouteEntry) {
 	select {
 	case <-entry.route.Server.Done():
 		r.detachEntry(entry)
+	case <-entry.done: // replaced, withdrawn or over the limit
 	case <-r.done:
 	}
 }
