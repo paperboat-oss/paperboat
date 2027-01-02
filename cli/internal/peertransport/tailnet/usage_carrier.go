@@ -83,10 +83,18 @@ func (c *usageObservedCarrier) lostPath() {
 	}
 }
 
+// event records what happened with the address this carrier dials and the configuration generation the relay's grant is of.
+func (c *usageObservedCarrier) event(args ...any) {
+	c.authority.mu.Lock()
+	generation := c.authority.grants[c.node.NodeID].Generation
+	c.authority.mu.Unlock()
+	diagnosticlog.TryInfo("native packet lifecycle", append(args, "relay_address", c.node.DialHost(), "generation", generation)...)
+}
+
 func (c *usageObservedCarrier) Connect(ctx context.Context) error {
 	err := c.DERPCarrier.Connect(ctx)
 	if err != nil && ctx.Err() == nil {
-		diagnosticlog.TryInfo("native packet lifecycle", "stage", "relay_connect_failed", "kind", relayErrorKind(err))
+		c.event("stage", "relay_connect_failed", "kind", relayErrorKind(err))
 		c.refreshIfRejected(err)
 		c.lostPath()
 	}
@@ -161,7 +169,7 @@ func (e relayRefusedRead) DiagnosticHiddenCause() error { return e.cause }
 func (c *usageObservedCarrier) RecvDetail() (derp.ReceivedMessage, int, error) {
 	message, generation, err := c.DERPCarrier.RecvDetail()
 	if err != nil {
-		diagnosticlog.TryInfo("native packet lifecycle", "stage", "relay_read_failed", "kind", relayErrorKind(err))
+		c.event("stage", "relay_read_failed", "kind", relayErrorKind(err))
 		c.refreshIfRejected(err)
 		c.lostPath()
 		var fatal interface{ Fatal() bool }

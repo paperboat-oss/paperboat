@@ -359,6 +359,7 @@ func (r *regionalRecovery) prepareProvisional(ctx context.Context, peerID string
 	}
 	// A reply route, kept apart from the signed home; it expires back to the home. The sweep that finds the selected relay
 	// again replaces it: the peer may not be on this one.
+	diagnosticlog.TryInfo("native packet lifecycle", "stage", "relay_provisional", "relay_address", node.DialHost())
 	return server.SetProvisionalRelayRegion(freshPeer, regionalID(node.NodeID))
 }
 

@@ -123,6 +123,9 @@ func (a *Authority) applyRelayGrants(ctx context.Context, tokens []string, resto
 			a.relay.controlPeers = append(a.relay.controlPeers, peer)
 		}
 		controlPeers := append([]key.NodePublic(nil), a.relay.controlPeers...)
+		if resultErr == nil && moved { // relay_dial follows when the engine has the new list
+			diagnosticlog.TryInfo("native packet lifecycle", "stage", "relay_list_changed", "generation", cfg.Generation)
+		}
 		if recovery := a.relay.recovery; recovery != nil && resultErr == nil && moved {
 			recovery.relaysMoved()
 		}
@@ -650,7 +653,9 @@ func (a *Authority) regionalCarrierFactory(config *tls.Config, namespace [32]byt
 		if a.options.TestOnlyDERPCarrier != nil {
 			carrier = a.options.TestOnlyDERPCarrier(carrier)
 		}
-		return &usageObservedCarrier{DERPCarrier: carrier, authority: &a.relay, node: node, refresh: func() { a.relayRefused(node.NodeID) }, admitted: func() { a.relayAdmitted(node.NodeID) }}
+		observed := &usageObservedCarrier{DERPCarrier: carrier, authority: &a.relay, node: node, refresh: func() { a.relayRefused(node.NodeID) }, admitted: func() { a.relayAdmitted(node.NodeID) }}
+		observed.event("stage", "relay_dial")
+		return observed
 	}
 }
 

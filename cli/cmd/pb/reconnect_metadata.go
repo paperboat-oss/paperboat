@@ -67,6 +67,7 @@ func retainReconnectMetadata(record slog.Record, fields map[string]string) bool 
 		"peer_found": true, "resource_found": true, "capability_found": true, "direction_found": true,
 		"duration_ms": true, "delta": true, "step": true, "errno": true,
 		"after_backoff": true, "first_in_process": true, "error_class": true, "caller_canceled": true, "kind": true,
+		"relay_address": true, "generation": true,
 	}
 	record.Attrs(func(attr slog.Attr) bool {
 		if !keys[attr.Key] {
@@ -86,7 +87,7 @@ func retainReconnectMetadata(record slog.Record, fields map[string]string) bool 
 			return true
 		}
 		if value != "" && len(value) <= 128 && strings.IndexFunc(value, func(r rune) bool {
-			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_.-", r))
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_.-", r) || r == ':' && attr.Key == "relay_address")
 		}) == -1 {
 			fields[attr.Key] = value
 		}

@@ -68,3 +68,13 @@ func TestAFaultKeepsTheErrorsOwnWords(t *testing.T) {
 		t.Fatal("an event took an error text that was not reduced")
 	}
 }
+
+// A relay dialed at another address is news, however soon after the last dial.
+func TestADialToAnotherRelayAddressIsNoRepeat(t *testing.T) {
+	class := func(address string) string {
+		return repeatClass("terminal", "reconnect_transport", "info", map[string]string{"stage": "relay_dial", "relay_address": address})
+	}
+	if class("192.0.2.1") == class("192.0.2.2") || class("192.0.2.1") != class("192.0.2.1") {
+		t.Fatal("the address does not decide whether a dial is a repeat")
+	}
+}

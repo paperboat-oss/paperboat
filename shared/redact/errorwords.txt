@@ -6518,6 +6518,7 @@ relay_carriers
 relay_closed
 relay_connect_failed
 relay_control
+relay_dial
 relay_draining
 relay_failover
 relay_grants
@@ -6528,6 +6529,7 @@ relay_latency
 relay_latency_failed
 relay_lease
 relay_lease_failed
+relay_list_changed
 relay_load_rotation_changed
 relay_mbit
 relay_memory_high
@@ -6538,6 +6540,7 @@ relay_only
 relay_peer
 relay_pool_handover_read_failed
 relay_probe
+relay_provisional
 relay_read_failed
 relay_region
 relay_report

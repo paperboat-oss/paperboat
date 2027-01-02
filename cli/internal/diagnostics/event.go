@@ -55,8 +55,9 @@ var allowedFields = map[string]bool{
 	"source_file": true, "source_function": true, "source_line": true,
 	"sdk_submissions_dropped": true, "sdk_http_failures": true, "sdk_http_refused": true, "delta": true,
 	"after_backoff": true, "first_in_process": true, "error_class": true, "caller_canceled": true, // identity renewal
-	"kind": true, // relay connect/read failure type
-	"code": true,
+	"kind":          true, // relay connect/read failure type
+	"relay_address": true,
+	"code":          true,
 }
 
 type Event struct {

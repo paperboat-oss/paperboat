@@ -24,12 +24,12 @@ func TestRenewalEventKeepsTheDeltaField(t *testing.T) {
 	}
 }
 
-// A relay connect failure names its error kind: the gate's relay_connect_failed events had no cause.
-func TestRelayConnectFailureKeepsItsKind(t *testing.T) {
+// A relay connect failure names its error kind, the address dialed and the configuration generation.
+func TestRelayConnectFailureSaysWhereAndWhy(t *testing.T) {
 	record := slog.NewRecord(time.Now(), slog.LevelInfo, "native packet lifecycle", reflect.ValueOf((*tailnet.Authority).Refresh).Pointer())
-	record.AddAttrs(slog.String("stage", "relay_connect_failed"), slog.String("kind", "relay_code_7"))
+	record.AddAttrs(slog.String("stage", "relay_connect_failed"), slog.String("kind", "relay_code_7"), slog.String("relay_address", "2001:db8::7"), slog.Uint64("generation", 12), slog.String("reason", "2001:db8::8"))
 	fields := map[string]string{}
-	if !retainReconnectMetadata(record, fields) || fields["kind"] != "relay_code_7" {
+	if !retainReconnectMetadata(record, fields) || fields["kind"] != "relay_code_7" || fields["relay_address"] != "2001:db8::7" || fields["generation"] != "12" || fields["reason"] != "" {
 		t.Fatalf("retained fields: %v", fields)
 	}
 	if _, err := diagnostics.NewEvent(time.Now(), "terminal", "reconnect_transport", "info", fields); err != nil {
