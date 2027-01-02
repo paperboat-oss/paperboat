@@ -191,7 +191,6 @@ func (r *RuntimeRouteRegistry) Attach(route RuntimeRoute) error {
 	}
 	r.byRoute[validated.RouteID] = entry
 	r.byHost[entry.host] = entry
-	r.lost.forget(entry.host) // a withdrawal from here on is not a loss; the next loss counts anew
 	r.mu.Unlock()
 	go r.watchEntry(entry)
 	return nil
@@ -305,6 +304,7 @@ func (r *RuntimeRouteRegistry) Detach(routeID string, identity datacarrier.Ident
 	delete(r.byRoute, routeID)
 	delete(r.byHost, entry.host)
 	entry.close()
+	r.lost.forget(entry.host)
 	return nil
 }
 
@@ -340,8 +340,12 @@ func (r *RuntimeRouteRegistry) DetachAdmission(admission datacarrier.ExpectedAdm
 	delete(r.byHost, entry.host)
 	entry.close()
 	r.promoteStandbyLocked(admission.RouteID)
-	if _, kept := r.byRoute[admission.RouteID]; !kept && serverDone(entry.route.Server) {
-		r.lost.mark(entry.host) // the carrier closed (not a withdrawal); the machine re-dials
+	if _, kept := r.byRoute[admission.RouteID]; !kept {
+		if serverDone(entry.route.Server) {
+			r.lost.mark(entry.host) // the carrier closed (not a withdrawal); the machine re-dials
+		} else {
+			r.lost.forget(entry.host) // not at the redial: a request that looked before it still has to wait for it
+		}
 	}
 	return nil
 }

@@ -65,7 +65,7 @@ func (l *lostCarriers) mark(key string) {
 	l.at[key] = now
 }
 
-// forget ends key's window: it is connected again.
+// forget ends key's window: its route is withdrawn, and no redial brings it back.
 func (l *lostCarriers) forget(key string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
