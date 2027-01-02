@@ -70,9 +70,7 @@ func (l *sharedLock) startBeat() {
 			case <-stop:
 				return
 			case <-ticker.C:
-				if l.beat() != nil {
-					return
-				}
+				_ = l.beat() // one that fails may be a file system gone for a moment; Held tells a lost lock
 			}
 		}
 	}()
