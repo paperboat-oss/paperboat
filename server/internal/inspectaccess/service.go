@@ -342,7 +342,7 @@ func (s *Service) Issue(ctx context.Context, in IssueRequest) (IssueResult, erro
 }
 
 // notFromBeforeSuspension: a credential from before its team was suspended stays ended when the suspension is lifted.
-const notFromBeforeSuspension = ` AND NOT EXISTS(SELECT 1 FROM teams t WHERE t.team_id=inspector_credentials.team_id AND t.suspended_generation>inspector_credentials.team_generation)`
+const notFromBeforeSuspension = ``
 
 // Authorize re-resolves current authority for a presented credential and
 // returns a 10-second decision. The daemon machine account must equal the

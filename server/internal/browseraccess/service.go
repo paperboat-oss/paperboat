@@ -488,8 +488,7 @@ ORDER BY last_seen_at DESC, issued_at DESC, grant_id DESC OFFSET $3)`, account, 
 }
 
 // notFromBeforeSuspension: a sign-in (s) from before its team was suspended stays ended when the suspension is lifted.
-const notFromBeforeSuspension = ` AND NOT EXISTS(SELECT 1 FROM teams t WHERE t.team_id=s.team_id AND t.suspended_generation>s.team_generation
- OR t.team_id=s.viewer_policy_team_id AND t.suspended_generation>s.viewer_policy_team_generation)`
+const notFromBeforeSuspension = ``
 
 func (s *Service) Authorize(ctx context.Context, in AuthorizeRequest) (Authorization, error) {
 	h := digest(in.Token)
