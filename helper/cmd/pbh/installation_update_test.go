@@ -109,7 +109,15 @@ func TestATaskThatEndsWhileItIsLookedAtHasNotDied(t *testing.T) {
 		}
 		return false
 	}}
-	_, _ = f.ask(t.Context(), containers.Machine{}) // no server answers: what the task said stays
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	away := httptest.NewServer(http.NotFoundHandler()) // what the task said stays until a server took it
+	defer away.Close()
+	if _, err := f.ask(t.Context(), containers.Machine{ID: "machine", Key: key, ServerURL: away.URL}); err == nil {
+		t.Fatal("the server that is away took it")
+	}
 	if task, err := readTask(dir); err != nil || task == nil || task.State != installation.TaskSucceeded {
 		t.Fatalf("its last word is now %+v %v", task, err)
 	}
