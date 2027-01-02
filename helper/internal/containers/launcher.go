@@ -298,25 +298,32 @@ type containerInfo struct {
 	Spec    string `json:"spec"`  // specLabel: the digest of what the container was started with
 }
 
+const inspectAttempts = 3
+
 func inspectContainer(ctx context.Context, name string) (containerInfo, bool, error) {
 	var info containerInfo
-	// List existence separately so a daemon failure cannot be treated as an
-	// absent container and silently replace its ownership.
-	list, err := docker(ctx, "container", "ls", "-a", "--filter", "name=^/"+name+"$", "--format", "{{.Names}}")
-	if err != nil {
-		return info, false, fmt.Errorf("inspect Docker container inventory failed: %w", err)
+	// The service may replace the container between the two calls: then look again.
+	for attempt := 1; ; attempt++ {
+		// List existence separately so a daemon failure cannot be treated as an
+		// absent container and silently replace its ownership.
+		list, err := docker(ctx, "container", "ls", "-a", "--filter", "name=^/"+name+"$", "--format", "{{.Names}}")
+		if err != nil {
+			return info, false, fmt.Errorf("inspect Docker container inventory failed: %w", err)
+		}
+		if strings.TrimSpace(string(list)) == "" {
+			return info, false, nil
+		}
+		b, err := docker(ctx, "inspect", "--format", `{"owner":{{json (index .Config.Labels "`+ownerLabel+`")}},"running":{{json .State.Running}},"image_id":{{json .Image}},"image":{{json .Config.Image}},"spec":{{json (index .Config.Labels "`+specLabel+`")}}}`, name)
+		if err == nil {
+			err = json.Unmarshal(b, &info)
+		}
+		if err == nil {
+			return info, true, nil
+		}
+		if attempt == inspectAttempts {
+			return info, false, fmt.Errorf("inspect runtime container ownership failed: %w", err)
+		}
 	}
-	if strings.TrimSpace(string(list)) == "" {
-		return info, false, nil
-	}
-	b, err := docker(ctx, "inspect", "--format", `{"owner":{{json (index .Config.Labels "`+ownerLabel+`")}},"running":{{json .State.Running}},"image_id":{{json .Image}},"image":{{json .Config.Image}},"spec":{{json (index .Config.Labels "`+specLabel+`")}}}`, name)
-	if err == nil {
-		err = json.Unmarshal(b, &info)
-	}
-	if err != nil {
-		return info, false, fmt.Errorf("inspect runtime container ownership failed: %w", err)
-	}
-	return info, true, nil
 }
 
 func removeOwned(ctx context.Context, name, owner string) error {
