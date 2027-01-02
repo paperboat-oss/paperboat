@@ -26,6 +26,8 @@ type lateRelayEngine struct {
 	restuns   atomic.Int32
 	mu        sync.Mutex
 	published []*tailcfg.DERPRegion
+	silent    string       // an address that swallows every packet: an attempt there ends with its context
+	cut       atomic.Int32 // the attempts there that were ended before their time
 }
 
 func (e *lateRelayEngine) SetRelayRegions(regions []*tailcfg.DERPRegion) error {
@@ -34,13 +36,34 @@ func (e *lateRelayEngine) SetRelayRegions(regions []*tailcfg.DERPRegion) error {
 	e.mu.Unlock()
 	return nil
 }
-func (e *lateRelayEngine) PrepareRelay(context.Context, tailcfg.DERPRegionID) error {
+func (e *lateRelayEngine) PrepareRelay(ctx context.Context, id tailcfg.DERPRegionID) error {
 	e.prepares.Add(1)
+	e.mu.Lock()
+	silent := e.silent
+	e.mu.Unlock()
+	if silent != "" && e.address(id) == silent {
+		if <-ctx.Done(); errors.Is(ctx.Err(), context.Canceled) {
+			e.cut.Add(1)
+		}
+		return ctx.Err()
+	}
 	if !e.reachable.Load() {
 		return errors.New("relay did not answer")
 	}
 	e.connected.Store(true)
 	return nil
+}
+
+// address is where the relay is published.
+func (e *lateRelayEngine) address(id tailcfg.DERPRegionID) string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, region := range e.published {
+		if region.RegionID == id {
+			return region.Nodes[0].IPv4
+		}
+	}
+	return ""
 }
 func (e *lateRelayEngine) RelayTransport(tailcfg.DERPRegionID) string {
 	if e.connected.Load() {
@@ -177,23 +200,43 @@ func TestRestoredListenerReachesRelaysThatArriveAfterStart(t *testing.T) {
 			}
 			time.Sleep(10 * time.Second)
 			synctest.Wait()
-			e.mu.Lock()
-			at := ""
-			for _, region := range e.published {
-				if region.RegionID == regionalID(node.NodeID) {
-					at = region.Nodes[0].IPv4
-				}
-			}
-			e.mu.Unlock()
+			at := e.address(regionalID(node.NodeID))
 			if asked := e.prepares.Load() != quiet; at != "8.8.4.4" || asked != moved || r.repair.Load() {
 				t.Fatalf("round %d after a relay's address changed: published at %q, connected to=%v, repair=%v", round, at, asked, r.repair.Load())
 			}
 		}
 
+		// The relay moves again, and its old address swallows every packet. The attempt there ends with the list that names the new
+		// address, not after its 5 s; the same list again does not end it.
+		e.mu.Lock()
+		e.silent = "8.8.4.4"
+		e.mu.Unlock()
+		e.connected.Store(false)
+		apply := func() {
+			if err := a.ApplyRelayGrants(t.Context(), []string{grant(node), grant(added)}); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(time.Second)
+			synctest.Wait()
+		}
+		apply()
+		if apply(); e.cut.Load() != 0 {
+			t.Fatal("an unchanged list ended the attempt under way")
+		}
+		candidates.Generation, node.EndpointIPv4 = 4, "8.8.4.5"
+		candidates.Nodes = []RegionalNode{node, added}
+		if err := a.ApplyRegionalCandidates(t.Context(), regionalToken(t, signer, candidates)); err != nil {
+			t.Fatal(err)
+		}
+		if apply(); e.address(regionalID(node.NodeID)) != "8.8.4.5" || r.repair.Load() {
+			t.Fatalf("1 s after the new address arrived the relay is at %q, repair=%v", e.address(regionalID(node.NodeID)), r.repair.Load())
+		}
+		time.Sleep(10 * time.Second)
+
 		// A team's logins look for the machine at the added relay: it is asked again often enough that the connection, which ends after a
 		// minute without a packet, stays, and only that one.
 		added.Keep = true
-		candidates.Generation, candidates.Nodes = 4, []RegionalNode{node, added}
+		candidates.Generation, candidates.Nodes = 5, []RegionalNode{node, added}
 		if err := a.ApplyRegionalCandidates(t.Context(), regionalToken(t, signer, candidates)); err != nil {
 			t.Fatal(err)
 		}
