@@ -1,8 +1,16 @@
-# Paperboat
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/banner-dark.png">
+    <img alt="Paperboat" src=".github/banner-light.png">
+  </picture>
+</p>
 
-Use every machine like it's right in front of you.
+<p align="center">Use every machine like it's right in front of you.<br><br></p>
 
-![The machines page of the web console](marketing/src/assets/front/machines.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="marketing/src/assets/front/machines-dark.png">
+  <img alt="The machines page of the web console" src="marketing/src/assets/front/machines.png">
+</picture>
 
 - **Terminals** that survive disconnects, from any computer, browser or phone
 - **SSH, commands and files** on every machine, without opening a port
