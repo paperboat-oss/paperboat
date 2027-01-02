@@ -25,14 +25,15 @@ func sharedLockRoot(t *testing.T) string {
 	return root
 }
 
-// heldElsewhere makes a lock held here look like one held on another computer, which shares no file lock with this one.
+// heldElsewhere makes a lock held here look like one held for an hour on another computer, which shares no file lock with
+// this one.
 func heldElsewhere(t *testing.T, lock *sharedLock) {
 	t.Helper()
 	path := filepath.Join(lock.path, "owner.json")
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	owner, _ := json.Marshal(sharedLockOwner{PID: 999999999, Hostname: "another-computer", CreatedAt: time.Now(), Token: lock.token, Kernel: "another-kernel"})
+	owner, _ := json.Marshal(sharedLockOwner{PID: 999999999, Hostname: "another-computer", CreatedAt: time.Now().Add(-time.Hour), Token: lock.token, Kernel: "another-kernel"})
 	if err := writeSharedLockOwner(path, owner); err != nil {
 		t.Fatal(err)
 	}
