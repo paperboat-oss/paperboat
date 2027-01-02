@@ -197,7 +197,8 @@ func TestTheRecordedAddressSurvivesAnUpdate(t *testing.T) {
 	}
 }
 
-// The next version ends before browsers have it: the one after it gets the port, and nobody else in between.
+// The next version ends before browsers have it, and pb daemon restart or the restart after a crash starts one that takes nothing
+// over: that one gets the port, and nobody else in between.
 func TestTheProxysPortOutlivesAFailedTakeover(t *testing.T) {
 	quickBrowsers(t)
 	file, configurator := portFile(t), &accessConfiguratorStub{}
@@ -220,13 +221,11 @@ func TestTheProxysPortOutlivesAFailedTakeover(t *testing.T) {
 	if stolen() {
 		t.Fatal("the port was free after the next version ended")
 	}
-	next := handoverService(t, file, configurator, true)
+	next := handoverService(t, file, configurator, false)
 	if err := next.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-stopped; err != nil {
-		t.Fatal(err)
-	}
+	ends(t, "the one before", stopped)
 	if runtime.GOOS != "windows" && (stolen() || next.proxy.ProxyAddress != address) {
 		t.Fatalf("the port was free: taken %v, now at %s, before at %s", stolen(), next.proxy.ProxyAddress, address)
 	}
@@ -279,7 +278,7 @@ func answersAt(t *testing.T, file, address string) {
 	}
 }
 
-// pb update, then pb daemon restart before the first handover is through, which the unreachable server holds up on Linux and macOS
+// pb update, then a second update before the first handover is through, which the unreachable server holds up on Linux and macOS
 // and the browsers on Windows: the third one gets the port from the second, and the first one's end takes nothing away.
 func TestTwoUpdatesAtOnceKeepTheProxysPort(t *testing.T) {
 	quickBrowsers(t)
