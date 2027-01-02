@@ -83,7 +83,11 @@ function TunnelListBody({ machine: tabMachine, onNew }: { machine?: Machine; onN
     }),
     enabled: Boolean(workspace),
   })
-  const { data: ended, isPending: endedPending } = useApiQuery({
+  const {
+    data: ended,
+    isPending: endedPending,
+    isError: endedFailed,
+  } = useApiQuery({
     ...endedTunnelsQuery({ workspace: workspace?.id ?? "", q, machine: scope ?? undefined }),
     enabled: Boolean(workspace),
   })
@@ -100,10 +104,11 @@ function TunnelListBody({ machine: tabMachine, onNew }: { machine?: Machine; onN
     q ? undefined : query.data?.counts.paused,
   )
   const lastEnded = useLastCount(`tunnels-count:${workspaceId}:${scope ?? ""}:ended`, q ? undefined : ended)
-  const counts: Record<State, number | undefined> = {
-    live: query.data?.counts.live ?? (q ? undefined : lastLive),
-    paused: query.data?.counts.paused ?? (q ? undefined : lastPaused),
-    ended: ended ?? (q ? undefined : lastEnded),
+  // A count that failed to load shows no number.
+  const counts: Record<State, number | null | undefined> = {
+    live: query.data?.counts.live ?? (query.isError ? null : q ? undefined : lastLive),
+    paused: query.data?.counts.paused ?? (query.isError ? null : q ? undefined : lastPaused),
+    ended: ended ?? (endedFailed ? null : q ? undefined : lastEnded),
   }
   // Nothing at all, ended ones included.
   const current = query.data && query.data.counts.live + query.data.counts.paused

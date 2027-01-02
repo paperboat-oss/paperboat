@@ -234,6 +234,51 @@ async function invitationCount(context, page, view) {
   pass(`${view}: the Invitations tab says no number before its list is here`, !/\d/.test(early), early)
 }
 
+/** The bell says that nothing waits only when every list has answered. */
+async function bell(context, page, view) {
+  await context.addCookies([{ name: "pb-dev-session", value: "empty", url: origin }])
+  const answer = Promise.withResolvers()
+  await page.route(/\/team-invitations\?/, async (route) => {
+    await answer.promise
+    await route.fallback()
+  })
+  await page.goto(`${origin}/access`, { timeout: 90_000 })
+  await page.waitForFunction(() => window.next?.router)
+  const open = () => page.getByRole("button", { name: "Requests", exact: true }).filter({ visible: true }).click()
+  const says = page.locator("[data-slot=popover-content] [data-slot=empty-title]")
+  await open()
+  await says.waitFor()
+  await page.waitForTimeout(3_000) // the other lists
+  pass(
+    `${view}: the bell still loads while one list is out`,
+    (await says.innerText()) === "Loading…",
+    await says.innerText(),
+  )
+  answer.resolve()
+  await says.filter({ hasText: "Nothing waiting" }).waitFor()
+  await page.unroute(/\/team-invitations\?/)
+  await page.route(/\/team-invitations\?/, (route) => route.fulfill({ status: 500, json: {} }))
+  await page.reload()
+  await page.waitForFunction(() => window.next?.router)
+  await open()
+  await says.filter({ hasText: "Couldn’t load everything" }).waitFor()
+  pass(`${view}: the bell says when a list failed`, true)
+}
+
+/** The Ended tab of a list whose ended tunnels can't be read: no old number, and no placeholder for ever. */
+async function endedCount(context, page, view) {
+  const ended = page.getByRole("tab", { name: /^Ended/ }).filter({ visible: true })
+  await page.goto(`${origin}/tunnels`, { timeout: 90_000 })
+  await ended.filter({ hasText: /\d/ }).waitFor()
+  await page.goto(`${origin}/access`, { timeout: 90_000 })
+  await page.waitForFunction(() => window.next?.router)
+  await page.route(/\/tunnels\?.*state=ended/, (route) => route.fulfill({ status: 500, json: {} }))
+  await page.evaluate(() => window.next.router.push("/tunnels"))
+  await page.getByRole("tab", { name: "Ended", exact: true }).filter({ visible: true }).waitFor()
+  await ended.locator("[data-slot=skeleton]").waitFor({ state: "detached" })
+  pass(`${view}: the Ended tab has no number when its read failed`, true)
+}
+
 async function services(context, page, view) {
   await context.addCookies([{ name: "pb-dev-session", value: "empty", url: origin }])
   const top = async (url, title) => {
@@ -373,7 +418,19 @@ const views = {
   380: { viewport: { width: 380, height: 844 }, hasTouch: true, isMobile: true },
 }
 for (const [view, device] of Object.entries(views))
-  for (const run of [domains, ports, logs, invitations, invitationCount, services, search, scan, names]) {
+  for (const run of [
+    domains,
+    ports,
+    logs,
+    invitations,
+    invitationCount,
+    bell,
+    endedCount,
+    services,
+    search,
+    scan,
+    names,
+  ]) {
     const context = await browser.newContext({ ...device, colorScheme: "light", reducedMotion: "reduce" })
     await context.addCookies([
       { name: "pb-dev-session", value: "rows", url: origin },

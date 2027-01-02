@@ -976,7 +976,7 @@ async function narrow() {
     await page.getByRole("menuitem").first().waitFor()
     const entries = await page.getByRole("menuitem").allInnerTexts()
     expect(
-      JSON.stringify(entries) === '["Start recording","Search","Upload files","Theme","People (0)","Close terminal"]',
+      JSON.stringify(entries) === '["Start recording","Search","Upload files","Theme","People","Close terminal"]',
       entries,
     )
     if (out) await page.screenshot({ path: `${out}/light-390-more.png` })
