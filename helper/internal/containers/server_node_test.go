@@ -43,7 +43,7 @@ func TestAServerAndANodeShareOneMachine(t *testing.T) {
 		t.Fatalf("the edge gets %v %v", edge, err)
 	}
 	relay, err := localServer(dir, "relay")
-	if err != nil || !slices.Contains(relay, "api.pb.example.test:127.0.0.1") || slices.ContainsFunc(relay, func(v string) bool { return strings.HasPrefix(v, "PAPERBOAT_EDGE_LOCAL_HTTPS") }) {
+	if err != nil || !slices.Contains(relay, "api.pb.example.test:127.0.0.1") || !slices.Contains(relay, "PAPERBOAT_EDGE_LOCAL_HTTPS=127.0.0.1:7281 api.pb.example.test") {
 		t.Fatalf("the relay gets %v %v", relay, err)
 	}
 	if err := os.WriteFile(dir+"/"+ServerConfigFile, []byte("{"), 0o600); err != nil {
