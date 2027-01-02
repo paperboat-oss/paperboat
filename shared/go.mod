@@ -258,6 +258,6 @@ require (
 	gopkg.in/yaml.v2 v2.4.0 // indirect
 )
 
-replace github.com/quic-go/quic-go => github.com/paperboat-oss/quic-go v0.67.0-paperboat.1.0.20270102114848-e5d9493e0d11
+replace github.com/quic-go/quic-go => github.com/paperboat-oss/quic-go v0.67.0-paperboat.1
 
 replace tailscale.com => github.com/paperboat-oss/tailscale v1.103.0-pre.0.20270101204740-e87c482c0cff

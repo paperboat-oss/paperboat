@@ -150,7 +150,7 @@ func teamRelay(nodes []relayNodeRow, machine, home, team string) string {
 type relayNodeEntry struct {
 	at   time.Time
 	seq  uint64   // policyCache.begin before the read: a notice for one of keys since then ends the entry
-	keys []string // the account and the teams whose relays are in rows, and "relays" for a relay that started or changed its state
+	keys []string // the account and the teams whose relays are in rows
 	// signal is the account's change signal (meshSignal) from before the read. The notice of a change can arrive here after the
 	// machine that was told of it: its request has the new signal (policyDoc.signals) and reads again.
 	signal int64
@@ -202,7 +202,7 @@ func (s *NetworkService) relayNodes(ctx context.Context, conn dbConn, account, t
 		return nil, err
 	}
 	defer rows.Close()
-	out, keys := make([]relayNodeRow, 0, 8), []string{"relays", "account:" + account, "team:" + team}
+	out, keys := make([]relayNodeRow, 0, 8), []string{"account:" + account, "team:" + team}
 	for rows.Next() {
 		var n relayNodeRow
 		var teams []byte
