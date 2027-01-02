@@ -44,7 +44,9 @@ type UsageWorker struct {
 		Flush() error
 		FlushDue() error
 	}
-	Persist  func() error
+	Persist func() error
+	// TakeLeft, when set, queues the reports a replaced process left (UsageState.TakeLeft).
+	TakeLeft func() error
 	Interval time.Duration
 	Pulse    <-chan time.Time
 
@@ -93,8 +95,11 @@ func (w *UsageWorker) run(ctx context.Context) {
 			return
 		case <-ticker.C:
 			var err error
+			if w.TakeLeft != nil {
+				err = w.TakeLeft()
+			}
 			if w.Prepare != nil {
-				err = w.Prepare.FlushDue()
+				err = errors.Join(err, w.Prepare.FlushDue())
 			}
 			_, _, err = w.send(ctx, err)
 			w.recordError(ctx, err)

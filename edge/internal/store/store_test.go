@@ -121,3 +121,29 @@ func TestLoadsStoreWrittenByPreviousRelease(t *testing.T) {
 		t.Fatalf("previous release's store = %+v, %v", state, err)
 	}
 }
+
+// A left state stays until it is taken; one that cannot be read is named once and does not stay in the way.
+func TestTakeLeftKeepsWhatWasNotTaken(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := Save(LeftPath(path, "epoch_test_01"), testState()); err != nil {
+		t.Fatal(err)
+	}
+	full := errors.New("full")
+	if err := TakeLeft(path, func(State) error { return full }); !errors.Is(err, full) {
+		t.Fatalf("refused take = %v", err)
+	}
+	took := 0
+	take := func(state State) error { took += len(state.PendingUsage.Reports); return nil }
+	if err := TakeLeft(path, take); err != nil || took != 1 {
+		t.Fatalf("second take = %d reports, %v", took, err)
+	}
+	if err := os.WriteFile(LeftPath(path, "epoch_test_02"), []byte("corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := TakeLeft(path, take); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("corrupt left state = %v", err)
+	}
+	if err := TakeLeft(path, take); err != nil || took != 1 {
+		t.Fatalf("after all were taken = %d reports, %v", took, err)
+	}
+}
