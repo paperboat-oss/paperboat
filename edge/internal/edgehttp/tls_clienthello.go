@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/paperboat-oss/paperboat/shared/httptransport"
 )
 
 // The inspection budget includes TLS record headers and read-ahead. Concurrent
@@ -101,7 +103,7 @@ func inspectClientHello(ctx context.Context, connection net.Conn, infrastructure
 		hostname = infrastructureHost
 	}
 	infrastructureIP := hostname == infrastructureHost && net.ParseIP(infrastructureHost) != nil
-	if !errors.Is(err, errHelloInspected) || (!validSNIHostname(hostname) && !infrastructureIP && protocol == "") || inspectCtx.Err() != nil {
+	if !errors.Is(err, errHelloInspected) || (!httptransport.ValidHostname(hostname) && !infrastructureIP && protocol == "") || inspectCtx.Err() != nil {
 		cause := err
 		if errors.Is(cause, errHelloInspected) {
 			cause = nil
@@ -119,21 +121,4 @@ func inspectClientHello(ctx context.Context, connection net.Conn, infrastructure
 		hostname = ""
 	}
 	return &replayTLSConn{Conn: connection, hostname: hostname, hello: capture.inspected.Bytes(), reader: io.MultiReader(bytes.NewReader(capture.inspected.Bytes()), connection)}, helloInfo{host: hostname, protocol: protocol}, nil
-}
-
-func validSNIHostname(host string) bool {
-	if len(host) == 0 || len(host) > 253 || net.ParseIP(host) != nil {
-		return false
-	}
-	for _, label := range strings.Split(host, ".") {
-		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return false
-		}
-		for _, char := range label {
-			if char != '-' && (char < 'a' || char > 'z') && (char < '0' || char > '9') {
-				return false
-			}
-		}
-	}
-	return true
 }

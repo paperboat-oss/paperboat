@@ -8,8 +8,6 @@ import (
 	"net/netip"
 	"strings"
 	"time"
-
-	"github.com/paperboat-oss/paperboat/shared/tlscertwire"
 )
 
 // LocalHTTPS says which names belong to the HTTPS proxy of a server on the same machine, and where that proxy listens. It comes
@@ -37,7 +35,7 @@ func ParseLocalHTTPS(value string) (*LocalHTTPS, error) {
 	}
 	l := &LocalHTTPS{Address: address.String(), names: map[string]bool{}}
 	for _, name := range fields[1:] {
-		if host, wildcard, err := tlscertwire.NormalizeHostname(name); err != nil || wildcard || host != name {
+		if !ValidHostname(name) {
 			return nil, fmt.Errorf("local HTTPS: %q is not a lowercase host name", name)
 		}
 		l.names[name] = true
@@ -55,4 +53,22 @@ func (l *LocalHTTPS) Dial(ctx context.Context, network, address string) (net.Con
 		return (&net.Dialer{Timeout: LocalHTTPSDialTimeout}).DialContext(ctx, "tcp", l.Address)
 	}
 	return DialIPv4First(ctx, network, address)
+}
+
+// ValidHostname reports whether host is a lowercase DNS name: labels of letters, digits and inner hyphens, and no address.
+func ValidHostname(host string) bool {
+	if len(host) == 0 || len(host) > 253 || net.ParseIP(host) != nil {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, char := range label {
+			if char != '-' && (char < 'a' || char > 'z') && (char < '0' || char > '9') {
+				return false
+			}
+		}
+	}
+	return true
 }
