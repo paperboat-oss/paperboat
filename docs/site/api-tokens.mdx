@@ -13,7 +13,7 @@ pb api-token create ci --expires 30d --scope '[{"dst":["tag:ci"],"allow":["exec"
 pb api-token create audit --permission logs=read --permission machines=read
 ```
 
-In the console open **Access**, **API tokens**.
+In the console open [**Access**](https://app.paperboat.cloud/access), **API tokens**.
 
 <Frame>
   <img className="block dark:hidden" src="/images/api-token-light.webp" alt="The Create token page of the console, with the token name, when it expires, Full access or Limited, and the Create token button" width="1040" />
@@ -57,6 +57,6 @@ Owners and admins see and can revoke every member's tokens. Requests with a revo
 
 ## With Require SSO
 
-In a team that [requires SSO](/company-sign-in#require-sso), tokens made right after a company sign-in keep working. Older ones need one approval in the console, under **Access**.
+In a team that [requires SSO](/company-sign-in#require-sso), tokens made right after a company sign-in keep working. Older ones need one approval in the console, under [**Access**](https://app.paperboat.cloud/access).
 
 All options: [`pb api-token`](/reference/pb/api-token).

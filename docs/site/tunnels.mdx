@@ -3,11 +3,7 @@ title: "Tunnels"
 description: "Give an app on your machine a link."
 ---
 
-A tunnel gives something running on your machine an address others can open. The machine needs no open port. There are three kinds of traffic: **web** (HTTP), **TCP** and **UDP**.
-
-<Warning>
-A web link is decrypted at Paperboat's edge (or your own edge). It is not end-to-end encrypted. See [Security](/security).
-</Warning>
+A tunnel gives something running on your machine an address others can open. The machine needs no open port. There are three kinds of traffic: **web** (HTTP), **TCP** and **UDP**. Web visitors connect over HTTPS, and the traffic reaches your machine encrypted. To keep the certificate on your own machine, use a [`tls` route](/web-apps#tls-pass-through).
 
 ## A temporary link
 
@@ -202,7 +198,7 @@ Through Paperboat's edges one upload can be at most 2 GB. Through your own edges
 
 ## In the web console
 
-Open **Tunnels** and click **New tunnel**. Choose **Web app** or **TCP / UDP**, fill in **Port**, **Who can open it**, **Address** and **Keep it running**, then click **Create tunnel**.
+Open [**Tunnels**](https://app.paperboat.cloud/tunnels) and click **New tunnel**. Choose **Web app** or **TCP / UDP**, fill in **Port**, **Who can open it**, **Address** and **Keep it running**, then click **Create tunnel**.
 
 <Frame>
   <img className="block dark:hidden" src="/images/tunnels-light.webp" alt="The Tunnels page of the console, listing live tunnels and who can open them, with the New tunnel button" width="1600" />

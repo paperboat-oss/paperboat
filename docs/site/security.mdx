@@ -17,9 +17,9 @@ description: "What is end-to-end encrypted, what is not, and what the server kno
 | Private names and ports, `pb access` | Yes | The two machines. |
 | ENV values | Yes | People and machines you give them to. |
 | Recordings | Yes | People with the recording key. A **shared** recording's key is in its link, so anyone who may open the link can read it. |
-| **Web tunnels**, also private and team ones | **No** | The edge decrypts the visitor's HTTPS, reads the request, and sends it on to your machine encrypted. A `tls` route is passed on without being decrypted. |
-| **TCP and UDP tunnels** | **No** | The edge passes the bytes on. It can read whatever your app does not encrypt itself. |
-| **Config sync** | **No** | Anyone who can read the Git repository. Paperboat adds no encryption to the files. |
+| Web tunnels, also private and team ones | With a `tls` route | The edge, which handles the visitor's HTTPS and sends the request on encrypted. With a `tls` route, only your app. |
+| TCP and UDP tunnels | If your app encrypts | The edge, unless your app encrypts. |
+| Config sync | No | Anyone who can read the Git repository. Paperboat adds no encryption to the files. |
 
 A relay only forwards encrypted packets. It sees addresses, times and sizes. The same is true of your own relay.
 

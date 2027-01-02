@@ -27,7 +27,7 @@ You install one program, `pb`, on every computer you want to reach and on every 
 
 - Each machine runs a small background service. It stays reachable after a restart, also when nobody is signed in on it.
 - Machines connect to each other directly when the network allows it. When it does not, a relay passes the encrypted traffic.
-- Terminals, SSH and file transfers between your machines are end-to-end encrypted. Not everything is: a public web link is decrypted at Paperboat's edge. See [Security and privacy](/security).
+- Terminals, SSH and file transfers between your machines are end-to-end encrypted. Web links use HTTPS. See [Security and privacy](/security).
 - Paperboat runs next to your VPN. It does not replace it.
 
 ```mermaid
@@ -42,7 +42,7 @@ flowchart LR
   you -->|"end-to-end encrypted"| relay --> machine
   browser -->|"end-to-end encrypted"| edge --> machine
   visitor -->|"HTTPS"| edge
-  edge -->|"web tunnel: decrypted at the edge,<br/>encrypted again"| machine
+  edge -->|"web tunnel, encrypted"| machine
 ```
 
 Which part can read what: [Security and privacy](/security).

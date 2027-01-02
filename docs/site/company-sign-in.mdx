@@ -7,7 +7,7 @@ Both need the Team plan. SAML is a paid add-on; OpenID Connect is included.
 
 ## Set up sign-in
 
-Open **Team**, **Security** in the console, or from a terminal:
+Open [**Team**, **Security**](https://app.paperboat.cloud/team?tab=security) in the console, or from a terminal:
 
 ```sh
 pb team sso setup <team> --step domain    # prove your email domain (a DNS TXT record)
@@ -66,7 +66,7 @@ For directory sync, open **Applications**, **Browse App Catalog**, add **SCIM 2.
 
 ### Microsoft Entra ID
 
-1. In the Microsoft Entra admin center open **App registrations** and choose **New registration**.
+1. In the [Microsoft Entra admin center](https://entra.microsoft.com) open **App registrations** and choose **New registration**.
 2. Keep accounts in this organizational directory only.
 3. Under **Redirect URI** choose **Web** and paste the callback address.
 4. Under **Token configuration** add the optional ID token claim `email`.
@@ -77,16 +77,16 @@ For directory sync, open **Enterprise applications**, **New application**, creat
 
 ### Google Workspace
 
-1. In the Google Cloud console open **Google Auth Platform** and set the audience to **Internal**.
+1. In the Google Cloud console open [**Google Auth Platform**](https://console.cloud.google.com/auth/overview) and set the audience to **Internal**.
 2. Under **Clients** create a client of the type **Web application**.
 3. Paste the callback address under **Authorized redirect URIs**.
 4. In Paperboat, enter the client's **Client ID** and **Client secret**.
 
 Google has no SCIM. For directory sync:
 
-1. In the Google Cloud console create a project and turn on the **Admin SDK API**.
+1. In the [Google Cloud console](https://console.cloud.google.com) create a project and turn on the **Admin SDK API**.
 2. Create a service account there, and under **Keys** add a key of the type JSON.
-3. In the Google Admin console, under **Account**, **Admin roles**, create a role with the Admin API rights **Users Read** and **Groups Read**.
+3. In the [Google Admin console](https://admin.google.com), under **Account**, **Admin roles**, create a role with the Admin API rights **Users Read** and **Groups Read**.
 4. Assign the role to the service account.
 5. Paste the key into Paperboat.
 

@@ -7,7 +7,7 @@ You need two machines: the one you sit at and one you want to reach.
 
 ## 1. Install and sign in
 
-Run the install command for your system. The web console also shows it under **Machines**, **Add machine**.
+Run the install command for your system. The web console also shows it under [**Machines**](https://app.paperboat.cloud/machines), **Add machine**.
 
 <Tabs>
   <Tab title="Linux">
@@ -28,7 +28,7 @@ Run the install command for your system. The web console also shows it under **M
     ```
   </Tab>
   <Tab title="Phone (Android)">
-    1. Download `app-release.apk` from a Paperboat release and open it on the phone. Allow installing from this source.
+    1. [Download the app](https://github.com/paperboat-oss/paperboat/releases/latest/download/app-release.apk) on your phone and open it. Allow installing from this source.
     2. Open the app and tap **Sign in**. It shows a code and opens your browser.
     3. Check the code and approve.
 
@@ -60,7 +60,7 @@ Added my-laptop to Personal.
 
 More about installing:
 
-- The program comes from the release on GitHub. The installer checks the release signature before it trusts any file; it installs OpenSSH for that if needed, or uses `openssl`.
+- The program comes from the [release on GitHub](https://github.com/paperboat-oss/paperboat/releases/latest). The installer checks the release signature before it trusts any file; it installs OpenSSH for that if needed, or uses `openssl`.
 - `PB_VERSION=<version>` installs a certain version. Running the installer again upgrades and keeps your settings.
 - Use the install command on Windows. Windows programs are not Authenticode-signed, so a `pb.exe` you download by hand may trigger SmartScreen.
 - On a Mac you are asked to approve a local certificate. If you miss it, run `pb trust` at the Mac.

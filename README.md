@@ -37,8 +37,8 @@ Windows (PowerShell):
 irm https://get.pprbt.dev | iex
 ```
 
-The installer starts the background service and signs the computer in. The Android app is `app-release.apk` on the
-[latest release](https://github.com/paperboat-oss/paperboat/releases/latest).
+The installer starts the background service and signs the computer in. [Download the Android app](https://github.com/paperboat-oss/paperboat/releases/latest/download/app-release.apk)
+on your phone and open it.
 
 ## Quick start
 
