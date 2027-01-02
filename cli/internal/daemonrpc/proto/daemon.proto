@@ -1,0 +1,52 @@
+syntax = "proto3";
+
+package daemonrpc;
+option go_package = "github.com/paperboat-oss/paperboat/cli/internal/daemonrpc/proto;proto";
+
+message Empty {}
+
+message StatusResponse {
+  string daemon_state = 1;
+  string daemon_version = 2;
+  uint64 generation = 3;
+  int64 observed_at_unix = 4;
+  repeated PeerStatus peers = 5;
+  repeated DERPStatus derp_relays = 6;
+}
+
+message PeerStatus {
+  string peer_id = 1;
+  string alias = 2;
+  string assigned_ip = 3;
+  bool online = 4;
+  int64 latency_ms = 5;
+  string connection_mode = 6;
+  bool approved = 8;
+  repeated int32 forwarded_ports = 9;
+  map<int32, string> browser_urls = 10;
+}
+
+message DERPStatus {
+  string region_code = 1;
+  string region_name = 2;
+  bool reachable = 3;
+  int64 latency_ms = 4;
+}
+
+message MachineQuery {
+  string query = 1;
+  string account_id = 2;
+}
+
+message MachineAddress {
+  string machine_id = 1;
+  string alias = 2;
+  string assigned_ip = 3;
+  repeated int32 forwarded_ports = 4;
+  map<int32, string> browser_urls = 6;
+}
+
+service DaemonService {
+  rpc StreamStatus(Empty) returns (stream StatusResponse);
+  rpc ResolveMachine(MachineQuery) returns (MachineAddress);
+}

@@ -1,0 +1,48 @@
+---
+import "../../styles/front.css"
+import Page from "../../layouts/Page.astro"
+import CompareTable from "../../components/CompareTable.astro"
+import NightEnd from "../../components/NightEnd.astro"
+import Facts from "../../components/front/Facts.astro"
+import Part from "../../components/front/Part.astro"
+import { checked, defaultPicks, products } from "../../compare-data"
+import { breadcrumbSchema } from "../../schema"
+
+const rows = products.map((each) => [`<a href="/compare/${each.slug}/">${each.label}</a>`, each.tagline])
+---
+
+<Page
+  title="Paperboat vs Tailscale, ngrok, Cloudflare Tunnel and more"
+  description="See what changes when you move to Paperboat from Tailscale, ngrok, Cloudflare Tunnel, Teleport and more."
+  schema={[breadcrumbSchema(Astro.site, [["Compare", "/compare/"]])]}
+>
+  <div class="front">
+    <section class="top">
+      <div class="sheet">
+        <div class="page-head">
+          <div>
+            <h1>Coming from another tool?</h1>
+            <p class="lead">What you gain, what you lose, and when to stay where you are.</p>
+          </div>
+        </div>
+        <Facts rows={rows} label="What you gain, tool by tool" />
+      </div>
+    </section>
+
+    <Part
+      id="table-title"
+      title="Side by side"
+      lead={`Pick up to two tools. Every answer about them links to its source, checked in ${checked}.`}
+    >
+      <div class="table"><CompareTable products={products} picked={defaultPicks} picker /></div>
+    </Part>
+  </div>
+  <NightEnd />
+</Page>
+
+<style>
+  .table {
+    padding: 0 var(--pad) clamp(40px, 5vw, 72px);
+    border-top: 1px solid var(--line);
+  }
+</style>

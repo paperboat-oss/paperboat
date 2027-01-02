@@ -1,0 +1,78 @@
+package api
+
+import (
+	"context"
+	"net/http"
+
+	"github.com/paperboat-oss/paperboat/shared/peernetwork"
+)
+
+type PeerNetworkRegistration struct {
+	OperationID                string `json:"operation_id"`
+	WireGuardPublicKey         string `json:"wireguard_public_key"`
+	DiscoPublicKey             string `json:"disco_public_key"`
+	ExpectedKeyGeneration      uint64 `json:"expected_key_generation"`
+	QUICCertificateFingerprint string `json:"quic_certificate_fingerprint"`
+}
+type PeerNetworkRegistrationResult struct {
+	KeyGeneration  uint64 `json:"key_generation"`
+	VirtualAddress string `json:"virtual_address"`
+}
+
+func (c *Client) RegisterPeerNetwork(ctx context.Context, request PeerNetworkRegistration) (PeerNetworkRegistrationResult, error) {
+	var result PeerNetworkRegistrationResult
+	err := c.doRequest(ctx, http.MethodPost, c.peerNetworkPath("register"), request, &result, http.Header{"Idempotency-Key": {request.OperationID}}, true)
+	return result, err
+}
+
+type PeerNetworkConfigurationResult struct {
+	// Exactly one of Configuration (the signed token) and ConfigurationDelta (its changes from the request's
+	// BaseGeneration; the receiver rebuilds the token with Rebuild and verifies it) and Unchanged (the configuration,
+	// candidates and grants held at BaseGeneration stand) is set.
+	Unchanged          bool                            `json:"unchanged"`
+	Configuration      string                          `json:"configuration"`
+	ConfigurationDelta *peernetwork.ConfigurationDelta `json:"configuration_delta"`
+	CandidateSet       string                          `json:"candidate_set"`
+	RelayGrants        []string                        `json:"relay_grants"`
+}
+
+// PeerNetworkConfigurationRequest asks for the signed peer-network configuration. Endpoints are the engine's
+// own candidate addresses, sent from the first request and then only when they changed:
+// nil omits the field (the server keeps its stored set), an empty slice clears it.
+type PeerNetworkConfigurationRequest struct {
+	OperationID    string                 `json:"operation_id"`
+	AdmittedScopes []AdmittedNetworkScope `json:"admitted_scopes,omitempty"`
+	Endpoints      *[]string              `json:"endpoints,omitempty"`
+	// HomeRelay is the node id of the regional relay this machine is homed on, sent with every renewal so peers
+	// send their relay handshake there; empty on a CLI, which nobody dials.
+	HomeRelay string `json:"home_relay,omitempty"`
+	// Authority "until_revoked_v1" asks for machine_network scopes and host session rights without
+	// expiry (expires_at 0): this client keeps its last verified configuration while Paperboat is
+	// unreachable.
+	Authority string `json:"authority,omitempty"`
+	// BaseGeneration is the generation of the configuration this endpoint holds (0: none), so the answer can be a
+	// delta from it.
+	BaseGeneration uint64 `json:"base_generation,omitempty"`
+}
+
+// PeerNetworkAuthorityUntilRevoked is the authority this client asks for.
+const PeerNetworkAuthorityUntilRevoked = "until_revoked_v1"
+
+const MaxAdmittedNetworkScopes = peernetwork.MaxAdmittedScopes
+
+type AdmittedNetworkScope struct {
+	ResourceKind string `json:"resource_kind"`
+	ResourceID   string `json:"resource_id"`
+}
+
+func (c *Client) PeerNetworkConfiguration(ctx context.Context, request PeerNetworkConfigurationRequest) (PeerNetworkConfigurationResult, error) {
+	var result PeerNetworkConfigurationResult
+	err := c.doRequest(ctx, http.MethodPost, c.peerNetworkPath("config"), request, &result, http.Header{"Idempotency-Key": {request.OperationID}}, true)
+	return result, err
+}
+func (c *Client) peerNetworkPath(action string) string {
+	if c.machineAuth != nil {
+		return "/v1/machine-peer-network/" + action
+	}
+	return "/v1/peer-network/" + action
+}

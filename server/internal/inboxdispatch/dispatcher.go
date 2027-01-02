@@ -1,0 +1,354 @@
+// Package inboxdispatch is what the control plane may do with a machine's Paperboat Inbox: have a file held for one of
+// the actor's apps, and ask how large a file is before it is shared as a link. It uses the server-to-daemon HTTP
+// boundary (the machine's runtime ingress, as tunnel dispatch does) with a short single-use credential bound to the
+// machine, the file and the operation. Listing, reading and deleting never pass here: a client does them on the machine
+// itself over an end-to-end encrypted channel (the console: shared/machinechannel; the app: Credentials).
+package inboxdispatch
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/paperboat-oss/paperboat/server/internal/admission"
+	"github.com/paperboat-oss/paperboat/server/internal/db"
+	"github.com/paperboat-oss/paperboat/server/internal/db/dbsqlc"
+	"github.com/paperboat-oss/paperboat/server/internal/mint"
+	"github.com/paperboat-oss/paperboat/server/internal/runtimeattachment"
+)
+
+const (
+	// DefaultHeaderTimeout bounds how long the machine may take to answer before the first byte.
+	DefaultHeaderTimeout = 20 * time.Second
+	credentialLifetime   = 90 * time.Second
+	maxErrorBody         = 4 << 10
+)
+
+var (
+	ErrInvalidConfiguration = errors.New("inbox dispatcher configuration is invalid")
+	// ErrMachineOffline: the machine is not online, not allowed to receive files, or not manageable by the actor.
+	ErrMachineOffline = errors.New("inbox machine is offline")
+	// ErrRouteUnavailable: the machine is online, but no runtime carrier route through an edge is attached to it, so
+	// nothing could be dialled (an environment without an edge node never has one). It is not offline.
+	ErrRouteUnavailable = errors.New("inbox machine has no active route")
+	// ErrMachineUnreachable: the machine did not answer, or answered something unusable.
+	ErrMachineUnreachable = errors.New("inbox machine is unreachable")
+	ErrFileNotFound       = errors.New("inbox file not found")
+	ErrFileTooLarge       = errors.New("inbox file is too large to hold")
+	// ErrCapabilityDisabled: the machine has turned file receiving off.
+	ErrCapabilityDisabled = errors.New("inbox capability is disabled on the machine")
+	// ErrCopying: the machine still copies the file; Hold asks again with the same request.
+	ErrCopying = errors.New("inbox machine is still copying the file")
+	// ErrNoRoom: the machine has no room to hold the file for an app.
+	ErrNoRoom = errors.New("inbox machine has no room to hold the file")
+)
+
+// Request names one file on one machine for one actor.
+type Request struct {
+	ActorID        string
+	MachineID      string
+	FileID         string
+	OperationID    string
+	RequestID      string
+	CorrelationID  string
+	IdempotencyKey string
+	// AppID and DeliveryID, for Hold: the app the file is held for and the delivery it collects it under.
+	AppID, DeliveryID string
+	// MaxBytes, for Hold: the largest file the machine may copy.
+	MaxBytes int64
+	// TeamID is the selected team workspace, empty for Personal.
+	TeamID sql.NullString
+}
+
+type Config struct {
+	DB            *db.DB
+	Signer        *mint.Provider
+	Issuer        string
+	Client        *http.Client
+	HeaderTimeout time.Duration
+	Now           func() time.Time
+	NewJTI        func() (string, error)
+}
+
+type Dispatcher struct {
+	db            *db.DB
+	signer        *mint.Provider
+	issuer        string
+	client        *http.Client
+	headerTimeout time.Duration
+	now           func() time.Time
+	newJTI        func() (string, error)
+	resolve       func(context.Context, Request) (route, error)
+	eligible      func(context.Context, Request) (route, error)
+}
+
+type route struct {
+	EnvironmentID string
+	OwnerID       string
+	BaseURL       string
+}
+
+func New(config Config) (*Dispatcher, error) {
+	if config.DB == nil || config.Signer == nil || strings.TrimSpace(config.Issuer) == "" {
+		return nil, ErrInvalidConfiguration
+	}
+	d := &Dispatcher{db: config.DB, signer: config.Signer, issuer: strings.TrimSpace(config.Issuer), headerTimeout: config.HeaderTimeout, now: config.Now, newJTI: config.NewJTI}
+	if d.headerTimeout <= 0 {
+		d.headerTimeout = DefaultHeaderTimeout
+	}
+	if d.now == nil {
+		d.now = func() time.Time { return time.Now().UTC() }
+	}
+	if d.newJTI == nil {
+		d.newJTI = func() (string, error) {
+			value, err := uuid.NewRandom()
+			return "token_" + value.String(), err
+		}
+	}
+	client := config.Client
+	if client == nil {
+		client = &http.Client{}
+	}
+	// A redirect would forward a one-shot credential to another host.
+	copied := *client
+	copied.CheckRedirect = func(*http.Request, []*http.Request) error { return errors.New("inbox dispatch redirect rejected") }
+	d.client = &copied
+	d.resolve, d.eligible = d.resolveRoute, d.eligibleMachine
+	return d, nil
+}
+
+// eligibleMachine returns the machine's owner and runtime environment when the actor may manage the
+// machine (its owner, or an owner or admin of its team), it is online, and it receives files.
+func (d *Dispatcher) eligibleMachine(ctx context.Context, request Request) (route, error) {
+	var found route
+	err := d.db.SQL().QueryRowContext(ctx, `SELECT m.user_id,m.environment_id FROM paperboat.user_machines m
+ WHERE m.id=$1 AND paperboat.machine_management_allowed($2,m.id) AND ($3::text IS NULL OR m.owner_team_id=$3)
+  AND m.state='online' AND m.seat_state='occupied' AND m.online AND m.revoked_at IS NULL AND m.deleted_at IS NULL AND m.disconnected_at IS NULL
+  AND m.configured_capabilities @> ARRAY['file_receive']::text[] AND m.observed_capabilities @> ARRAY['file_receive']::text[]`, request.MachineID, request.ActorID, request.TeamID).Scan(&found.OwnerID, &found.EnvironmentID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return route{}, ErrMachineOffline
+	}
+	return found, err
+}
+
+// resolveRoute adds the machine's runtime ingress to an eligible machine.
+func (d *Dispatcher) resolveRoute(ctx context.Context, request Request) (route, error) {
+	found, err := d.eligible(ctx, request)
+	if err != nil {
+		return route{}, err
+	}
+	helper, err := d.db.Queries().GetActiveHelperRouteForMachine(ctx, dbsqlc.GetActiveHelperRouteForMachineParams{MachineID: request.MachineID, AccountID: found.OwnerID})
+	if errors.Is(err, sql.ErrNoRows) {
+		// No active route: nothing was dialled. The machine passed the online check above, so it is not offline.
+		return route{}, ErrRouteUnavailable
+	}
+	if err != nil {
+		return route{}, err
+	}
+	found.BaseURL, err = runtimeattachment.IngressURL(ctx, d.db, found.EnvironmentID, helper.PublicHost)
+	if err != nil {
+		return route{}, errors.Join(ErrMachineUnreachable, err)
+	}
+	return found, nil
+}
+
+// Size asks the machine how large one Inbox file is, and learns nothing else about it.
+func (d *Dispatcher) Size(ctx context.Context, request Request) (int64, error) {
+	response, err := d.call(ctx, http.MethodHead, "inbox_size", "inbox:size", request)
+	if err != nil {
+		return 0, err
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return 0, statusError(response.StatusCode)
+	}
+	if response.ContentLength < 0 {
+		return 0, errors.Join(ErrMachineUnreachable, errors.New("inbox response has no size"))
+	}
+	return response.ContentLength, nil
+}
+
+// Hold has the machine keep a copy of one Inbox file for an app of the actor to collect, and returns its size. The bytes
+// stay on the machine: the app collects them from there. A copy that takes longer than a request is ErrCopying.
+func (d *Dispatcher) Hold(ctx context.Context, request Request) (int64, error) {
+	response, err := d.call(ctx, http.MethodPost, "inbox_hold", "inbox:hold", request)
+	if err != nil {
+		return 0, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return 0, statusError(response.StatusCode)
+	}
+	var held struct {
+		Size *int64 `json:"size"`
+	}
+	if err := json.NewDecoder(io.LimitReader(response.Body, maxErrorBody)).Decode(&held); err != nil || held.Size == nil || *held.Size < 0 {
+		return 0, errors.Join(ErrMachineUnreachable, errors.New("inbox hold answer is invalid"), err)
+	}
+	return *held.Size, nil
+}
+
+func statusError(status int) error {
+	switch status {
+	case http.StatusAccepted:
+		return ErrCopying
+	case http.StatusRequestEntityTooLarge:
+		return ErrFileTooLarge
+	case http.StatusInsufficientStorage:
+		return ErrNoRoom
+	case http.StatusNotFound:
+		return ErrFileNotFound
+	case http.StatusConflict:
+		return ErrCapabilityDisabled
+	default:
+		return errors.Join(ErrMachineUnreachable, fmt.Errorf("machine answered HTTP %d", status))
+	}
+}
+
+func (d *Dispatcher) call(ctx context.Context, method, class, scope string, request Request) (*http.Response, error) {
+	if d == nil || strings.TrimSpace(request.ActorID) == "" || strings.TrimSpace(request.MachineID) == "" || strings.TrimSpace(request.FileID) == "" || strings.TrimSpace(request.OperationID) == "" {
+		return nil, ErrInvalidConfiguration
+	}
+	found, err := d.resolve(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	endpoint, err := inboxEndpoint(found.BaseURL, request.FileID)
+	if err != nil {
+		return nil, errors.Join(ErrMachineUnreachable, err)
+	}
+	token, _, err := d.sign(found, class, scope, request)
+	if err != nil {
+		return nil, err
+	}
+	httpRequest, err := http.NewRequestWithContext(ctx, method, endpoint, nil)
+	if err != nil {
+		return nil, errors.Join(ErrMachineUnreachable, err)
+	}
+	httpRequest.Header.Set("Authorization", "Bearer "+token)
+	httpRequest.Header.Set("X-Paperboat-Operation-Id", request.OperationID)
+	httpRequest.Header.Set("Cache-Control", "no-store")
+	// The client's own transport dials the edge that serves the machine now. Answers are a few bytes, so one limit covers
+	// the whole exchange.
+	client := *d.client
+	client.Timeout = d.headerTimeout
+	response, err := client.Do(httpRequest)
+	if err != nil {
+		slog.WarnContext(ctx, "inbox request did not reach the machine", "class", class, "machine_id", request.MachineID, "error", err.Error())
+		return nil, errors.Join(ErrMachineUnreachable, err)
+	}
+	switch response.StatusCode {
+	case http.StatusOK, http.StatusAccepted, http.StatusNotFound, http.StatusConflict, http.StatusRequestEntityTooLarge, http.StatusInsufficientStorage:
+	default:
+		// The user sees "the machine did not answer"; the status tells an operator why. The start of
+		// the body names the refusing party (the daemon answers a JSON error code, the edge text).
+		head, _ := io.ReadAll(io.LimitReader(response.Body, 256))
+		slog.WarnContext(ctx, "inbox request refused by the machine", "class", class, "machine_id", request.MachineID, "status", response.StatusCode,
+			"refusal", strings.ToValidUTF8(strings.Join(strings.Fields(string(head)), " "), "?"), "server_header", response.Header.Get("Server"))
+	}
+	return response, nil
+}
+
+// sign mints the single-use credential for one Inbox operation on an eligible machine.
+func (d *Dispatcher) sign(found route, class, scope string, request Request) (string, time.Time, error) {
+	jti, err := d.newJTI()
+	if err != nil || jti == "" {
+		return "", time.Time{}, errors.Join(ErrMachineUnreachable, errors.New("credential could not be minted"))
+	}
+	now := d.now().UTC()
+	input := mint.CredentialInput{
+		Issuer: d.issuer, Audience: "paperboat-machine", Subject: request.ActorID, JTI: jti, IssuedAt: now, ExpiresAt: now.Add(credentialLifetime),
+		CredentialClass: class, Scopes: []string{scope}, EnvironmentID: found.EnvironmentID, AccountID: found.OwnerID, MachineID: request.MachineID,
+		UserID: request.ActorID, ActorID: request.ActorID, OperationID: request.OperationID, ResourceKind: mint.InboxResourceKind, ResourceID: request.FileID,
+		RequestID: request.RequestID, CorrelationID: request.CorrelationID,
+	}
+	if class == "inbox_delete" {
+		input.IdempotencyKey = request.IdempotencyKey
+	}
+	if class == "inbox_hold" {
+		input.SessionID, input.DeliveryClientID = request.DeliveryID, request.AppID
+		input.TransferMode, input.MaxBytes = mint.TransferModeAutomatic, request.MaxBytes
+	}
+	if class == "inbox_list" {
+		input.ResourceKind, input.ResourceID = mint.InboxListResourceKind, request.MachineID
+	}
+	token, err := admission.Sign(d.signer, input)
+	if err != nil {
+		return "", time.Time{}, errors.Join(ErrMachineUnreachable, errors.New("credential could not be signed"))
+	}
+	return token, input.ExpiresAt, nil
+}
+
+// MaxCredentials is how many files one Credentials call signs for: few enough for the client to use them all before
+// they expire (credentialLifetime).
+const MaxCredentials = 20
+
+// Credential is one Inbox operation a client carries to the machine itself.
+type Credential struct {
+	FileID      string    `json:"file_id,omitempty"`
+	OperationID string    `json:"operation_id"`
+	Token       string    `json:"token"`
+	ExpiresAt   time.Time `json:"expires_at"`
+}
+
+// Credentials signs, for a client that reaches the machine directly or relayed (the app), single-use credentials: one
+// for the listing ("list"), or one per file ("read", "delete", "send" to another machine). It needs no edge route, only an eligible machine.
+func (d *Dispatcher) Credentials(ctx context.Context, operation string, request Request, fileIDs []string) ([]Credential, error) {
+	if operation == "list" {
+		fileIDs = []string{""}
+	}
+	if d == nil || operation != "list" && operation != "read" && operation != "delete" && operation != "send" || len(fileIDs) == 0 || len(fileIDs) > MaxCredentials ||
+		strings.TrimSpace(request.ActorID) == "" || strings.TrimSpace(request.MachineID) == "" {
+		return nil, ErrInvalidConfiguration
+	}
+	for _, id := range fileIDs {
+		if operation != "list" && (len(id) != 16 || strings.Trim(id, "0123456789abcdef") != "") {
+			return nil, ErrInvalidConfiguration
+		}
+	}
+	found, err := d.eligible(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Credential, 0, len(fileIDs))
+	for _, id := range fileIDs {
+		one := request
+		one.FileID, one.OperationID = id, "inbox-"+uuid.NewString()
+		one.IdempotencyKey = one.OperationID
+		token, expires, err := d.sign(found, "inbox_"+operation, "inbox:"+operation, one)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, Credential{FileID: id, OperationID: one.OperationID, Token: token, ExpiresAt: expires})
+	}
+	return out, nil
+}
+
+// inboxEndpoint builds the machine's file URL from its ingress base: a bare host, never anything with credentials, a path or a query.
+func inboxEndpoint(base, fileID string) (string, error) {
+	parsed, err := url.Parse(strings.TrimRight(strings.TrimSpace(base), "/"))
+	if err != nil {
+		return "", err
+	}
+	if (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.RawPath != "" {
+		return "", errors.New("machine route is invalid")
+	}
+	if parsed.Path != "" && parsed.Path != "/" {
+		return "", errors.New("machine route is invalid")
+	}
+	if fileID == "" || strings.ContainsAny(fileID, "/?#% \t\r\n") {
+		return "", errors.New("file id is invalid")
+	}
+	parsed.Path = strings.TrimRight(parsed.Path, "/") + "/v1/inbox-files/" + fileID
+	parsed.RawPath = ""
+	return parsed.String(), nil
+}

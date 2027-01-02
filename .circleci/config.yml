@@ -1,0 +1,59 @@
+# The Linux tests. This first step looks at what changed and continues into continue.yml, which lists the jobs.
+# The steps of a job are in tools/ci/job.sh; macOS and Windows run on GitHub (.github/workflows/test.yml).
+version: 2.1
+setup: true
+
+orbs:
+  continuation: circleci/continuation@1.0.0
+
+parameters:
+  job:
+    type: string
+    default: "" # one job of tools/ci/job.sh, started by hand; "" = the full `test` workflow
+  options:
+    type: string
+    default: "" # its settings, e.g. RUN='^TestX$' PACKAGES='./a ./b' (tools/ci/options.py)
+
+jobs:
+  setup:
+    docker:
+      - image: cimg/base:stable
+    resource_class: small
+    steps:
+      - checkout
+      - restore_cache:
+          keys:
+            - last-pipeline-<< pipeline.git.branch >>-
+            - last-pipeline-main-
+      - run:
+          name: what changed since the previous pipeline
+          environment:
+            JOB: << pipeline.parameters.job >>
+          command: |
+            skip=false keys=
+            [ -n "$JOB" ] || skip=$(python3 tools/ci/changes.py circle ~/.ci-last-head) || skip=false
+            # Without these keys (tools/ci/reuse.py) no earlier result is reused and every job runs.
+            [ -n "$JOB" ] || [ "$skip" = true ] || keys=$(python3 tools/ci/reuse.py plan --sha "$(git rev-parse HEAD)") || keys=
+            printf '{"skip_code": %s, "reuse_keys": "%s"}' "$skip" "$keys" | tee /tmp/continue.json
+            git rev-parse HEAD > ~/.ci-last-head
+      - continuation/continue:
+          configuration_path: .circleci/continue.yml
+          parameters: /tmp/continue.json
+      - when:
+          condition:
+            equal: ["", << pipeline.parameters.job >>]
+          steps:
+            - save_cache:
+                key: last-pipeline-<< pipeline.git.branch >>-{{ .Revision }}-{{ epoch }}
+                paths:
+                  - ~/.ci-last-head
+
+workflows:
+  setup:
+    when:
+      or:
+        - matches: {pattern: "^(main|batch/.*|ci/.*|gh-readonly-queue/.*)$", value: << pipeline.git.branch >>}
+        - not:
+            equal: ["", << pipeline.parameters.job >>]
+    jobs:
+      - setup

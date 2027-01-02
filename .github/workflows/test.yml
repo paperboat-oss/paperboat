@@ -1,0 +1,519 @@
+name: Test
+
+# The Linux tests run here too (job `linux`) unless the repository variable LINUX_TESTS is `circleci` (tools/README.md), and every night; what is said of CircleCI
+# below holds only then.
+# macOS and Windows: build and test shared and cli on GitHub-hosted runners. Every Linux test runs on CircleCI (.circleci/config.yml); both call
+# the same steps, tools/ci/job.sh. The `CI` job at the end is the one check that says whether everything passed on a commit: these two jobs
+# and every CircleCI job (it waits for CircleCI's commit statuses, bounded by a timeout). Runs on every push to main, to a batch/** branch and to a ci/** branch
+# and on dispatch.
+# A push that changes only paths no test builds or runs (tools/ci/changes.py: marketing/) skips the platform jobs, and `CI`
+# takes the verdict of the earlier run that tested the same code, plus CircleCI's `policy` and `gate` of this commit.
+# Result reuse (tools/ci/reuse.py): a group of jobs below whose inputs were green on an earlier commit is not run (`changes` says which);
+# `CI` accepts that skip, and records every group that is fully green on this commit (CircleCI jobs included) for the commits after it.
+
+on:
+  push:
+    branches: [main, 'batch/**', 'ci/**']
+  merge_group: # the whole set before a pull request lands
+  workflow_call: # nightly.yml: the same jobs on an unchanged main, without reuse and without the verdict of the commit
+    inputs:
+      nightly:
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: 'cli packages to test (default all), for example ./internal/hostruntime/hostdproto'
+        default: ''
+      run:
+        description: 'go test -run pattern (empty = all tests)'
+        default: ''
+      count:
+        description: 'go test -count: repeat each test (flake check)'
+        default: '1'
+      norace:
+        description: 'Run without the race detector (timing measurements are skipped under it)'
+        type: boolean
+        default: false
+      winrace:
+        description: 'Also run Windows with the race detector (adds about 12 min; session TestRunPrefersAReadyRemoteExitOverCancellation hangs under it until fixed)'
+        type: boolean
+        default: false
+      native:
+        description: 'Also run the Windows OpenSSH native qualification (installs OpenSSH machine-wide; fine on a hosted runner)'
+        type: boolean
+        default: false
+      shared:
+        description: 'Also run the shared module and go build and go vet (false for a package shard)'
+        type: boolean
+        default: true
+      shard:
+        description: 'Label of a package shard, shown in the run title'
+        default: ''
+      job:
+        description: 'Only this job of tools/ci/job.sh, on Linux; platform = every macOS and Windows job'
+        default: ''
+      options:
+        description: "Its settings, for example RUN='^TestX$' PACKAGES='./a ./b' (tools/ci/options.py)"
+        default: ''
+
+# A package shard is named by its label.
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.shard != '' && format('Test {0}', inputs.shard) || '' }}
+
+permissions:
+  contents: read
+
+concurrency:
+  # A group per run, so no push or dispatch preempts another (a shared group per ref replaces queued main
+  # runs before they start). A batch/** branch is the exception: only its newest push matters.
+  group: ${{ github.workflow }}-${{ startsWith(github.ref, 'refs/heads/batch/') && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: changed paths
+    runs-on: ${{ vars.RUNNER_LINUX || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      skip: ${{ steps.changes.outputs.skip }}
+      anchor: ${{ steps.changes.outputs.anchor }}
+      linux: ${{ steps.reuse.outputs.linux }}
+      run_linux: ${{ steps.reuse.outputs.run_linux }}
+      circleci: ${{ vars.LINUX_TESTS == 'circleci' }} # read once: the variable may change before `CI` runs
+      run_skip_audit: ${{ steps.reuse.outputs.run_skip_audit }}
+      platform: ${{ steps.reuse.outputs.platform }}
+      package: ${{ steps.reuse.outputs.package }}
+      run_platform: ${{ steps.reuse.outputs.run_platform }}
+      run_s4u: ${{ steps.reuse.outputs.run_s4u }}
+      run_macos_root: ${{ steps.reuse.outputs.run_macos_root }}
+      run_package: ${{ steps.reuse.outputs.run_package }}
+      run_app: ${{ steps.reuse.outputs.run_app }}
+      reused: ${{ steps.reuse.outputs.reused }}
+      keys: ${{ steps.reuse.outputs.keys }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 200
+      - id: changes
+        if: ${{ !inputs.nightly && github.event_name == 'push' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: python3 tools/ci/changes.py github --repo "$GITHUB_REPOSITORY" --sha "$SHA" >> "$GITHUB_OUTPUT"
+      # Which job groups run: the matrices of the jobs below. A dispatched run (narrowed, by hand) reuses nothing.
+      - id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          SKIP: ${{ steps.changes.outputs.skip }}
+          INPUTS_JSON: ${{ toJSON(inputs) }}
+          LINUX: ${{ (inputs.nightly || vars.LINUX_TESTS != 'circleci') && '--linux' || '' }}
+          JOB: ${{ inputs.job }}
+          PACKAGES: ${{ inputs.packages }}
+          DISPATCH: ${{ (inputs.nightly || github.event_name == 'workflow_dispatch') && '--dispatch' || '' }}
+          SHARED: ${{ !inputs.nightly && github.event_name == 'workflow_dispatch' && format('{0}', inputs.shared) || 'true' }}
+          # A push and a dispatch of the whole suite are a commit's verdict (the CI job records their green groups): they need the keys.
+          NO_KEYS: ${{ !inputs.nightly && github.event_name == 'workflow_dispatch' && (inputs.job != '' || inputs.packages != '' || inputs.run != '' || inputs.count != '1' || inputs.norace || !inputs.shared) && '--no-keys' || '' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 tools/ci/reuse.py github --repo "$GITHUB_REPOSITORY" --sha "$SHA" --shared "$SHARED" --skip "$SKIP" --job "$JOB" --packages "$PACKAGES" $LINUX $DISPATCH $NO_KEYS | tee -a "$GITHUB_OUTPUT"
+
+  # Every Linux job, the longest first (LINUX_JOBS in tools/ci/reuse.py).
+  linux:
+    name: ${{ matrix.name }}
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.run_linux == 'true' }}
+    runs-on: ${{ vars.RUNNER_LINUX || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.changes.outputs.linux) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # as on CircleCI: some jobs read other commits
+      - name: tools/ci/job.sh ${{ matrix.job }}
+        env:
+          JOB: ${{ matrix.job }}
+          JOB_NAME: ${{ matrix.name }}
+          LINT_ONLY: ${{ matrix.lint }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ matrix.shards }}
+          E2E_TEST: ${{ matrix.test }}
+          OPTIONS: ${{ inputs.job != '' && inputs.options || '' }} # without a job the run is a whole one
+          PYTHONUNBUFFERED: '1' # Python's lines in order with the subprocesses'
+        run: tools/ci/options.py tools/ci/job.sh "$JOB"
+      - name: Size of the Go caches, and the free disk
+        if: ${{ !cancelled() }}
+        run: du -sh ~/.cache/go-build ~/go/pkg/mod 2>/dev/null || true; df -h
+      # Every go test event, for the skip audit and for comparing runs.
+      - name: Test events
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: gotest-events-${{ matrix.name }}
+          path: gotest-events
+          if-no-files-found: ignore
+      - name: Pictures and logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ci-output-${{ matrix.name }}
+          path: /tmp/ci-output
+          if-no-files-found: ignore
+      - name: Flaky tests
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: flaky-${{ matrix.name }}
+          path: ${{ runner.temp }}/flaky
+          if-no-files-found: ignore
+
+  # Fails when a Go test skipped in every Linux job.
+  skip-audit:
+    name: skip-audit
+    needs: [changes, linux]
+    if: ${{ !cancelled() && needs.changes.outputs.run_skip_audit == 'true' && (needs.linux.result == 'success' || needs.linux.result == 'skipped') }}
+    runs-on: ${{ vars.RUNNER_LINUX || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: gotest-events-*
+          path: gotest-events
+          merge-multiple: true
+      - run: tools/ci/job.sh skip-audit
+
+  # Build and test shared and cli on macOS, Windows and Windows ARM (Windows through tools/ci/windows-test.sh, without the race detector unless winrace is set; never on ARM, which Go's race detector does not support).
+  platform:
+    name: ${{ matrix.name }}
+    needs: changes
+    # `changes` failing runs nothing here and fails `CI` (the plan is missing); only a clear "skip" or a reused result skips.
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' && needs.changes.outputs.run_platform == 'true' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      # os x module (macOS, Windows, Windows ARM x shared, cli in two halves: PLATFORM in tools/ci/reuse.py) without the modules whose result is reused. A package shard (shared=false)
+      # tests cli only: every shard would otherwise repeat the shared module on the scarce macOS runners.
+      matrix: ${{ fromJSON(needs.changes.outputs.platform) }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ matrix.module }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: .go-version
+          cache: true
+          cache-dependency-path: |
+            cli/go.sum
+            shared/go.sum
+            go.work.sum
+      - name: tools/ci/job.sh platform
+        shell: bash
+        working-directory: .
+        env:
+          MODULE: ${{ matrix.module }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ matrix.shards }}
+          # A package list given by hand names cli packages.
+          PACKAGES: ${{ (matrix.module == 'cli' && inputs.packages) || './...' }}
+          # A package shard leaves go build and go vet to shard 1.
+          SHARED_STEPS: ${{ matrix.shard != '2' && (inputs.nightly || github.event_name != 'workflow_dispatch' || inputs.shared) }}
+          # A narrowed run is -v, so its log shows each test that ran (--- PASS).
+          RUN: ${{ inputs.run }}
+          COUNT: ${{ inputs.count || '1' }}
+          NATIVE: ${{ inputs.native && '1' || '' }}
+          # The race detector has no windows/arm64 support: windows-11-arm never races.
+          RACE: ${{ !inputs.norace && (matrix.os == 'xcode-27' || (matrix.os == 'windows-latest' && inputs.winrace)) && '-race' || '' }}
+        run: tools/ci/job.sh platform
+      # Every test's result, readable without the log (go test -json lines). Not named gotest-events-*: the skip audit reads those
+      # from the Linux go jobs only.
+      - name: Test events
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: platform-events-${{ matrix.module }}-${{ matrix.os == 'xcode-27' && 'macos' || matrix.os == 'windows-11-arm' && 'windows-arm64' || 'windows' }}${{ matrix.shard && format('-{0}', matrix.shard) }}
+          path: ${{ runner.temp }}/gotest-events
+      # Tests that failed and passed on retry; the CI job opens an issue for each (tools/ci/flaky_issues.py).
+      - name: Flaky tests
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: flaky-${{ matrix.module }}-${{ matrix.os == 'xcode-27' && 'macos' || matrix.os == 'windows-11-arm' && 'windows-arm64' || 'windows' }}${{ matrix.shard && format('-{0}', matrix.shard) }}
+          path: ${{ runner.temp }}/flaky
+          if-no-files-found: ignore
+
+  # Paperboat on Windows while nobody is signed in: as LocalSystem, the service launch path finds no session for the owner, gets an S4U token for
+  # exactly that SID and starts a child as that user (s4u_launch_windows_test.go, tag paperboat_native_e2e). It needs a throwaway local user,
+  # so it has its own job; the script fails the job when the test skips or its report is wrong.
+  s4u:
+    name: Windows logged-out S4U
+    needs: changes
+    # Not a package shard (shared=false, which tests cli packages only) and not a reused result: the plan says.
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' && needs.changes.outputs.run_s4u == 'true' }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: .go-version
+          cache: true
+          cache-dependency-path: |
+            cli/go.sum
+            shared/go.sum
+            go.work.sum
+      - name: S4U qualification
+        shell: pwsh
+        run: ./cli/tools/windows-s4u-qualification.ps1
+      - name: Remove the throwaway user, its profile and the service
+        if: ${{ always() }}
+        shell: pwsh
+        run: ./cli/tools/windows-s4u-qualification.ps1 -Cleanup
+
+  # The cli tests that skip unless they run as root, under sudo on macOS (Linux runs them in cli_extras). Its own job, parallel to the
+  # platform jobs: the sharded macOS runs hand each shard a package list, so the root run belongs to none of them.
+  macos-root:
+    name: cli root on macOS
+    needs: changes
+    # Not a package shard (shared=false, which tests cli packages only) and not a reused result: the plan says.
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' && needs.changes.outputs.run_macos_root == 'true' }}
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: .go-version
+          cache: true
+          cache-dependency-path: |
+            cli/go.sum
+            shared/go.sum
+            go.work.sum
+      - name: tools/ci/job.sh macos-root
+        env:
+          RUN: ${{ inputs.run }}
+        run: tools/ci/job.sh macos-root
+      - name: Test events
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: platform-events-cli-macos-root
+          path: ${{ runner.temp }}/gotest-events
+      - name: Flaky tests
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: flaky-cli-macos-root
+          path: ${{ runner.temp }}/flaky
+          if-no-files-found: ignore
+
+  # What release.yml builds at a tag, built on every commit with placeholder endpoints and a DSN of the right shape (nothing is published or
+  # signed): each package is built and started on its own OS, the Windows ones on a clean, elevated runner. The same scripts release.yml runs,
+  # so a package that cannot be built or started fails the commit, not the release.
+  package:
+    name: package ${{ matrix.target }}
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' && needs.changes.outputs.run_package == 'true' }}
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.changes.outputs.package) }}
+    env:
+      RELEASE_VERSION: 2000.01.01.0
+      SENTRY_DSN: https://ci0000@sentry.example.test/1
+      DEFAULT_SERVER_URL: https://api.example.test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: .go-version
+          cache: true
+          cache-dependency-path: cli/go.sum
+      # Only the download is retried: a build or smoke failure below fails at once.
+      - name: Download the Go modules
+        shell: bash
+        working-directory: cli
+        run: |
+          for attempt in 1 2 3; do
+            go mod download && exit 0
+            echo "go mod download failed (attempt $attempt of 3)" >&2
+            [ "$attempt" = 3 ] || sleep $((attempt * 15))
+          done
+          exit 1
+      - name: Build and smoke test the package
+        if: ${{ runner.os != 'Windows' }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cli/tools/package-smoke.sh "${TARGET%-*}" "${TARGET#*-}" "dist/pb-$TARGET" "$RELEASE_VERSION" "$DEFAULT_SERVER_URL" "$DEFAULT_SERVER_URL"
+      - name: Build and smoke test the package
+        if: ${{ runner.os == 'Windows' }}
+        shell: powershell
+        env:
+          TARGET: ${{ matrix.target }}
+        run: ./cli/tools/package-smoke.ps1 -Arch ($env:TARGET.Split('-')[1]) -Version $env:RELEASE_VERSION -ServerUrl $env:DEFAULT_SERVER_URL
+
+  # The Android app: its APK, Dart and Kotlin tests, the terminal library's tests and go vet of its Go core (cli/appcore). Linux on GitHub, since
+  # CircleCI has no Android toolchain. Every step runs even after one failed.
+  app:
+    name: Android app
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' && needs.changes.outputs.run_app == 'true' }}
+    runs-on: ${{ vars.RUNNER_LINUX || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/android-apk
+        with:
+          server-url: https://api.example.test # nothing is published
+      - name: Terminal library tests
+        if: ${{ !cancelled() }}
+        run: app/tools/test-terminal-resize.sh
+      - name: Format, analyze and unit tests
+        if: ${{ !cancelled() }}
+        working-directory: app
+        run: |
+          status=0
+          dart format --output=none --set-exit-if-changed lib test integration_test test_driver || status=1
+          flutter analyze || status=1
+          flutter test -x render || status=1
+          exit "$status"
+      - name: Kotlin tests
+        if: ${{ !cancelled() }}
+        working-directory: app/android # gradlew is written by the APK build. Retried: Maven Central answers 429 on shared runners.
+        run: |
+          for attempt in 1 2 3; do
+            ./gradlew :app:testDebugUnitTest --no-daemon && exit 0
+            sleep 60
+          done
+          exit 1
+      - name: Go core vet for Android
+        if: ${{ !cancelled() }}
+        working-directory: cli
+        run: |
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go vet ./appcore/ # its tests and its vet for Linux: cli's jobs
+
+  # The one check for a commit: the jobs above and every CircleCI job. A narrowed dispatch is not a commit's
+  # verdict, so only pushes and whole-suite dispatches (no packages, no -run, count 1, race detector, shared)
+  # wait. Reuse is recorded here, so a whole-suite dispatch of a ci/ commit leaves its green groups for later commits.
+  ci:
+    name: CI
+    needs: [changes, linux, skip-audit, platform, s4u, macos-root, package, app]
+    if: ${{ always() && !inputs.nightly && (github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'workflow_dispatch' && inputs.job == '' && inputs.packages == '' && inputs.run == '' && inputs.count == '1' && !inputs.norace && inputs.shared)) }}
+    runs-on: ${{ vars.RUNNER_LINUX || 'ubuntu-24.04' }}
+    timeout-minutes: 150 # CircleCI's jobs (140)
+    permissions:
+      contents: write # the refs of the green groups (tools/ci/reuse.py record); nothing else is written
+      statuses: read
+      checks: read
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: every job passed, here and on CircleCI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANGES: ${{ needs.changes.result }}
+          LINUX: ${{ needs.linux.result }}
+          SKIP_AUDIT: ${{ needs.skip-audit.result }}
+          RUN_LINUX: ${{ needs.changes.outputs.run_linux }}
+          RUN_SKIP_AUDIT: ${{ needs.changes.outputs.run_skip_audit }}
+          CIRCLECI: ${{ needs.changes.outputs.circleci == 'false' && '--no-circleci' || '' }}
+          PLATFORM: ${{ needs.platform.result }}
+          S4U: ${{ needs.s4u.result }}
+          MACOS_ROOT: ${{ needs.macos-root.result }}
+          PACKAGE: ${{ needs.package.result }}
+          APP: ${{ needs.app.result }}
+          RUN_PLATFORM: ${{ needs.changes.outputs.run_platform }}
+          RUN_S4U: ${{ needs.changes.outputs.run_s4u }}
+          RUN_MACOS_ROOT: ${{ needs.changes.outputs.run_macos_root }}
+          RUN_PACKAGE: ${{ needs.changes.outputs.run_package }}
+          RUN_APP: ${{ needs.changes.outputs.run_app }}
+          REUSED: ${{ needs.changes.outputs.reused }}
+          SHA: ${{ github.sha }}
+          SKIP: ${{ needs.changes.outputs.skip }}
+          ANCHOR: ${{ needs.changes.outputs.anchor }}
+        run: |
+          expect() { # NAME RESULT RAN
+            if [ "$3" = true ]; then [ "$2" = success ] || { echo "$1: $2" >&2; exit 1; }
+            elif [ "$3" = false ]; then [ "$2" = skipped ] || { echo "$1: reused, but its job is $2" >&2; exit 1; }
+            else echo "$1: no plan (changes outputs are empty)" >&2; exit 1; fi
+          }
+          inherit=()
+          expect "Linux" "$LINUX" "$RUN_LINUX"
+          expect "skip audit" "$SKIP_AUDIT" "$RUN_SKIP_AUDIT"
+          if [ "$SKIP" = true ]; then
+            echo "no code changed since $ANCHOR: its run is this commit's platform and Linux verdict"
+            inherit=(--inherit "$ANCHOR")
+          else
+            [ "$CHANGES" = success ] || { echo "changed paths and reuse plan: $CHANGES" >&2; exit 1; }
+            # A group that ran must have passed; one that did not run must have been reused (its job is skipped), never failed or cancelled.
+            [ -z "$REUSED" ] || echo "reused green results of the same inputs (tools/ci/reuse.py): $REUSED"
+            expect "macOS or Windows" "$PLATFORM" "$RUN_PLATFORM"
+            expect "Windows logged-out S4U" "$S4U" "$RUN_S4U"
+            expect "cli root on macOS" "$MACOS_ROOT" "$RUN_MACOS_ROOT"
+            expect "release packages" "$PACKAGE" "$RUN_PACKAGE"
+            expect "Android app" "$APP" "$RUN_APP"
+          fi
+          # CircleCI jobs can sit queued 30+ min before the first status appears, so wait up to an hour for the pipeline to start
+          python3 tools/ci/gate.py --repo "$GITHUB_REPOSITORY" --sha "$SHA" --timeout 8400 --start-wait 3600 $CIRCLECI "${inherit[@]}"
+      # The groups fully green on this commit, for the commits after it to reuse. Records what is green even when the check above failed.
+      - name: record the green job groups
+        if: ${{ always() }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          REUSE_KEYS: ${{ needs.changes.outputs.keys }} # the keys the jobs looked up, made once by `changes`; none = nothing is recorded
+        run: python3 tools/ci/reuse.py record --repo "$GITHUB_REPOSITORY" --sha "$SHA" --run-id "$GITHUB_RUN_ID"
+      # Every test that failed and passed on retry (macOS, Windows and the CircleCI jobs) gets an issue, in the merge queue and on main,
+      # and the alert relay sends it. Never fails the gate: it only reports.
+      - name: flaky tests
+        if: ${{ always() && (github.ref == 'refs/heads/main' || github.event_name == 'merge_group') }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --pattern 'flaky-*' --dir flaky-platform || true
+          python3 tools/ci/flaky_issues.py --repo "$GITHUB_REPOSITORY" --sha "$SHA" --dir flaky-platform
+
+  notify-main-red:
+    # When a job fails on main, open "main is red: <workflow>" (or comment on it
+    # if it is already open). When the workflow passes on main, close it.
+    # Pull requests and cancelled runs are skipped.
+    if: ${{ !cancelled() && !inputs.nightly && github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+    needs:
+      - linux
+      - skip-audit
+      - platform
+      - s4u
+      - macos-root
+      - package
+      - app
+      - ci
+    runs-on: ${{ vars.RUNNER_LINUX || 'ubuntu-24.04' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read # the checkout of the action
+      issues: write
+    concurrency:
+      group: notify-main-red-${{ github.workflow }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/actions
+      - uses: ./.github/actions/notify-main-red
+        with:
+          needs: ${{ toJSON(needs) }}

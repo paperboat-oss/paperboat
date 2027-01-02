@@ -1,0 +1,1248 @@
+package edgehttp
+
+import (
+	"context"
+	"errors"
+	"log"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	sharedtelemetry "github.com/paperboat-oss/paperboat/shared/telemetry"
+
+	"github.com/google/uuid"
+	"github.com/paperboat-oss/paperboat/edge/internal/admission"
+	"github.com/paperboat-oss/paperboat/edge/internal/control"
+	"github.com/paperboat-oss/paperboat/edge/internal/datacarrier"
+	"github.com/paperboat-oss/paperboat/edge/internal/route"
+	edgetelemetry "github.com/paperboat-oss/paperboat/edge/internal/telemetry"
+	"github.com/paperboat-oss/paperboat/shared/addrlimit"
+	"github.com/paperboat-oss/paperboat/shared/connectorprotocol"
+	"github.com/paperboat-oss/paperboat/shared/httpaccess"
+	"github.com/paperboat-oss/paperboat/shared/nodemesh"
+	"github.com/paperboat-oss/paperboat/shared/tunnelrouterules"
+	"github.com/realclientip/realclientip-go"
+	"golang.org/x/net/http/httpguts"
+)
+
+// RouteMatcher is the live edge route boundary. Implementations must return
+// a generation-fenced match and a lease that remains valid for the request's
+// lifetime.
+type RouteMatcher interface {
+	Match(string, string) (route.RouteMatch, error)
+	Acquire(context.Context, string, string) (*route.StreamLease, route.RouteMatch, error)
+}
+
+type Config struct {
+	// OnFailure observes final proxy failures; the caller owns hosted exception policy.
+	OnFailure       func(context.Context, error)
+	SelfHosted      bool
+	BrowserAccess   *BrowserAccess
+	BrowserTerminal interface {
+		Admit(context.Context, string, string, string) (control.BrowserTerminalAdmission, error)
+	}
+	BrowserTerminalHub *BrowserTerminalHub
+	// Throttles holds the browser terminals' per-workspace cap and the allowance's bucket for their file transfers (the registry's; nil
+	// paces nothing). RuntimeUsage counts the file transfers (nil counts nothing).
+	Throttles               *Throttles
+	RuntimeUsage            IngressUsage
+	InspectorAccess         *InspectorEdgeAccess
+	TunnelBaseDomain        string
+	RuntimeCarrierTransport http.RoundTripper
+	RuntimeBaseDomain       string
+	TrustedProxies          []*net.IPNet
+	MaxHeaderBytes          int64
+	// MaxRequestBytes is the largest request body the server lets through this edge (DataCarrierRouteRegistry.MaxRequestBytes); 0 is no limit.
+	MaxRequestBytes          func() int64
+	BodyIdleTimeout          time.Duration // cut an upload after this long without body bytes; zero never
+	Routes                   RouteMatcher
+	PrivateAccessConnections *PrivateAccessConnectionRegistry
+	RequestID                func() string
+	Readiness                interface {
+		RouteState(string) (string, string, string, bool)
+	}
+	// TunnelOffline, when set, reports a tunnel host whose machine is offline, asleep or stopped serving it (the server's
+	// offline list): with or without its lingering route it gets the "machine offline" page (503), never a 404.
+	TunnelOffline func(host string) bool
+	// ServerWithheld, when set, reports a host whose route the server withheld for its own failure: with or without
+	// a carrier its requests get 503 control_unavailable with a support reference, never a 404.
+	ServerWithheld func(host string) bool
+	// RouteUnavailable, when set, reports a host whose route is known but failed its probe: it gets the
+	// "could not reach the app" page (502) instead of a 404.
+	RouteUnavailable func(host string) bool
+	// RouteGrace, when set, is how long a request for an unknown host waits for its route before the
+	// 404. It is non-zero only just after an install handover took over accepting: hosts re-attach
+	// their carriers to the replacement after that, and a request in that gap has no route yet.
+	RouteGrace   func() time.Duration
+	HelperAccess interface {
+		VerifyHelperAccess(context.Context, string) (admission.Claims, error)
+	}
+	Revocations interface {
+		Revoked(context.Context, admission.Claims) (bool, error)
+	}
+	RevocationCheckInterval time.Duration
+	// AddressAllowed, when set, applies the owner's IP allow/deny lists for a host to the client address.
+	AddressAllowed func(host, address string) bool
+	// RouteListed reports a public route whose owner saved a list of people (any plan): every request needs one of them
+	// signed in, or an access key. An empty routeID asks for any route of the host.
+	RouteListed func(host, routeID string) bool
+	// NavigationGated reports a public host on the Free plan: every request needs a sign-in through BrowserAccess, or an
+	// access key.
+	NavigationGated func(host string) bool
+}
+
+type routeMatchContextKey struct{}
+
+// tunnelOfflineContextKey marks a request for a tunnel the server lists as stopped serving (Config.TunnelOffline),
+// so the proxy's error handler answers its failed forward with the "machine offline" page.
+type tunnelOfflineContextKey struct{}
+
+// RouteMatchFromContext returns the generation-fenced match selected by the
+// edge policy, if this request passed through a configured route matcher.
+func RouteMatchFromContext(ctx context.Context) (route.RouteMatch, bool) {
+	if ctx == nil {
+		return route.RouteMatch{}, false
+	}
+	match, ok := ctx.Value(routeMatchContextKey{}).(route.RouteMatch)
+	return match, ok
+}
+
+type Policy struct {
+	config         Config
+	next           http.Handler
+	clientStrategy realclientip.Strategy
+	// routeHolds bounds the requests held for their route during the takeover grace (holdForRoute).
+	routeHolds *holdSet
+	// addresses is the edge-wide per-client-address limit (ip_limits.go).
+	addresses *addrlimit.Limiter
+}
+
+// routeHoldMax and routeHoldPerName bound the HTTP-layer holds: 256 requests at once, 64 per host. A request got
+// here past TLS, so its name is already authorized; the bound is about volume, not names.
+const (
+	routeHoldMax     = 256
+	routeHoldPerName = 64
+)
+
+func New(config Config, next http.Handler) (*Policy, error) {
+	if next == nil || (!config.SelfHosted || config.BrowserAccess != nil) && (config.TunnelBaseDomain == "" || config.RuntimeBaseDomain == "") || config.MaxHeaderBytes < 1024 {
+		return nil, http.ErrNotSupported
+	}
+	if config.BrowserAccess != nil && config.BrowserAccess.NavigationGated == nil && config.NavigationGated != nil {
+		// Its refusals name the Free plan, which is not why a listed link asks for a sign-in.
+		config.BrowserAccess.NavigationGated = func(host string) bool {
+			return config.NavigationGated(host) && (config.RouteListed == nil || !config.RouteListed(host, ""))
+		}
+	}
+	trusted := make([]net.IPNet, 0, len(config.TrustedProxies))
+	for _, network := range config.TrustedProxies {
+		if network == nil {
+			return nil, http.ErrNotSupported
+		}
+		trusted = append(trusted, *network)
+	}
+	strategy, err := realclientip.NewRightmostTrustedRangeStrategy("X-Forwarded-For", trusted)
+	if err != nil {
+		return nil, err
+	}
+	return &Policy{config: config, next: next, clientStrategy: strategy, routeHolds: newHoldSet(routeHoldMax, routeHoldPerName, 0), addresses: addrlimit.New(addressRequestRate, addressUpgradeRate, addrlimit.Streams)}, nil
+}
+
+// NewGatewayWithTransports installs the route-kind-specific forwarding
+// boundaries. Tunnel routes use canonicalTransport and retained helper routes
+// the private legacy upstream. A matched tunnel route is never silently sent
+// to the legacy upstream when its transport is absent.
+func NewGatewayWithTransports(config Config, privateUpstream string, canonicalTransport http.RoundTripper) (*Policy, error) {
+	target, err := url.Parse("http://" + privateUpstream)
+	if err != nil {
+		return nil, err
+	}
+	legacy := httputil.NewSingleHostReverseProxy(target)
+	legacy.FlushInterval = -1
+	configureProxyDiagnostics(legacy, config.OnFailure)
+	legacy.ModifyResponse = func(response *http.Response) error {
+		if response.Request != nil {
+			// From here the answer is the upstream's own: its 5xx is logged but is not an edge failure to report.
+			httpaccess.MarkUpstream(response.Request.Context())
+		}
+		stripBrowserResponseCredentials(response.Header)
+		if response.Request != nil {
+			if app, ok := response.Request.Context().Value(appRouteKey{}).(appRoute); ok {
+				appResponseHeaders(response.Header, app.gated, app.temporary)
+				if requestAccessKeys(response.Request.Context()).inLink { // a stylesheet or document it opened names no key
+					response.Header.Set("Referrer-Policy", "no-referrer")
+				}
+				return nil
+			}
+		}
+		response.Header.Del("X-Robots-Tag") // the edge set it on the writer before proxying
+		return nil
+	}
+	// originResponse guards the routes whose origin is the user's app: a self-redirect becomes the
+	// loop page instead of reaching the browser.
+	originResponse := func(response *http.Response) error {
+		request := response.Request
+		if request != nil && connectorprotocol.IsSelfRedirect(request.Method, request.Header.Get("X-Forwarded-Host"), request.URL.RequestURI(), response) {
+			return errOriginRedirectLoop
+		}
+		if code := response.Header.Get(connectorprotocol.OriginFailureHeader); code != "" {
+			return originFailure(code)
+		}
+		if request != nil {
+			dropPreflightBody(request, response)
+			// the route's response-header rules; the edge's own headers are set after, in ModifyResponse
+			if match, ok := RouteMatchFromContext(request.Context()); ok && match.Rule.RewriteRules != nil && match.Rule.Kind == route.TunnelHTTPSWSS {
+				tunnelrouterules.ApplyHeaders(response.Header, match.Rule.RewriteRules.ResponseHeaders)
+			}
+		}
+		return legacy.ModifyResponse(response)
+	}
+	var canonical http.Handler
+	if canonicalTransport != nil {
+		proxy := &httputil.ReverseProxy{
+			Transport:      canonicalTransport,
+			FlushInterval:  -1,
+			Rewrite:        rewriteToCarrier,
+			ModifyResponse: originResponse,
+		}
+		configureProxyDiagnostics(proxy, config.OnFailure)
+		canonical = proxy
+	}
+	var legacyHandler http.Handler = legacy
+	if privateUpstream == "" {
+		legacyHandler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { writeErrorPage(w, http.StatusNotFound, "") })
+	}
+	var next http.Handler = legacyHandler
+	if canonicalTransport != nil || config.RuntimeCarrierTransport != nil {
+		var runtimeHandler http.Handler
+		if config.RuntimeCarrierTransport != nil {
+			proxy := &httputil.ReverseProxy{Transport: config.RuntimeCarrierTransport, FlushInterval: -1, Rewrite: rewriteToCarrier, ModifyResponse: func(response *http.Response) error {
+				if response.Request != nil && response.Request.URL.Path == "/v1/browser-terminal" {
+					edgetelemetry.Log(response.Request.Context(), sharedtelemetry.SeverityInfo, "browser_terminal_host_response", sharedtelemetry.OutcomeSuccess, "status", response.StatusCode)
+				}
+				return legacy.ModifyResponse(response)
+			}}
+			configureProxyDiagnostics(proxy, config.OnFailure)
+			runtimeHandler = proxy
+		}
+		next = http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			if match, ok := RouteMatchFromContext(request.Context()); ok {
+				switch match.Rule.Kind {
+				case route.Kind("runtime_https_wss"):
+					if runtimeHandler != nil {
+						runtimeHandler.ServeHTTP(writer, request)
+						return
+					}
+					answerInternalFailure(writer, request, config.OnFailure, "runtime_transport", "", errors.New("no runtime carrier transport"))
+					return
+				case route.TunnelHTTPSWSS:
+					if canonical == nil {
+						answerInternalFailure(writer, request, config.OnFailure, "tunnel_transport", "", errors.New("no tunnel carrier transport"))
+						return
+					}
+					canonical.ServeHTTP(writer, request)
+					return
+				}
+			}
+			legacyHandler.ServeHTTP(writer, request)
+		})
+	}
+	return New(config, next)
+}
+
+type appRouteKey struct{}
+
+type appRoute struct{ gated, temporary bool }
+
+// setVisitorAssertion tells the app behind a gated route who is visiting, signed by the server; it
+// runs after stripPrivate dropped any copy the visitor sent. Public routes never carry one.
+func setVisitorAssertion(r *http.Request) {
+	if decision, ok := r.Context().Value(browserDecisionKey{}).(connectorprotocol.IngressDecision); ok && decision.VisitorAssertion != "" {
+		r.Header.Set("Paperboat-Visitor-Assertion", decision.VisitorAssertion)
+	} else if assertion, _ := r.Context().Value(gateVisitorAssertionKey{}).(string); assertion != "" {
+		r.Header.Set("Paperboat-Visitor-Assertion", assertion)
+	}
+}
+
+// gateVisitorAssertionKey carries the visitor assertion of a Free-plan page load that signed in at the gate and then
+// forwards on the route's public decision.
+type gateVisitorAssertionKey struct{}
+
+func isAppRouteKind(kind string) bool {
+	return kind == string(route.TunnelHTTPSWSS)
+}
+
+func setStrictEdgeHeaders(header http.Header) {
+	header.Set("Referrer-Policy", "no-referrer")
+	header.Set("X-Frame-Options", "DENY")
+	header.Set("X-Robots-Tag", "noindex, nofollow, noarchive")
+}
+
+// appResponseHeaders applies the edge's headers to an app's response. A gated route may not be framed, and
+// other sites learn only its origin. Not no-referrer: a browser then posts the app's own forms with
+// "Origin: null", which Django and Rails refuse. A temporary tunnel is never indexed. The origin's
+// Alt-Svc describes the origin, not the edge, so it never passes.
+func appResponseHeaders(header http.Header, gated, temporary bool) {
+	header.Del("Alt-Svc")
+	if gated {
+		setStrictEdgeHeaders(header)
+		header.Set("Referrer-Policy", "strict-origin")
+		return
+	}
+	if temporary {
+		header.Set("X-Robots-Tag", "noindex, nofollow, noarchive")
+	}
+}
+
+// rewriteToCarrier hands the origin what the edge knows and the origin cannot: the visitor used
+// https on this public host, from this client address. ReverseProxy drops Forwarded and
+// X-Forwarded-For/-Host/-Proto from the outgoing request before Rewrite runs, so they are copied
+// back from the inbound request, where Policy already replaced the visitor's copies with its own.
+// Set, never append: a second X-Forwarded-Host breaks Next.js and a leftmost X-Forwarded-For is forgeable.
+func rewriteToCarrier(request *httputil.ProxyRequest) {
+	request.Out.URL.Scheme = "http"
+	request.Out.URL.Host = request.In.Host
+	for _, name := range []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Forwarded-Port", "X-Real-IP"} {
+		if value := request.In.Header.Get(name); value != "" {
+			request.Out.Header.Set(name, value)
+		}
+	}
+}
+
+var errProxyHTTPDiagnostic = errors.New("edge proxy HTTP diagnostic")
+
+type proxyDiagnosticWriter struct{ observe func(context.Context, error) }
+
+func (w proxyDiagnosticWriter) Write(p []byte) (int, error) {
+	if w.observe != nil {
+		w.observe(context.Background(), errProxyHTTPDiagnostic)
+	}
+	return len(p), nil
+}
+func configureProxyDiagnostics(proxy *httputil.ReverseProxy, observe func(context.Context, error)) {
+	proxy.ErrorLog = log.New(proxyDiagnosticWriter{observe: observe}, "", 0)
+	proxy.ErrorHandler = func(writer http.ResponseWriter, request *http.Request, err error) {
+		if err == http.ErrAbortHandler {
+			return
+		}
+		// The edge's own body-idle deadline also makes the server cancel the context plainly, and the transport's
+		// error may not carry errRequestBodyIdle (whichever of its read and write failed first); that client waits.
+		if body := idleBodyOf(request); body != nil && body.cutIdle() {
+			err = errors.Join(errRequestBodyIdle, err)
+		}
+		if clientLeft(request) && !errors.Is(err, errRequestBodyIdle) {
+			slog.Info("client_closed_request", "status", 499)
+			return
+		}
+		if observe != nil {
+			observe(request.Context(), err)
+		}
+		// The page for an app or machine that does not answer is no event of the edge. "Route unavailable" pages stay
+		// one: nothing else reports a route binding mismatch.
+		var unanswered originFailure
+		if (datacarrier.PeerEnded(err) || errors.As(err, &unanswered) || errors.Is(err, ErrRuntimeRouteResponseHeaderTimeout)) && !errors.Is(err, ErrDataCarrierRouteUnavailable) {
+			writer = reportedPage{writer}
+		}
+		if errors.Is(err, connectorprotocol.ErrPublicationBlocked) {
+			var blocked connectorprotocol.PublicationBlockedError
+			errors.As(err, &blocked)
+			writeBlockedRefusal(writer, request, blocked.Legal)
+			return
+		}
+		if errors.Is(err, control.ErrServerWithheld) {
+			writeServerWithheld(writer, request)
+			return
+		}
+		if errors.Is(err, datacarrier.ErrStreamLimit) {
+			// The machine's carrier stayed full for its whole permit wait: busy, not broken.
+			writeRefusal(writer, request, http.StatusServiceUnavailable, "carrier_stream_limit", busyTitle, busyMessage, 2*time.Second)
+			return
+		}
+		if errors.Is(err, errRequestBodyIdle) {
+			writer.Header().Set("X-Paperboat-Error", "request_body_timeout")
+			writeErrorPage(writer, http.StatusRequestTimeout, requestBodyIdleMessage)
+			return
+		}
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			// A chunked or unknown-length body ran past the cap mid-stream: the same answer as a declared one.
+			writeRequestTooLarge(writer, request, tooLarge.Limit)
+			return
+		}
+		if errors.Is(err, ErrRuntimeRouteResponseHeaderTimeout) {
+			writer.Header().Set("X-Paperboat-Error", "origin_timeout")
+			writeErrorPage(writer, http.StatusGatewayTimeout, originTimeoutMessage)
+			return
+		}
+		var failure originFailure
+		if errors.As(err, &failure) {
+			status, message := failure.page()
+			writer.Header().Set("X-Paperboat-Error", "origin_"+string(failure))
+			writeErrorPage(writer, status, message)
+			return
+		}
+		if errors.Is(err, errOriginRedirectLoop) {
+			writer.Header().Set("X-Paperboat-Error", "origin_redirect_loop")
+			writeErrorPage(writer, http.StatusBadGateway, originRedirectLoopMessage)
+			return
+		}
+		if matched, ok := request.Context().Value(routeMatchContextKey{}).(route.RouteMatch); ok && matched.Rule.Kind == route.TunnelHTTPSWSS {
+			switch {
+			case request.Context().Value(tunnelOfflineContextKey{}) == true:
+				writeTunnelOffline(writer)
+				return
+			case tunnelRouteStarting(matched.Rule.ObservedState):
+				// A route still starting (pending) is forwarded, since its carrier usually serves it already; when the
+				// device ends the stream before answering, the tunnel is starting, not broken.
+				writeTunnelRetry(writer, "tunnel_starting", "1", tunnelStartingMessage)
+				return
+			case errors.Is(err, ErrDataCarrierRouteUnavailable):
+				// The route is served but its carrier is gone: an app that is reconnecting, not a broken one.
+				writeTunnelRetry(writer, "tunnel_reconnecting", "2", tunnelReconnectingMessage)
+				return
+			}
+		}
+		// A visitor hitting an address whose app is not running should learn that, not just "Bad Gateway".
+		// The reason is deliberately generic: it never carries the underlying cause.
+		writer.Header().Set("X-Paperboat-Error", "upstream_unavailable")
+		writeErrorPage(writer, http.StatusBadGateway, upstreamUnavailableMessage)
+	}
+}
+
+const tunnelStartingMessage = "This tunnel is starting. Try again in a moment."
+
+// tunnelOffline reports a tunnel host (a request's Host, any form) the server lists as stopped serving.
+func (p *Policy) tunnelOffline(value string) bool {
+	host, ok := dispatchHost(value)
+	return ok && p.config.TunnelOffline != nil && p.config.TunnelOffline(host)
+}
+
+// tunnelRouteStarting reports a tunnel route state that is staged but not yet active.
+func tunnelRouteStarting(state string) bool { return state == "pending" || state == "registering" }
+
+const originTimeoutMessage = "The app took longer than 100 seconds to start answering, so Paperboat ended the request. A slow page should stream its response or report progress."
+
+// originFailure is the agent's origin-health code for an origin it could not reach (the
+// X-Paperboat-Origin-Failure header of its 502), so the visitor learns which failure it is.
+type originFailure string
+
+func (f originFailure) Error() string { return "origin failed: " + string(f) }
+
+func (f originFailure) page() (int, string) {
+	switch f {
+	case connectorprotocol.OriginRefused:
+		return http.StatusBadGateway, "Nothing is listening on this app’s port on its machine. Its owner can start the app or fix the route’s port."
+	case connectorprotocol.OriginTimeout:
+		return http.StatusGatewayTimeout, "The app’s machine could not connect to it in time. The app or the device it runs on may be off."
+	case connectorprotocol.OriginTLS:
+		return http.StatusBadGateway, "This app’s TLS certificate wasn’t accepted. Its owner can pin the certificate, add its CA, or use an http:// address for the app."
+	case connectorprotocol.OriginCertificateChanged:
+		return http.StatusBadGateway, "The app presented a different certificate from the one pinned for it, so Paperboat refused the connection. If its owner replaced it, they can re-pin the route."
+	case connectorprotocol.OriginBlocked:
+		return http.StatusBadGateway, "This tunnel points at an address Paperboat never opens. Its owner can point it at the app’s own address."
+	}
+	return http.StatusBadGateway, "The app’s machine cannot reach the app’s address. The device it runs on may be off."
+}
+
+// errOriginRedirectLoop: the origin sent the visitor back to the URL it asked for (IsSelfRedirect).
+var errOriginRedirectLoop = errors.New("origin redirects to the URL it was asked for")
+
+// errHelperAccessRevoked is the cause of a helper stream's context the edge ended (its credential was revoked).
+var errHelperAccessRevoked = errors.New("helper access revoked")
+
+// clientLeft reports whether the request failed because its client went away: the server canceled its context
+// with no edge cause (a route, lease or credential the edge ended carries one). Nobody receives an answer then, so
+// it is no edge 5xx: nginx logs it as 499 (NGX_HTTP_CLIENT_CLOSED_REQUEST) and Caddy's reverse proxy maps
+// context.Canceled to 499 instead of 502.
+type idleBodyKey struct{}
+
+// idleBodyOf is the idle-timeout body of an upload, or nil.
+func idleBodyOf(request *http.Request) *proxyRequestBody {
+	body, _ := request.Context().Value(idleBodyKey{}).(*proxyRequestBody)
+	return body
+}
+
+func clientLeft(request *http.Request) bool {
+	ctx := request.Context()
+	return ctx.Err() != nil && context.Cause(ctx) == context.Canceled
+}
+
+const originRedirectLoopMessage = "This app redirects to HTTPS, which creates a loop because Paperboat already serves HTTPS. Its owner can use the app’s HTTPS address or turn off its redirect."
+
+const tunnelReconnectingMessage = "This app lost its connection to Paperboat for a moment and is reconnecting. Try again in a few seconds."
+const tunnelOfflineMessage = "The machine serving this tunnel is offline or asleep. This link comes back on the same URL when the machine wakes."
+const requestBodyIdleMessage = "The upload stopped sending data, so Paperboat ended the request. Check your connection and try again."
+
+// writeTunnelRetry answers 503 with a code and when to ask again.
+func writeTunnelRetry(w http.ResponseWriter, code, after, message string) {
+	w.Header().Set("X-Paperboat-Error", code)
+	w.Header().Set("Retry-After", after)
+	writeErrorPage(w, http.StatusServiceUnavailable, message)
+}
+
+func writeTunnelOffline(w http.ResponseWriter) {
+	writeTunnelRetry(w, "tunnel_owner_offline", "30", tunnelOfflineMessage)
+}
+
+// The visitor never learns which limit tripped or who set it; the owner reads X-Paperboat-Error.
+const (
+	busyTitle              = "This link is busy"
+	busyMessage            = "This link is busy right now. Wait a moment and try again."
+	edgeRateLimitedMessage = busyMessage
+)
+
+// publishedName is the name the server keeps the matched route's lists and marks under: the wildcard that served the request,
+// or the host asked for.
+func publishedName(rule route.RouteRule, host string) string {
+	if rule.WildcardSuffix != "" {
+		return nodemesh.WildcardKey(rule.WildcardSuffix)
+	}
+	return host
+}
+
+// writeIPRestricted answers a client address the owner's IP lists refuse; the visitor is not told
+// which list or entry matched.
+func writeIPRestricted(w http.ResponseWriter, r *http.Request) {
+	writeRefusal(w, r, http.StatusForbidden, "ip_restricted", "Access restricted", "Your network doesn’t have access to this link. Ask the owner to allow your IP address.", 0)
+}
+
+// writeServerWithheld answers a route the server withheld for its own failure (control.ErrServerWithheld): the
+// server reported it; the visitor gets an honest 503 that reloads itself, never the 404 of a name that does not exist.
+func writeServerWithheld(w http.ResponseWriter, r *http.Request) {
+	writeRefusal(w, r, http.StatusServiceUnavailable, "control_unavailable", "Paperboat couldn’t look up this address", "Wait a moment and reload the page.", 5*time.Second)
+}
+
+// writeBlockedRefusal answers a hostname an operator took down: the fixed page, never the origin. A
+// legal takedown is 451 (RFC 7725), any other 403.
+func writeBlockedRefusal(w http.ResponseWriter, r *http.Request, legal bool) {
+	status := http.StatusForbidden
+	if legal {
+		status = http.StatusUnavailableForLegalReasons
+	}
+	writeRefusal(w, r, status, "publication_blocked", "This link was disabled", "This address was disabled for violating the acceptable use policy.", 0)
+}
+
+const upstreamUnavailableMessage = "Paperboat could not reach the app behind this address. If you own the app, start it and try again."
+
+func ParseTrustedProxies(values []string) ([]*net.IPNet, error) {
+	result := make([]*net.IPNet, 0, len(values))
+	for _, value := range values {
+		_, network, err := net.ParseCIDR(value)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, network)
+	}
+	return result, nil
+}
+
+func (p *Policy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	release, admitted := p.admitAddress(w, r)
+	if !admitted {
+		return
+	}
+	defer release()
+	r = r.WithContext(control.WithClientIP(r.Context(), p.clientIP(r)))
+	if r, admitted = takeAccessKeys(w, r); !admitted {
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, inspectorEdgePrefix) {
+		if p.config.InspectorAccess == nil {
+			answerInternalFailure(w, r, p.config.OnFailure, "inspector_access", "", errors.New("inspector access is not configured"))
+		} else {
+			p.config.InspectorAccess.ServeHTTP(w, r)
+		}
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/.paperboat/access/") {
+		if r.URL.Path == browserCallbackPath && p.config.BrowserAccess != nil {
+			p.config.BrowserAccess.callback(w, r, true)
+		} else {
+			writeErrorPage(w, http.StatusNotFound, "")
+		}
+		return
+	}
+	host, expectedKind, ok := p.allowedHost(r.Host)
+	var matched route.RouteMatch
+	var lease *route.StreamLease
+	if p.config.Routes != nil {
+		ok = false
+		candidateHost, valid := dispatchHost(r.Host)
+		if !valid {
+			writeErrorPage(w, http.StatusNotFound, "")
+			return
+		}
+		candidateLease, acquired, acquireErr := p.config.Routes.Acquire(r.Context(), candidateHost, r.URL.Path)
+		if errors.Is(acquireErr, route.ErrNoMatch) && p.config.RouteGrace != nil {
+			// Past the bound a request is answered like one with no grace: its not-found below.
+			if release, ok := p.routeHolds.acquire(candidateHost, true); ok {
+				candidateLease, acquired, acquireErr = holdForRoute(r.Context(), p.config.RouteGrace(), func() (*route.StreamLease, route.RouteMatch, error) {
+					return p.config.Routes.Acquire(r.Context(), candidateHost, r.URL.Path)
+				})
+				release()
+			}
+		}
+		if acquireErr != nil && !errors.Is(acquireErr, route.ErrNoMatch) {
+			// Our route state failed (an ambiguous match, a stale generation): never "does not exist". Starting or
+			// stopping is a moment, not a failure to report.
+			if errors.Is(acquireErr, route.ErrGenerationNotReady) || errors.Is(acquireErr, route.ErrGenerationClosed) {
+				writeErrorPage(w, http.StatusServiceUnavailable, "")
+			} else {
+				answerInternalFailure(w, r, p.config.OnFailure, "route_match", "", acquireErr)
+			}
+			return
+		}
+		if acquireErr != nil {
+			// The tunnel persists while its machine sleeps (the server lists it as offline): its page comes before
+			// browser sign-in, which would send a visitor of a public tunnel to a login (and ask control).
+			if errors.Is(acquireErr, route.ErrNoMatch) && p.config.ServerWithheld != nil && p.config.ServerWithheld(candidateHost) {
+				writeServerWithheld(w, r)
+				return
+			}
+			if errors.Is(acquireErr, route.ErrNoMatch) && p.tunnelOffline(candidateHost) {
+				writeTunnelOffline(w)
+				return
+			}
+			// Malformed cookies or tokens answer before any name is looked up, as they do for a route that exists.
+			if p.config.BrowserAccess.validate() && invalidCredentials(w, r) {
+				return
+			}
+			token, hasSession := browserCookie(r, browserEdgeCookie)
+			if errors.Is(acquireErr, route.ErrNoMatch) && hasSession && !browserReservedDuplicates(r) && p.config.BrowserAccess != nil && lazyLeaseHostname(r.Host, candidateHost, p.config.TunnelBaseDomain) {
+				activate, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+				activationErr := p.config.BrowserAccess.activateLazy(activate, candidateHost, token)
+				cancel()
+				if errors.Is(activationErr, control.ErrBrowserDenied) || errors.Is(activationErr, control.ErrBrowserUnauthenticated) {
+					p.config.BrowserAccess.unservedSession(w, r, candidateHost, token)
+					return
+				}
+				if activationErr != nil {
+					lazyActivationError(w, r, activationErr)
+					return
+				}
+				candidateLease, acquired, acquireErr = p.config.Routes.Acquire(r.Context(), candidateHost, r.URL.Path)
+				if acquireErr == nil {
+					matched, lease = acquired, candidateLease
+					goto acquiredRoute
+				}
+			}
+			if !hasSession && p.config.BrowserAccess != nil && p.config.BrowserAccess.validate() && browserNavigation(r) {
+				p.config.BrowserAccess.begin(w, r, candidateHost)
+				return
+			}
+			if p.config.RouteUnavailable != nil && p.config.RouteUnavailable(candidateHost) {
+				w.Header().Set("X-Paperboat-Error", "upstream_unavailable")
+				writeErrorPage(w, http.StatusBadGateway, upstreamUnavailableMessage)
+				return
+			}
+			if hasSession && p.config.BrowserAccess != nil {
+				p.config.BrowserAccess.unservedSession(w, r, candidateHost, token)
+				return
+			}
+			if base := p.config.TunnelBaseDomain; base != "" && strings.HasSuffix(candidateHost, "."+base) {
+				logUnserved("http_no_route", candidateHost, "no_match", errors.Is(acquireErr, route.ErrNoMatch))
+			}
+			writeErrorPage(w, http.StatusNotFound, "")
+			return
+		}
+		matched, lease = acquired, candidateLease
+	acquiredRoute:
+		defer lease.Close()
+		host, expectedKind, ok = matched.Host, string(matched.Rule.Kind), true
+		if expectedKind == string(route.TunnelHTTPSWSS) && (matched.Rule.MatchType == route.MatchManagedExact || strings.HasSuffix(host, "."+strings.ToLower(p.config.TunnelBaseDomain))) &&
+			!route.ValidManagedTunnelHostname(host, p.config.TunnelBaseDomain) {
+			writeErrorPage(w, http.StatusNotFound, "")
+			return
+		}
+		routeID := matched.Rule.RouteID
+		if routeID == "" {
+			routeID = matched.Rule.ID
+		}
+		setVisitorRoute(r.Context(), routeID, expectedKind)
+		r = r.WithContext(context.WithValue(context.WithValue(lease.Context(), routeMatchContextKey{}, matched), tunnelOfflineContextKey{}, p.tunnelOffline(r.Host)))
+	}
+	if !ok || !normalizeRequestTarget(r, host) {
+		writeErrorPage(w, http.StatusNotFound, "")
+		return
+	}
+	if headerBytes(r.Header) > p.config.MaxHeaderBytes {
+		w.Header().Set("X-Paperboat-Error", "request_headers_too_large")
+		writeErrorPage(w, http.StatusRequestHeaderFieldsTooLarge, "")
+		return
+	}
+	name := publishedName(matched.Rule, host)
+	if p.config.AddressAllowed != nil && !p.config.AddressAllowed(name, p.clientIP(r)) {
+		writeIPRestricted(w, r)
+		return
+	}
+	maxRequest := int64(0)
+	if p.config.MaxRequestBytes != nil {
+		maxRequest = p.config.MaxRequestBytes()
+	}
+	if maxRequest > 0 && r.ContentLength > maxRequest {
+		writeRequestTooLarge(w, r, maxRequest)
+		return
+	}
+	clientIP := p.clientIP(r)
+	websocket := isWebSocketUpgrade(r.Header)
+	stripHopByHop(r.Header)
+	if websocket {
+		r.Header.Set("Connection", "Upgrade")
+		r.Header.Set("Upgrade", "websocket")
+	}
+	privateStatus, privateAuthorized := http.StatusUnauthorized, false
+	var privateRequest connectorprotocol.PrivateAccessRequest
+	if p.config.PrivateAccessConnections != nil {
+		privateRequest, privateStatus, privateAuthorized = p.config.PrivateAccessConnections.authorizeRequest(r.RemoteAddr, matched)
+	}
+	r.Header.Del("X-Paperboat-Private-Carrier")
+	r.Header.Del("X-Paperboat-Private-Connection")
+	browserAuthorized := false
+	if (matched.Rule.AccessMode == "private" || matched.Rule.AccessMode == "team") && p.config.BrowserAccess != nil && !privateAuthorized {
+		var finish func()
+		r, finish, browserAuthorized = p.config.BrowserAccess.authorize(w, r, matched, "")
+		if !browserAuthorized {
+			return
+		}
+		defer finish()
+	}
+	if matched.Rule.AccessMode == "team" && !browserAuthorized {
+		writeErrorPage(w, 401, signInMessage)
+		return
+	}
+	navigationGated := false
+	openApp := matched.Rule.AccessMode == "public" && !privateAuthorized && isAppRouteKind(expectedKind)
+	listed := func() bool {
+		return p.config.RouteListed != nil && p.config.RouteListed(name, ruleRouteID(matched.Rule))
+	}
+	closed := func() bool { return listed() || p.config.NavigationGated != nil && p.config.NavigationGated(name) }
+	refusal := func() string {
+		switch {
+		case !pageLoad(r):
+			return accessKeyMessage
+		case listed():
+			return listedSignInMessage
+		}
+		return freeSignInMessage
+	}
+	admittedOpen := false
+	switch {
+	case !openApp:
+	case !closed():
+		admittedOpen = true
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		endWhenClosed(ctx, cancel, closedLinkRecheck, closed)
+		r = r.WithContext(ctx)
+	case corsPreflight(r) && len(requestAccessKeys(r.Context()).values) == 0:
+		r = r.WithContext(context.WithValue(r.Context(), corsPreflightKey{}, true))
+	default:
+		// Free plan, or a link whose owner chose the people: every request needs a sign-in or an access key, like a private
+		// route's; it then still rides the route's public ingress decision (the check is only a gate).
+		if p.config.BrowserAccess == nil {
+			writeErrorPage(w, http.StatusUnauthorized, refusal())
+			return
+		}
+		if _, hasCookie := browserCookie(r, browserEdgeCookie); !hasCookie && len(requestAccessKeys(r.Context()).values) == 0 && !browserNavigation(r) {
+			writeErrorPage(w, http.StatusUnauthorized, refusal())
+			return
+		}
+		gated := matched
+		gated.Rule.AccessMode = "private"
+		var finish func()
+		var ok bool
+		r, finish, ok = p.config.BrowserAccess.authorize(w, r, gated, accessKeyMessage)
+		if !ok {
+			return
+		}
+		defer finish()
+		navigationGated = true
+		// The sign-in is only a gate: drop the restricted browser decision so the request rides the route's public
+		// decision as a plain stream.
+		// The app still learns who signed in.
+		assertion := ""
+		if decision, ok := r.Context().Value(browserDecisionKey{}).(connectorprotocol.IngressDecision); ok {
+			assertion = decision.VisitorAssertion
+		}
+		r = r.WithContext(context.WithValue(context.WithValue(r.Context(), browserDecisionKey{}, nil), gateVisitorAssertionKey{}, assertion))
+	}
+	privateRoute := !browserAuthorized && matched.Rule.AccessMode == "private" && isAppRouteKind(expectedKind)
+	if privateRoute {
+		// Private routes are reachable only through stable hostd's authenticated
+		// client-initiated carrier stream. Public edge requests never become
+		// private access based on browser cookies, Authorization, or custom
+		// headers.
+		if !privateAuthorized {
+			writeErrorPage(w, privateStatus, "")
+			return
+		}
+	}
+	if privateAuthorized {
+		r = r.WithContext(context.WithValue(r.Context(), privateAccessRequestContextKey{}, privateRequest))
+		if ingress, ok := p.config.PrivateAccessConnections.ingress(r.Context(), r.RemoteAddr, matched); ok {
+			r = r.WithContext(context.WithValue(r.Context(), privateIngressDecisionKey{}, ingress))
+		}
+	}
+	if rules := matched.Rule.RewriteRules; rules != nil && expectedKind == string(route.TunnelHTTPSWSS) {
+		// The route's own rules, after every access check and before the edge's own headers are set, so the edge's
+		// headers always win. A redirect never reaches the carrier; a WebSocket handshake keeps its path.
+		if !websocket {
+			if location, code, redirected := rules.MatchRedirect(r.URL.EscapedPath(), r.URL.RawQuery); redirected {
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				http.Redirect(w, r, location, code)
+				return
+			}
+			if rewritten := rules.RewritePath(r.URL.Path); rewritten != r.URL.Path {
+				// RawPath keeps what the visitor encoded (%2F stays one segment); net/url ignores it if it no longer
+				// matches Path.
+				raw := ""
+				if r.URL.RawPath != "" {
+					raw = rules.RewritePath(r.URL.RawPath)
+				}
+				r.URL.Path, r.URL.RawPath = rewritten, raw
+			}
+		}
+		tunnelrouterules.ApplyHeaders(r.Header, rules.RequestHeaders)
+	}
+	stripPrivate(r.Header, expectedKind)
+	setVisitorAssertion(r)
+	r.Header.Set("X-Forwarded-For", clientIP)
+	r.Header.Set("X-Forwarded-Host", host)
+	r.Header.Set("X-Forwarded-Proto", "https")
+	r.Header.Set("X-Forwarded-Port", "443")
+	r.Header.Set("X-Real-IP", clientIP)
+	info, _ := RequestTelemetryInfo(r.Context())
+	requestID, requestIDErr := info.IDs.RequestID, error(nil)
+	if !validRequestID(requestID) {
+		requestID, requestIDErr = p.trustedRequestID()
+	}
+	if requestIDErr != nil {
+		answerInternalFailure(w, r, p.config.OnFailure, "request_id", "", requestIDErr)
+		return
+	}
+	r.Header.Set("Forwarded", formatForwarded(clientIP, host))
+	r.Header.Set("X-Request-ID", requestID)
+	info.IDs.RequestID = requestID
+	r = r.WithContext(WithRequestTelemetryInfo(r.Context(), info))
+	if matched.Rule.HostOverride != "" {
+		r.Host = matched.Rule.HostOverride
+	}
+	if r.Body != nil && r.Body != http.NoBody {
+		idle := &proxyRequestBody{body: r.Body, controller: http.NewResponseController(w), idle: p.config.BodyIdleTimeout}
+		r.Body = idle
+		// The error handler finds the idle body through the context: http.MaxBytesReader wraps it just below, so a type assertion on
+		// request.Body never matched and the idle fallback (cutIdle) was dead code.
+		r = r.WithContext(context.WithValue(r.Context(), idleBodyKey{}, idle))
+	}
+	if maxRequest > 0 && r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxRequest)
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if isAppRouteKind(expectedKind) { // the app's response gets its headers per route (appResponseHeaders)
+		r = r.WithContext(context.WithValue(r.Context(), appRouteKey{}, appRoute{gated: matched.Rule.AccessMode != "public" || navigationGated, temporary: matched.Rule.Temporary}))
+	} else {
+		setStrictEdgeHeaders(w.Header())
+	}
+	if p.config.Readiness != nil || matched.Rule.ID != "" {
+		kind, state, reason, found := "", "", "", false
+		if matched.Rule.ID != "" && matched.Rule.ObservedState != "" {
+			kind, state, reason, found = string(matched.Rule.Kind), matched.Rule.ObservedState, matched.Rule.Reason, true
+		} else if p.config.Readiness != nil {
+			kind, state, reason, found = p.config.Readiness.RouteState(host)
+		} else if matched.Rule.ID != "" {
+			kind, state, found = string(matched.Rule.Kind), "ready", true
+		}
+		if !found || kind != expectedKind || state != "ready" {
+			logUnserved("route_state", host, "found", found, "kind", kind, "state", state, "reason", reason, "observed", matched.Rule.ObservedState != "")
+		}
+		if !found || kind != expectedKind { // a route of another kind does not exist under this typed domain
+			writeErrorPage(w, http.StatusNotFound, "")
+			return
+		}
+		if kind == "runtime_https_wss" && state != "ready" {
+			w.Header().Set("Retry-After", "5")
+			writeErrorPage(w, http.StatusServiceUnavailable, "")
+			return
+		}
+	}
+	if expectedKind == "runtime_https_wss" && !helperPublicPath(r.URL.Path) {
+		writeErrorPage(w, http.StatusNotFound, "")
+		return
+	}
+	if expectedKind == "runtime_https_wss" && r.URL.Path == "/v1/browser-terminal" && websocket {
+		if p.config.BrowserTerminal == nil || p.config.BrowserTerminalHub == nil || p.config.RuntimeCarrierTransport == nil {
+			answerInternalFailure(w, r, p.config.OnFailure, "browser_terminal", browserTerminalUnavailable, errors.New("the browser terminal is not configured"))
+			return
+		}
+		if r.Method != http.MethodGet || r.URL.RawQuery != "" {
+			writeErrorPage(w, http.StatusServiceUnavailable, browserTerminalUnavailable)
+			return
+		}
+		ticket, valid := browserTerminalTicket(r.Header)
+		if !valid || len(r.Header.Values("Origin")) != 1 || r.Header.Get("Origin") == "" {
+			writeErrorPage(w, http.StatusForbidden, "This terminal link expired. Open the terminal again from the console.")
+			return
+		}
+		p.serveBrowserTerminal(w, r, host, matched, ticket)
+		return
+	}
+	if expectedKind == "runtime_https_wss" && helperAccessPath(r.URL.Path) {
+		claims, ok := p.authorizeHelperAccess(w, r)
+		if !ok {
+			return
+		}
+		if matched.Rule.ResourceKind == "runtime" && claims.MachineID != matched.Rule.HostID {
+			writeErrorPage(w, http.StatusForbidden, "")
+			return
+		}
+		if !credentialAllowsHelperPath(claims.CredentialClass, r.Method, r.URL.Path) {
+			writeErrorPage(w, http.StatusForbidden, "")
+			return
+		}
+		ctx, cancelCause := context.WithCancelCause(r.Context())
+		cancel := func() { cancelCause(errHelperAccessRevoked) }
+		defer cancel()
+		// The path would name one file, terminal or transfer; the class says what kind of access it is.
+		//paperboat:allow-source-policy sensitive-log owner=edgehttp reason=credential-class-presence-only
+		slog.InfoContext(ctx, "runtime_helper_access", "credential_class", claims.CredentialClass, "assignment_present", claims.AssignmentID != "")
+		// The edge accounts no helper stream: what a CLI or host carries (exec, ssh, terminal,
+		// file transfer, inbox, private access) is reported natively by the host runtime, which
+		// also meters it when it rides this edge. Only console browser terminals, which have no
+		// native reporter, are accounted here (browser terminal bridge).
+		r = r.WithContext(ctx)
+		go p.cancelWhenAccessRevoked(ctx, cancel, claims)
+	}
+	if admittedOpen && closed() { // closed, or known to be, only while this request waited for its route
+		writeErrorPage(w, http.StatusUnauthorized, refusal())
+		return
+	}
+	p.next.ServeHTTP(w, r)
+}
+
+func lazyLeaseHostname(rawHost, canonicalHost, baseDomain string) bool {
+	baseDomain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(baseDomain), "."))
+	if rawHost != canonicalHost || canonicalHost != strings.ToLower(canonicalHost) || baseDomain == "" {
+		return false
+	}
+	label, ok := strings.CutSuffix(canonicalHost, "."+baseDomain)
+	if !ok || strings.Contains(label, ".") || !strings.HasPrefix(label, "p") {
+		return false
+	}
+	portText, environment, ok := strings.Cut(label[1:], "-")
+	if !ok || len(environment) != 16 || portText == "" || portText[0] == '0' {
+		return false
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return false
+	}
+	for _, r := range environment {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeRequestTarget(r *http.Request, canonicalHost string) bool {
+	if !r.URL.IsAbs() {
+		return true
+	}
+	absoluteHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(r.URL.Host), "."))
+	if parsed, _, err := net.SplitHostPort(absoluteHost); err == nil {
+		absoluteHost = parsed
+	}
+	if !strings.EqualFold(r.URL.Scheme, "https") || absoluteHost != canonicalHost || r.URL.User != nil {
+		return false
+	}
+	r.URL.Scheme = ""
+	r.URL.Host = ""
+	return true
+}
+
+func helperPublicPath(path string) bool {
+	return path == "/healthz" || helperAccessPath(path)
+}
+
+func (p *Policy) authorizeHelperAccess(w http.ResponseWriter, r *http.Request) (admission.Claims, bool) {
+	if p.config.HelperAccess == nil || p.config.Revocations == nil || p.config.RevocationCheckInterval <= 0 {
+		answerInternalFailure(w, r, p.config.OnFailure, "helper_access", "", errors.New("helper access is not configured"))
+		return admission.Claims{}, false
+	}
+	authorization := strings.TrimSpace(r.Header.Get("Authorization"))
+	scheme, token, ok := strings.Cut(authorization, " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") || strings.TrimSpace(token) != token || token == "" {
+		writeErrorPage(w, http.StatusUnauthorized, "")
+		return admission.Claims{}, false
+	}
+	claims, err := p.config.HelperAccess.VerifyHelperAccess(r.Context(), token)
+	if err != nil || claims.Revoked {
+		writeErrorPage(w, http.StatusUnauthorized, "")
+		return admission.Claims{}, false
+	}
+	return claims, true
+}
+
+func (p *Policy) cancelWhenAccessRevoked(ctx context.Context, cancel context.CancelFunc, claims admission.Claims) {
+	ticker := time.NewTicker(p.config.RevocationCheckInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			revoked, err := p.config.Revocations.Revoked(ctx, claims)
+			if err != nil || revoked {
+				cancel()
+				return
+			}
+		}
+	}
+}
+
+func helperAccessPath(path string) bool {
+	return path == "/v1/runtime" || path == "/v1/browser-terminal" || path == "/v1/tunnel-creates" || path == "/v1/config-plans" || path == "/v1/file-transfers" || strings.HasPrefix(path, "/v1/file-transfers/") ||
+		strings.HasPrefix(path, "/v1/inbox-files/")
+}
+
+// credentialAllowsHelperPath keeps each credential class on its own capability path. Of a machine's Inbox the control
+// plane may only have a file held for an app (POST) and ask for one file's size (HEAD): no name and no content passes.
+func credentialAllowsHelperPath(class, method, path string) bool {
+	switch {
+	case strings.HasPrefix(path, "/v1/inbox-files/"):
+		return class == "inbox_size" && method == http.MethodHead || class == "inbox_hold" && method == http.MethodPost
+	case path == "/v1/runtime":
+		return class == "terminal_operation"
+	case path == "/v1/browser-terminal":
+		return class == "browser_terminal_operation"
+	case path == "/v1/tunnel-creates":
+		return class == "tunnel_create" && method == http.MethodPost
+	case path == "/v1/config-plans":
+		return class == "config_plan" && method == http.MethodPost
+	case path == "/v1/file-transfers" || strings.HasPrefix(path, "/v1/file-transfers/"):
+		return class == "file_transfer"
+	default:
+		return false
+	}
+}
+
+const browserTerminalUnavailable = "The browser terminal is not available right now. Wait a moment and reload the page."
+
+func (p *Policy) allowedHost(value string) (string, string, bool) {
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(value), "."))
+	if parsed, _, err := net.SplitHostPort(host); err == nil {
+		host = parsed
+	}
+	if p.config.SelfHosted && p.config.Routes != nil {
+		if matched, err := p.config.Routes.Match(host, "/"); err == nil && string(matched.Rule.Kind) == "runtime_https_wss" {
+			return host, "runtime_https_wss", true
+		}
+	}
+	for _, candidate := range []struct{ domain, kind string }{
+		{p.config.TunnelBaseDomain, string(route.TunnelHTTPSWSS)},
+		{p.config.RuntimeBaseDomain, "runtime_https_wss"},
+	} {
+		if candidate.domain == "" {
+			continue
+		}
+		suffix := "." + strings.ToLower(candidate.domain)
+		prefix, ok := strings.CutSuffix(host, suffix)
+		if ok && prefix != "" && !strings.Contains(prefix, ".") && net.ParseIP(host) == nil {
+			return host, candidate.kind, true
+		}
+	}
+	return host, "", false
+}
+
+func dispatchHost(value string) (string, bool) {
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(value), "."))
+	if host == "" || strings.ContainsAny(host, "\r\n\x00 /?") {
+		return "", false
+	}
+	if parsed, _, err := net.SplitHostPort(host); err == nil {
+		host = parsed
+	} else if strings.Contains(host, ":") {
+		return "", false
+	}
+	if host == "" || net.ParseIP(host) != nil {
+		return "", false
+	}
+	return host, true
+}
+
+// admitAddress applies the edge-wide limit for the request's client address before any route or
+// origin work; over it, the visitor gets the busy answer and nothing else runs.
+func (p *Policy) admitAddress(w http.ResponseWriter, r *http.Request) (func(), bool) {
+	if p.addresses == nil {
+		return func() {}, true
+	}
+	release, ok := p.addresses.Admit(p.clientIP(r), isWebSocketUpgrade(r.Header))
+	if !ok {
+		if host, valid := dispatchHost(r.Host); valid {
+			edgetelemetry.NoteRefusal(host)
+		}
+		writeRefusal(w, r, http.StatusTooManyRequests, "edge_rate_limited", busyTitle, busyMessage, time.Second)
+	}
+	return release, ok
+}
+
+// attestedLocal marks the local address of a connection whose RemoteAddr a verified peer node attested (a forwarded
+// visitor, forward.serveForward): its client address is that RemoteAddr, never what the visitor's headers say.
+type attestedLocal interface{ AttestedVisitor() }
+
+func (p *Policy) clientIP(r *http.Request) string {
+	remoteHost, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		remoteHost = r.RemoteAddr
+	}
+	if _, forwarded := r.Context().Value(http.LocalAddrContextKey).(attestedLocal); forwarded {
+		return remoteHost
+	}
+	remote := net.ParseIP(remoteHost)
+	if remote == nil || !p.trusted(remote) {
+		return remoteHost
+	}
+	if client := p.clientStrategy.ClientIP(r.Header, r.RemoteAddr); client != "" {
+		return client
+	}
+	return remote.String()
+}
+
+func (p *Policy) trustedRequestID() (string, error) {
+	if p.config.RequestID != nil {
+		if value := p.config.RequestID(); validRequestID(value) {
+			return value, nil
+		}
+	}
+	value, err := uuid.NewRandom()
+	if err != nil {
+		return "", err
+	}
+	return "request_" + value.String(), nil
+}
+
+func validRequestID(value string) bool {
+	if value == "" || len(value) > 128 {
+		return false
+	}
+	for _, character := range value {
+		if !(character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z' || character >= '0' && character <= '9' || strings.ContainsRune("-_.:", character)) {
+			return false
+		}
+	}
+	return true
+}
+
+func formatForwarded(clientIP, host string) string {
+	forValue := "_"
+	if parsed := net.ParseIP(strings.TrimSpace(clientIP)); parsed != nil {
+		forValue = parsed.String()
+		if parsed.To4() == nil {
+			forValue = "\"[" + forValue + "]\""
+		}
+	}
+	if host == "" || strings.ContainsAny(host, "\r\n\x00;,") {
+		host = "_"
+	}
+	return "for=" + forValue + ";proto=https;host=" + host
+}
+
+func (p *Policy) trusted(ip net.IP) bool {
+	for _, network := range p.config.TrustedProxies {
+		if network.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func headerBytes(headers http.Header) int64 {
+	var size int64
+	for name, values := range headers {
+		size += int64(len(name))
+		for _, value := range values {
+			size += int64(len(value))
+		}
+	}
+	return size
+}
+
+// stripHopByHop drops the connection-scoped and edge-owned headers, except "TE: trailers": a gRPC server
+// refuses a request without it, so it is kept on the hop to the origin.
+func stripHopByHop(headers http.Header) {
+	trailers := httpguts.HeaderValuesContainsToken(headers["Te"], "trailers")
+	defer func() {
+		if trailers {
+			headers.Set("Te", "trailers")
+		}
+	}()
+	for _, value := range headers.Values("Connection") {
+		for _, name := range strings.Split(value, ",") {
+			headers.Del(strings.TrimSpace(name))
+		}
+	}
+	for _, name := range []string{"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade", "Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Forwarded-Port", "X-Real-IP", "X-Request-ID"} {
+		headers.Del(name)
+	}
+}
+
+var helperOperationHeaders = map[string]struct{}{
+	"x-paperboat-request-id":   {},
+	"x-paperboat-operation-id": {},
+	"x-paperboat-deadline-ms":  {},
+	"x-paperboat-file-name":    {},
+	"x-paperboat-file-mime":    {},
+	"x-paperboat-file-size":    {},
+	"x-paperboat-file-sha256":  {},
+}
+
+func stripPrivate(headers http.Header, routeKind string) {
+	stripBrowserRequestCredentials(headers)
+	for name := range headers {
+		normalized := strings.ToLower(name)
+		if !strings.HasPrefix(normalized, "x-paperboat-") {
+			continue
+		}
+		_, helperOperationHeader := helperOperationHeaders[normalized]
+		if routeKind != "runtime_https_wss" || !helperOperationHeader {
+			headers.Del(name)
+		}
+	}
+}
+
+func isWebSocketUpgrade(headers http.Header) bool {
+	if !strings.EqualFold(strings.TrimSpace(headers.Get("Upgrade")), "websocket") {
+		return false
+	}
+	for _, value := range strings.Split(headers.Get("Connection"), ",") {
+		if strings.EqualFold(strings.TrimSpace(value), "upgrade") {
+			return true
+		}
+	}
+	return false
+}
+
+// routeHoldPoll is how often a held request looks for its route again.
+const routeHoldPoll = 50 * time.Millisecond
+
+// holdForRoute retries acquire until it succeeds, the grace passes or the request ends, so a request in
+// the gap after a handover is answered by the route the host attaches a moment later. With no grace it is
+// a single call.
+func holdForRoute(ctx context.Context, grace time.Duration, acquire func() (*route.StreamLease, route.RouteMatch, error)) (*route.StreamLease, route.RouteMatch, error) {
+	lease, matched, err := acquire()
+	deadline := time.Now().Add(grace)
+	for errors.Is(err, route.ErrNoMatch) && time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return lease, matched, err
+		case <-time.After(routeHoldPoll):
+		}
+		lease, matched, err = acquire()
+	}
+	return lease, matched, err
+}

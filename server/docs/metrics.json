@@ -1,0 +1,783 @@
+{
+  "schema_version": 1,
+  "metrics": [
+    {
+      "name": "billing_checkout_uncertain_depth",
+      "kind": "gauge"
+    },
+    {
+      "name": "billing_portal_uncertain_depth",
+      "kind": "gauge"
+    },
+    {
+      "name": "config_sync_active_writer_leases",
+      "kind": "gauge"
+    },
+    {
+      "name": "config_sync_conflict_environments",
+      "kind": "gauge"
+    },
+    {
+      "name": "config_sync_eligible_environments",
+      "kind": "gauge"
+    },
+    {
+      "name": "config_sync_lease_contention_total",
+      "kind": "counter"
+    },
+    {
+      "name": "config_sync_oldest_pending_resolution_age_seconds",
+      "kind": "gauge"
+    },
+    {
+      "name": "config_sync_pending_paths",
+      "kind": "gauge"
+    },
+    {
+      "name": "config_sync_pending_provider_revocations",
+      "kind": "gauge"
+    },
+    {
+      "name": "config_sync_pending_resolutions",
+      "kind": "gauge"
+    },
+    {
+      "name": "config_sync_reporting_environments",
+      "kind": "gauge"
+    },
+    {
+      "name": "config_sync_uncertain_publications",
+      "kind": "gauge"
+    },
+    {
+      "name": "connect_approved_total",
+      "kind": "counter"
+    },
+    {
+      "name": "connect_attempts_total",
+      "kind": "counter"
+    },
+    {
+      "name": "connect_denied_total",
+      "kind": "counter"
+    },
+    {
+      "name": "control_credentials_issued_total",
+      "kind": "counter"
+    },
+    {
+      "name": "control_node_stale_total",
+      "kind": "counter"
+    },
+    {
+      "name": "control_operation_dead_letter_depth",
+      "kind": "gauge"
+    },
+    {
+      "name": "control_operation_oldest_age_seconds",
+      "kind": "gauge"
+    },
+    {
+      "name": "control_operation_queue_depth",
+      "kind": "gauge"
+    },
+    {
+      "name": "control_reconciliation_oldest_age_seconds",
+      "kind": "gauge"
+    },
+    {
+      "name": "control_reconciliation_queue_depth",
+      "kind": "gauge"
+    },
+    {
+      "name": "control_revocation_fetches_total",
+      "kind": "counter"
+    },
+    {
+      "name": "control_route_detaches_total",
+      "kind": "counter"
+    },
+    {
+      "name": "control_route_observations_total",
+      "kind": "counter"
+    },
+    {
+      "name": "control_stale_node_depth",
+      "kind": "gauge"
+    },
+    {
+      "name": "control_usage_receipts_total",
+      "kind": "counter"
+    },
+    {
+      "name": "credentials_minted_total",
+      "kind": "counter"
+    },
+    {
+      "name": "device_completed_total",
+      "kind": "counter"
+    },
+    {
+      "name": "device_login_latency_ms_max",
+      "kind": "gauge"
+    },
+    {
+      "name": "device_login_latency_ms_total",
+      "kind": "counter"
+    },
+    {
+      "name": "device_requested_total",
+      "kind": "counter"
+    },
+    {
+      "name": "paperboat_edge_access_decisions_total",
+      "kind": "counter",
+      "labels": {
+        "decision": [
+          "allowed",
+          "denied",
+          "unavailable"
+        ]
+      }
+    },
+    {
+      "name": "paperboat_edge_certificate_operations_total",
+      "kind": "counter",
+      "labels": {
+        "operation": [
+          "issue",
+          "renew",
+          "replace",
+          "revoke"
+        ],
+        "outcome": [
+          "canceled",
+          "failed",
+          "success"
+        ]
+      }
+    },
+    {
+      "name": "paperboat_edge_health_dimension",
+      "kind": "gauge",
+      "labels": {
+        "dimension": [
+          "access",
+          "certificate",
+          "config",
+          "dns",
+          "edge",
+          "origin",
+          "route",
+          "service",
+          "update"
+        ],
+        "status": [
+          "degraded",
+          "down",
+          "not_applicable",
+          "ready",
+          "unknown"
+        ]
+      }
+    },
+    {
+      "name": "paperboat_edge_health_transitions_total",
+      "kind": "counter",
+      "labels": {
+        "dimension": [
+          "access",
+          "certificate",
+          "config",
+          "dns",
+          "edge",
+          "origin",
+          "route",
+          "service",
+          "update"
+        ],
+        "from": [
+          "degraded",
+          "down",
+          "not_applicable",
+          "ready",
+          "unknown"
+        ],
+        "to": [
+          "degraded",
+          "down",
+          "not_applicable",
+          "ready",
+          "unknown"
+        ]
+      }
+    },
+    {
+      "name": "paperboat_edge_operation_latency_seconds",
+      "kind": "histogram",
+      "labels": {
+        "operation": [
+          "access",
+          "certificate",
+          "create",
+          "delete",
+          "reconcile",
+          "update"
+        ]
+      },
+      "buckets": [
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1,
+        2,
+        5,
+        10
+      ]
+    },
+    {
+      "name": "paperboat_edge_origin_connections_total",
+      "kind": "counter",
+      "labels": {
+        "outcome": [
+          "canceled",
+          "failed",
+          "success",
+          "timeout"
+        ],
+        "protocol": [
+          "h2c",
+          "http1",
+          "http2",
+          "tcp",
+          "websocket"
+        ]
+      }
+    },
+    {
+      "name": "paperboat_edge_requests_total",
+      "kind": "counter",
+      "labels": {
+        "outcome": [
+          "canceled",
+          "failed",
+          "rejected",
+          "success"
+        ],
+        "protocol": [
+          "http",
+          "https",
+          "tcp",
+          "websocket"
+        ]
+      }
+    },
+    {
+      "name": "paperboat_edge_route_requests_total",
+      "kind": "counter",
+      "labels": {
+        "outcome": [
+          "canceled",
+          "failed",
+          "rejected",
+          "success"
+        ],
+        "route_kind": [
+          "tunnel_https_wss",
+          "tunnel_private_tcp",
+          "tunnel_tcp",
+          "tunnel_udp"
+        ]
+      }
+    },
+    {
+      "name": "paperboat_edge_update_operations_total",
+      "kind": "counter",
+      "labels": {
+        "outcome": [
+          "canceled",
+          "failed",
+          "success"
+        ],
+        "phase": [
+          "activate",
+          "download",
+          "health_gate",
+          "quarantine",
+          "rollback",
+          "stage",
+          "verify"
+        ]
+      }
+    },
+    {
+      "name": "paperboat_runtime_update_rollbacks_total",
+      "kind": "counter"
+    },
+    {
+      "name": "paperboat_server_certificate_expiry_horizon_seconds",
+      "kind": "gauge",
+      "labels": {
+        "horizon": [
+          "expired",
+          "over_14d",
+          "under_14d",
+          "under_1h",
+          "under_24h",
+          "under_7d"
+        ]
+      }
+    },
+    {
+      "name": "paperboat_server_config_generations",
+      "kind": "gauge",
+      "labels": {
+        "state": [
+          "applied",
+          "desired"
+        ]
+      }
+    },
+    {
+      "name": "paperboat_server_dns_verification_duration_seconds",
+      "kind": "histogram",
+      "labels": {
+        "outcome": [
+          "failed",
+          "success",
+          "waiting"
+        ]
+      },
+      "buckets": [
+        1,
+        5,
+        10,
+        30,
+        60,
+        120,
+        300,
+        600
+      ]
+    },
+    {
+      "name": "paperboat_server_dns_verification_failures_total",
+      "kind": "counter",
+      "labels": {
+        "failure_class": [
+          "conflict",
+          "invalid",
+          "nxdomain",
+          "provider",
+          "timeout",
+          "unauthorized",
+          "unknown"
+        ]
+      }
+    },
+    {
+      "name": "paperboat_server_http_request_duration_seconds",
+      "kind": "histogram",
+      "labels": {
+        "route_family": [
+          "edge_control",
+          "health",
+          "internal",
+          "other",
+          "public_api",
+          "release"
+        ],
+        "status_class": [
+          "1xx",
+          "2xx",
+          "3xx",
+          "4xx",
+          "5xx"
+        ]
+      },
+      "buckets": [
+        0.001,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1,
+        2,
+        5,
+        10
+      ]
+    },
+    {
+      "name": "paperboat_server_http_requests_total",
+      "kind": "counter",
+      "labels": {
+        "method": [
+          "delete",
+          "get",
+          "other",
+          "patch",
+          "post",
+          "put"
+        ],
+        "route_family": [
+          "edge_control",
+          "health",
+          "internal",
+          "other",
+          "public_api",
+          "release"
+        ],
+        "status_class": [
+          "1xx",
+          "2xx",
+          "3xx",
+          "4xx",
+          "5xx"
+        ]
+      }
+    },
+    {
+      "name": "paperboat_server_http_route_duration_seconds",
+      "kind": "histogram",
+      "labels": {
+        "route": [
+          "unmatched"
+        ],
+        "status_class": [
+          "1xx",
+          "2xx",
+          "3xx",
+          "4xx",
+          "5xx"
+        ]
+      },
+      "buckets": [
+        0.001,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1,
+        2,
+        5,
+        10
+      ]
+    },
+    {
+      "name": "paperboat_server_http_route_requests_total",
+      "kind": "counter",
+      "labels": {
+        "method": [
+          "delete",
+          "get",
+          "other",
+          "patch",
+          "post",
+          "put"
+        ],
+        "route": [
+          "unmatched"
+        ],
+        "status_class": [
+          "1xx",
+          "2xx",
+          "3xx",
+          "4xx",
+          "5xx"
+        ]
+      }
+    },
+    {
+      "name": "paperboat_server_operation_idempotency_total",
+      "kind": "counter",
+      "labels": {
+        "outcome": [
+          "conflict",
+          "new",
+          "reused"
+        ]
+      }
+    },
+    {
+      "name": "paperboat_server_relay_subject_observations_total",
+      "kind": "counter",
+      "labels": {
+        "shape": [
+          "digest_only",
+          "full",
+          "required"
+        ]
+      }
+    },
+    {
+      "name": "paperboat_server_route_errors_total",
+      "kind": "counter",
+      "labels": {
+        "class": [
+          "conflict",
+          "edge",
+          "internal",
+          "not_found",
+          "origin",
+          "paused",
+          "unauthorized"
+        ]
+      }
+    },
+    {
+      "name": "paperboat_server_route_latency_seconds",
+      "kind": "histogram",
+      "labels": {
+        "protocol": [
+          "h2c",
+          "http",
+          "https",
+          "tcp",
+          "websocket"
+        ]
+      },
+      "buckets": [
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1,
+        2,
+        5,
+        10
+      ]
+    },
+    {
+      "name": "paperboat_server_service_crash_loop",
+      "kind": "gauge",
+      "labels": {
+        "state": [
+          "clear",
+          "detected"
+        ]
+      }
+    },
+    {
+      "name": "paperboat_server_service_restarts_total",
+      "kind": "counter",
+      "labels": {
+        "outcome": [
+          "failed",
+          "success"
+        ]
+      }
+    },
+    {
+      "name": "paperboat_server_service_uptime_seconds",
+      "kind": "gauge",
+      "labels": {
+        "state": [
+          "degraded",
+          "running",
+          "stopped"
+        ]
+      }
+    },
+    {
+      "name": "paperboat_server_service_watchdog_total",
+      "kind": "counter",
+      "labels": {
+        "outcome": [
+          "failed",
+          "healthy",
+          "restarted"
+        ]
+      }
+    },
+    {
+      "name": "paperboat_server_tunnel_lease_cleanup_total",
+      "kind": "counter",
+      "labels": {
+        "outcome": [
+          "already_clean",
+          "failed",
+          "success"
+        ]
+      }
+    },
+    {
+      "name": "paperboat_server_worker_mode",
+      "kind": "gauge",
+      "labels": {
+        "mode": [
+          "drained",
+          "leader",
+          "standby"
+        ]
+      }
+    },
+    {
+      "name": "provider_github_errors_total",
+      "kind": "counter"
+    },
+    {
+      "name": "provider_github_latency_ms_max",
+      "kind": "gauge"
+    },
+    {
+      "name": "provider_github_latency_ms_total",
+      "kind": "counter"
+    },
+    {
+      "name": "provider_github_requests_total",
+      "kind": "counter"
+    },
+    {
+      "name": "provider_helper_errors_total",
+      "kind": "counter"
+    },
+    {
+      "name": "provider_helper_latency_ms_max",
+      "kind": "gauge"
+    },
+    {
+      "name": "provider_helper_latency_ms_total",
+      "kind": "counter"
+    },
+    {
+      "name": "provider_helper_requests_total",
+      "kind": "counter"
+    },
+    {
+      "name": "provider_provider_route_errors_total",
+      "kind": "counter"
+    },
+    {
+      "name": "provider_provider_route_latency_ms_max",
+      "kind": "gauge"
+    },
+    {
+      "name": "provider_provider_route_latency_ms_total",
+      "kind": "counter"
+    },
+    {
+      "name": "provider_provider_route_requests_total",
+      "kind": "counter"
+    },
+    {
+      "name": "provider_stripe_errors_total",
+      "kind": "counter"
+    },
+    {
+      "name": "provider_stripe_latency_ms_max",
+      "kind": "gauge"
+    },
+    {
+      "name": "provider_stripe_latency_ms_total",
+      "kind": "counter"
+    },
+    {
+      "name": "provider_stripe_requests_total",
+      "kind": "counter"
+    },
+    {
+      "name": "provider_unknown_errors_total",
+      "kind": "counter"
+    },
+    {
+      "name": "provider_unknown_latency_ms_max",
+      "kind": "gauge"
+    },
+    {
+      "name": "provider_unknown_latency_ms_total",
+      "kind": "counter"
+    },
+    {
+      "name": "provider_unknown_requests_total",
+      "kind": "counter"
+    },
+    {
+      "name": "provider_workos_errors_total",
+      "kind": "counter"
+    },
+    {
+      "name": "provider_workos_latency_ms_max",
+      "kind": "gauge"
+    },
+    {
+      "name": "provider_workos_latency_ms_total",
+      "kind": "counter"
+    },
+    {
+      "name": "provider_workos_requests_total",
+      "kind": "counter"
+    },
+    {
+      "name": "revocations_propagated_total",
+      "kind": "counter"
+    },
+    {
+      "name": "route_ready_total",
+      "kind": "counter"
+    },
+    {
+      "name": "terminal_operation_alerts_total",
+      "kind": "counter"
+    },
+    {
+      "name": "terminal_operation_retries_total",
+      "kind": "counter"
+    },
+    {
+      "name": "terminal_operations_applied_total",
+      "kind": "counter"
+    },
+    {
+      "name": "terminal_sessions_closed_total",
+      "kind": "counter"
+    },
+    {
+      "name": "terminal_sessions_created_total",
+      "kind": "counter"
+    },
+    {
+      "name": "terminal_sessions_deleted_total",
+      "kind": "counter"
+    },
+    {
+      "name": "terminal_snapshot_failures_total",
+      "kind": "counter"
+    },
+    {
+      "name": "terminal_snapshots_total",
+      "kind": "counter"
+    },
+    {
+      "name": "user_machine_availability_drift_depth",
+      "kind": "gauge"
+    },
+    {
+      "name": "user_machine_bootstrap_failure_depth",
+      "kind": "gauge"
+    },
+    {
+      "name": "user_machine_heartbeat_oldest_age_seconds",
+      "kind": "gauge"
+    },
+    {
+      "name": "user_machine_privileged_service_error_depth",
+      "kind": "gauge"
+    },
+    {
+      "name": "user_machine_unsupported_host_scope_depth",
+      "kind": "gauge"
+    }
+  ]
+}

@@ -1,0 +1,346 @@
+package operator
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/paperboat-oss/paperboat/server/internal/auth"
+	"github.com/paperboat-oss/paperboat/server/internal/config"
+	"github.com/paperboat-oss/paperboat/server/internal/db"
+	"github.com/paperboat-oss/paperboat/server/internal/releases"
+)
+
+// fleetHash is the executable hash a machine running the official build of version reports in these tests.
+func fleetHash(version string) string {
+	sum := sha256.Sum256([]byte("official build " + version))
+	return hex.EncodeToString(sum[:])
+}
+
+func TestFleetVersionOrderAndOldestOnline(t *testing.T) {
+	a, _ := versionKey("2026.10.9.3")
+	b, _ := versionKey("2026.10.10.1")
+	if !versionLess(a, b) || versionLess(b, a) || versionLess(a, a) {
+		t.Fatalf("2026.10.9.3 must be older than 2026.10.10.1 (numeric, not text, order)")
+	}
+	for _, v := range []string{"dev-abc1234", "unknown", "2026.10.9", "2026.10.x.1", "-1.2.3.4", ""} {
+		if _, ok := versionKey(v); ok {
+			t.Errorf("%q has no order", v)
+		}
+	}
+	rows := []FleetVersionRow{
+		{Platform: "linux", Version: "2026.10.9.3", Official: true, Online: 0},
+		{Platform: "linux", Version: "2026.10.12.1", Official: true, Online: 2},
+		{Platform: "darwin", Version: "2026.10.10.1", Official: true, Online: 1},
+		{Platform: "linux", Version: "2026.1.1.1", Official: false, Online: 3}, // a custom build claiming an old release
+		{Platform: "linux", Version: "dev-abc", Online: 5},
+	}
+	if got := oldestOnline(rows, ""); got != "2026.10.10.1" {
+		t.Errorf("oldest online = %q (offline-only, dev and unverified versions are skipped)", got)
+	}
+	if got := oldestOnline(rows, "linux"); got != "2026.10.12.1" {
+		t.Errorf("oldest online linux = %q", got)
+	}
+}
+
+func TestFleetKindsAreOperatorOnly(t *testing.T) {
+	for _, kind := range []string{"fleet_versions", "fleet_rollouts"} {
+		for role, want := range map[string]bool{"admin": true, "operations": true, "support": false, "billing": false} {
+			if got := allowed(auth.Role(role), kind); got != want {
+				t.Errorf("%s may read %s: %v, want %v", role, kind, got, want)
+			}
+		}
+	}
+}
+
+// fleetSeed builds a small fleet under one fresh account and returns the service and a unique suffix. Versions use
+// the year 2098/2099 so every exact assertion is about rows only this test creates.
+func fleetSeed(t *testing.T) (*Service, *db.DB, string) {
+	t.Helper()
+	dsn := strings.TrimSpace(os.Getenv("PAPERBOAT_TEST_DATABASE_DSN"))
+	if dsn == "" {
+		t.Skip("set PAPERBOAT_TEST_DATABASE_DSN")
+	}
+	if err := db.ValidateIsolatedTestDSN(dsn, os.Getenv("PAPERBOAT_DATABASE_DSN")); err != nil {
+		t.Fatal(err)
+	}
+	store, err := db.Open(config.Database{Driver: "postgres", DSN: dsn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	ctx := context.Background()
+	if err := db.Migrate(ctx, store); err != nil {
+		t.Fatal(err)
+	}
+	suffix := strings.ReplaceAll(time.Now().UTC().Format("150405.000000000"), ".", "")
+	user := "usr_fleet_" + suffix
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := store.Pool().Exec(ctx, q, args...); err != nil {
+			t.Fatalf("%v\n%s", err, q)
+		}
+	}
+	exec(`INSERT INTO users(id,workos_subject,primary_email,display_name,status,role) VALUES($1,$1,$2,'Fleet','active','user')`, user, user+"@example.test")
+	t.Cleanup(func() {
+		bg := context.Background()
+		store.Pool().Exec(bg, `DELETE FROM user_machines WHERE user_id=$1`, user)
+		store.Pool().Exec(bg, `DELETE FROM users WHERE id=$1`, user)
+		store.Pool().Exec(bg, `DELETE FROM fleet_version_daily WHERE version LIKE '2098.%' OR version LIKE '2099.%'`)
+		store.Pool().Exec(bg, `DELETE FROM release_target_hashes WHERE version LIKE '2098.%' OR version LIKE '2099.%'`)
+	})
+	// alias, platform, reporter version, last seen (an interval; "" never), online
+	for i, m := range [][5]string{
+		{"new", "linux", "2099.2.1.1", "0 seconds", "t"},
+		{"never", "linux", "2098.1.1.1", "", "f"},
+		{"hours", "linux", "2098.1.1.1", "2 hours", "f"},
+		{"failed", "linux", "2098.1.1.1", "10 days", "f"},
+		{"mac", "darwin", "2098.1.1.1", "40 days", "f"},
+		{"dev", "linux", "", "3 days", "f"},
+	} {
+		id := fmt.Sprintf("host-fleet-%d-%s", i, suffix)
+		state := "offline"
+		if m[4] == "t" {
+			state = "online"
+		}
+		seen := "NULL"
+		if m[3] != "" {
+			seen = "now()-interval '" + m[3] + "'"
+		}
+		hash := ""
+		if strings.HasPrefix(m[2], "20") { // a release version: the machine runs its signed target
+			hash = fleetHash(m[2])
+			exec(`INSERT INTO release_target_hashes(version,platform,architecture,sha256) VALUES($1,$2,'amd64',$3) ON CONFLICT DO NOTHING`, m[2], m[1], hash)
+		}
+		exec(`INSERT INTO user_machines(id,user_id,environment_id,platform,architecture,workspace_root,state,seat_state,alias,reporter_version,reporter_sha256,online,last_seen_at)
+ VALUES($1,$2,$1,$3,'amd64','/workspace',$4,'occupied',$5,NULLIF($6,''),NULLIF($8,''),$7::boolean,`+seen+`)`, id, user, m[1], state, m[0]+"-"+suffix, m[2], m[4], hash)
+	}
+	obs := func(alias, current, target, state, code string) {
+		exec(`INSERT INTO user_machine_update_observations(user_machine_id,environment_id,schema,current_version,target_version,channel,state,error_code,operation_id,installation_generation,worker_generation,os_boot_id,rollback_count,observed_at,payload_hash)
+ SELECT id,environment_id,'test.fleet/v1',$2,NULLIF($3,''),'stable',$4,NULLIF($5,''),'operation-'||id,1,1,'boot',0,now(),decode(repeat('00',32),'hex') FROM user_machines WHERE user_id=$1 AND alias=$6`,
+			user, current, target, state, code, alias+"-"+suffix)
+	}
+	obs("failed", "2098.1.1.1", "2099.2.1.1", "failed", "signature_invalid")
+	obs("dev", "dev-abc1234", "", "idle", "")
+	exec(`UPDATE release_target_hashes SET first_seen_at=now()-interval '5 days' WHERE version='2099.2.1.1'`)
+	exec(`UPDATE release_target_hashes SET first_seen_at=now()-interval '30 days' WHERE version='2098.1.1.1'`)
+	exec(`INSERT INTO fleet_version_daily(day,platform,version,machines) VALUES((now() AT TIME ZONE 'UTC')::date-3,'linux','2098.1.1.1',10),((now() AT TIME ZONE 'UTC')::date-3,'linux','2099.2.1.1',0)`)
+	return NewService(store), store, suffix
+}
+
+// Customer-installed relays and edges are counted by capability and readiness; the operator's own (global) are not.
+func TestFleetVersionsRolloutsAndOfflineOnPostgres(t *testing.T) {
+	s, store, suffix := fleetSeed(t)
+	ctx := context.Background()
+	if err := s.SnapshotFleet(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SnapshotFleet(ctx); err != nil { // a second snapshot replaces today's rows, never doubles them
+		t.Fatal(err)
+	}
+	err := store.InTx(ctx, func(ctx context.Context, tx *db.Tx) error {
+		v, err := s.readFleetVersions(ctx, tx)
+		if err != nil {
+			return err
+		}
+		row := func(platform, version string) FleetVersionRow {
+			for _, r := range v.Versions {
+				if r.Platform == platform && r.Version == version {
+					return r
+				}
+			}
+			return FleetVersionRow{}
+		}
+		if r := row("linux", "2099.2.1.1"); r.Machines != 1 || r.Online != 1 || r.Users != 1 {
+			t.Errorf("linux 2099.2.1.1 = %+v", r)
+		}
+		if r := row("linux", "2098.1.1.1"); r.Machines != 3 || r.Online != 0 || r.Users != 1 {
+			t.Errorf("linux 2098.1.1.1 = %+v", r)
+		}
+		if r := row("darwin", "2098.1.1.1"); r.Machines != 1 {
+			t.Errorf("darwin 2098.1.1.1 = %+v", r)
+		}
+		if r := row("linux", "dev-abc1234"); r.Machines != 1 {
+			t.Errorf("a machine with no reporter version falls back to its update agent's: %+v", r)
+		}
+		var found bool
+		for _, f := range v.Failures {
+			found = found || f == FleetFailure{TargetVersion: "2099.2.1.1", State: "failed", ErrorCode: "signature_invalid", Machines: 1}
+		}
+		if !found {
+			t.Errorf("failure reasons = %+v", v.Failures)
+		}
+
+		ro, err := s.readFleetRollouts(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if len(ro.Rollouts) < 2 || ro.Rollouts[0].Version != "2099.2.1.1" || ro.Rollouts[1].Version != "2098.1.1.1" {
+			t.Fatalf("rollouts order = %+v (newest published version 2099.2.1.1 must be current, ahead of 2098.1.1.1)", ro.Rollouts)
+		}
+		r := &ro.Rollouts[0]
+		if r.Updated != 1 || r.Failed != 1 || r.RolledBack != 0 || r.Older < 3 || r.UnreachableSince < 2 || r.OfflineNow < 1 || r.Other < 1 {
+			t.Errorf("rollout counts = %+v", *r)
+		}
+		if len(r.Platforms) != 1 || r.Platforms[0] != "linux" {
+			t.Errorf("rollout platforms = %v (the platforms published for this version)", r.Platforms)
+		}
+		if time.Since(r.StartedAt) < 4*24*time.Hour || time.Since(r.StartedAt) > 6*24*time.Hour {
+			t.Errorf("a rollout starts when the server first offered it: %v", r.StartedAt)
+		}
+		if ov, err := s.readOverview(ctx, tx, auth.RoleAdmin); err != nil {
+			return err
+		} else if ov.Release == nil || ov.Release.Version != "2099.2.1.1" || ov.Release.Updated != 1 {
+			t.Errorf("overview release = %+v, want 2099.2.1.1 with 1 updated", ov.Release)
+		}
+		if len(r.Failures) != 1 || r.Failures[0].ErrorCode != "signature_invalid" {
+			t.Errorf("rollout failures = %+v", r.Failures)
+		}
+		if len(r.Series) < 2 || r.Series[0].Total != 10 || r.Series[0].Updated != 0 {
+			t.Fatalf("series = %+v (the day three days ago holds 10 older machines)", r.Series)
+		}
+		last := r.Series[len(r.Series)-1]
+		if last.Updated != 1 || last.Total < 4 || last.Failed != 1 {
+			t.Errorf("today's point = %+v", last)
+		}
+
+		var failed MachinePage
+		if failed, err = s.readMachines(ctx, tx, "q="+suffix+"&update=failed", "", 50); err != nil {
+			return err
+		}
+		if failed.Count() < 1 || failed.Items[0].UpdateState == "" {
+			t.Errorf("machines whose update failed = %+v", failed)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE release_target_hashes SET first_seen_at=now() WHERE version='2098.1.1.1'`); err != nil {
+			return err
+		}
+		if after, err := s.readFleetRollouts(ctx, tx); err != nil {
+			return err
+		} else if len(after.Rollouts) < 2 || after.Rollouts[0].Version != "2099.2.1.1" {
+			t.Errorf("newer first_seen_at on older version 2098.1.1.1 must not beat 2099.2.1.1: %+v", after.Rollouts)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A build is official only when its executable hash is that of a signed target of the same version, platform and
+// architecture: the same version string with another hash is a custom build.
+func TestFleetOfficialBuildNeedsTheSignedTargetHashOnPostgres(t *testing.T) {
+	s, store, suffix := fleetSeed(t)
+	ctx := context.Background()
+	read := func() FleetVersions {
+		var v FleetVersions
+		if err := store.InTx(ctx, func(ctx context.Context, tx *db.Tx) (err error) { v, err = s.readFleetVersions(ctx, tx); return }); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	count := func(v FleetVersions, platform, version string, official bool) int64 {
+		for _, r := range v.Versions {
+			if r.Platform == platform && r.Version == version && r.Official == official {
+				return r.Machines
+			}
+		}
+		return 0
+	}
+	before := read()
+	if count(before, "linux", "2099.2.1.1", true) != 1 || count(before, "linux", "2099.2.1.1", false) != 0 {
+		t.Fatalf("seed: the machine on the signed 2099.2.1.1 target must be official: %+v", before.Versions)
+	}
+	add := func(name, platform, arch, hash string) {
+		t.Helper()
+		id := "host-fleet-" + name + "-" + suffix
+		if _, err := store.Pool().Exec(ctx, `INSERT INTO user_machines(id,user_id,environment_id,platform,architecture,workspace_root,state,seat_state,alias,reporter_version,reporter_sha256,online,last_seen_at)
+ VALUES($1,$2,$1,$3,$4,'/workspace','online','occupied',$5,'2099.2.1.1',NULLIF($6,''),true,now())`, id, "usr_fleet_"+suffix, platform, arch, name+"-"+suffix, hash); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("forged", "linux", "amd64", fleetHash("2099.2.1.0"))    // the right version string, another build
+	add("unhashed", "linux", "amd64", "")                       // reports no hash
+	add("otherarch", "linux", "arm64", fleetHash("2099.2.1.1")) // the amd64 target's hash on an arm64 machine
+	after := read()
+	if got := count(after, "linux", "2099.2.1.1", true); got != 1 {
+		t.Errorf("official 2099.2.1.1 machines = %d, want the one on the signed target", got)
+	}
+	if got := count(after, "linux", "2099.2.1.1", false); got != 3 {
+		t.Errorf("non-official 2099.2.1.1 machines = %d, want 3 (wrong hash, no hash, wrong architecture)", got)
+	}
+	if d := after.NonOfficial.Machines - before.NonOfficial.Machines; d != 3 {
+		t.Errorf("non-official builds +%d, want +3", d)
+	}
+	if d := after.NonOfficial.Versions - before.NonOfficial.Versions; d != 1 {
+		t.Errorf("non-official versions +%d, want +1 (2099.2.1.1 now has custom builds)", d)
+	}
+}
+
+func TestFleetRecordsTheHashOfEverySignedTargetOnPostgres(t *testing.T) {
+	s, store, _ := fleetSeed(t)
+	ctx := context.Background()
+	asset := releases.Asset{Version: "2099.9.9.1", Platform: "linux", Architecture: "arm64", SHA256: fleetHash("2099.9.9.1")}
+	for i := 0; i < 2; i++ { // the worker records the same target every run
+		if err := s.recordTargets(ctx, map[string]releases.Asset{"linux-arm64": asset}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var n int
+	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM release_target_hashes WHERE version='2099.9.9.1' AND platform='linux' AND architecture='arm64' AND sha256=$1`, asset.SHA256).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("recorded rows = %d, %v", n, err)
+	}
+}
+
+// A build that is not a signed target has no place in the rollout order, whatever version it claims: it is not
+// "updated" to the release, its failed update is not the release's, and the daily chart does not total it.
+func TestFleetRolloutIgnoresUnverifiedBuildsOnPostgres(t *testing.T) {
+	s, store, suffix := fleetSeed(t)
+	ctx := context.Background()
+	read := func() (FleetRollout, FleetPoint) {
+		t.Helper()
+		if err := s.SnapshotFleet(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var found FleetRollout
+		if err := store.InTx(ctx, func(ctx context.Context, tx *db.Tx) error {
+			ro, err := s.readFleetRollouts(ctx, tx)
+			for _, r := range ro.Rollouts {
+				if r.Version == "2099.2.1.1" {
+					found = r
+				}
+			}
+			return err
+		}); err != nil || len(found.Series) == 0 {
+			t.Fatalf("rollout %+v: %v", found, err)
+		}
+		return found, found.Series[len(found.Series)-1]
+	}
+	before, beforeToday := read()
+	user := "usr_fleet_" + suffix
+	for i, claim := range []string{"2099.2.1.1", "2098.1.1.1"} { // claims the release / an older version
+		id := fmt.Sprintf("host-fleet-forged%d-%s", i, suffix)
+		if _, err := store.Pool().Exec(ctx, `INSERT INTO user_machines(id,user_id,environment_id,platform,architecture,workspace_root,state,seat_state,alias,reporter_version,reporter_sha256,online,last_seen_at)
+ VALUES($1,$2,$1,'linux','amd64','/workspace','online','occupied',$3,$4,$5,true,now())`, id, user, id, claim, fleetHash("forged")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Pool().Exec(ctx, `INSERT INTO user_machine_update_observations(user_machine_id,environment_id,schema,current_version,target_version,channel,state,error_code,operation_id,installation_generation,worker_generation,os_boot_id,rollback_count,observed_at,payload_hash)
+ VALUES($1,$1,'test.fleet/v1',$2,'2099.2.1.1','stable','failed','signature_invalid','operation-'||$1,1,1,'boot',0,now(),decode(repeat('00',32),'hex'))`, id, claim); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after, afterToday := read()
+	if after.Updated != before.Updated || after.Older != before.Older || after.Failed != before.Failed {
+		t.Errorf("unverified builds moved the rollout: updated %d->%d older %d->%d failed %d->%d", before.Updated, after.Updated, before.Older, after.Older, before.Failed, after.Failed)
+	}
+	if after.Other != before.Other+2 {
+		t.Errorf("other = %d, want %d (both unverified builds have no order)", after.Other, before.Other+2)
+	}
+	if afterToday.Updated != beforeToday.Updated || afterToday.Total != beforeToday.Total {
+		t.Errorf("today's chart point %+v -> %+v: unverified builds must not be totalled or updated", beforeToday, afterToday)
+	}
+}

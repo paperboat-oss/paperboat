@@ -1,0 +1,95 @@
+package selfhost
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/paperboat-oss/paperboat/server/internal/db"
+	"github.com/paperboat-oss/paperboat/server/internal/endpoints"
+	"github.com/paperboat-oss/paperboat/server/internal/publicationdns"
+)
+
+// ErrLiveEdgeModeChange refuses a change of edge ownership while anything the edges serve is still running.
+var ErrLiveEdgeModeChange = fmt.Errorf("%w: stop the workspace's running tunnels before changing edge ownership; configure customer DNS and certificates before restarting them", ErrInvalid)
+
+// LiveItem is one running tunnel an edge ownership change would strand. Browser terminals are not
+// listed: they always use Paperboat's edges, whatever the mode.
+type LiveItem struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// Temporary: it cannot be paused, only stopped.
+	Temporary bool `json:"temporary,omitempty"`
+}
+
+// LivePublicationsError is ErrLiveEdgeModeChange with how many things are still running and the first few by name.
+type LivePublicationsError struct {
+	Count int
+	Items []LiveItem
+}
+
+func (e *LivePublicationsError) Error() string { return ErrLiveEdgeModeChange.Error() }
+func (e *LivePublicationsError) Unwrap() error { return ErrLiveEdgeModeChange }
+
+// liveEdgeSQL lists a workspace's running tunnels (args: account, team or NULL): everything a
+// change of edge ownership would strand.
+const liveEdgeSQL = `SELECT t.id,t.name,EXISTS(SELECT 1 FROM paperboat.tunnel_leases l WHERE l.tunnel_id=t.id),count(*) OVER () FROM paperboat.tunnels t
+ WHERE ($2::text IS NOT NULL OR t.account_id=$1) AND paperboat.publication_workspace_team('tunnel',t.id) IS NOT DISTINCT FROM $2::text
+ AND t.desired_state='active' AND t.deleted_at IS NULL AND ` + endpoints.UnlapsedTunnel + ` ORDER BY t.name,t.id LIMIT 50`
+
+// refuseLiveEdgeChange returns a LivePublicationsError (the first 50 running things, and the full count) when the workspace still has running resources.
+func refuseLiveEdgeChange(ctx context.Context, tx *db.Tx, account string, team any) error {
+	rows, err := tx.Query(ctx, liveEdgeSQL, account, team)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	live := &LivePublicationsError{}
+	for rows.Next() {
+		var item LiveItem
+		if err = rows.Scan(&item.ID, &item.Name, &item.Temporary, &live.Count); err != nil {
+			return err
+		}
+		live.Items = append(live.Items, item)
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	if live.Count > 0 {
+		return live
+	}
+	return nil
+}
+
+// workspaceResourcesSQL names a workspace's stopped-or-running tunnels that still have domains
+// (args: account, team or NULL): which a change of edge ownership must not leave without an edge.
+const workspaceResourcesSQL = `SELECT t.id,t.stable_endpoint FROM paperboat.tunnels t WHERE ($2::text IS NOT NULL OR t.account_id=$1) AND paperboat.publication_workspace_team('tunnel',t.id) IS NOT DISTINCT FROM $2::text AND t.deleted_at IS NULL
+ AND EXISTS(SELECT 1 FROM paperboat.tunnel_domains d WHERE d.tunnel_id=t.id AND d.deleted_at IS NULL)`
+
+// ErrNewEdgesNotAddressable means a workspace's domains cannot lead to the new edges yet.
+var ErrNewEdgesNotAddressable = fmt.Errorf("%w: your domains cannot point at the new servers yet because none has a verified public address; wait until a server shows as ready, then try again", ErrInvalid)
+
+// requireAddressableEdges runs after a workspace's edge mode flips, in the flipping transaction: every tunnel with a domain needs an edge
+// that can serve it. The domains themselves stay as they are: they point at the workspace's one name (publicationdns.TargetTx).
+func requireAddressableEdges(ctx context.Context, tx *db.Tx, account string, team any) error {
+	rows, err := tx.Query(ctx, workspaceResourcesSQL, account, team)
+	if err != nil {
+		return err
+	}
+	type resource struct{ ID, Endpoint string }
+	resources, err := pgx.CollectRows(rows, pgx.RowToStructByPos[resource])
+	if err != nil {
+		return err
+	}
+	for _, r := range resources {
+		_, err = publicationdns.ResolveTargetTx(ctx, tx, r.ID, r.Endpoint)
+		if errors.Is(err, publicationdns.ErrSelfhostPlacementRequired) {
+			return ErrNewEdgesNotAddressable
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}

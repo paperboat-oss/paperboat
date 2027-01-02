@@ -1,0 +1,865 @@
+package edgehttp
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/paperboat-oss/paperboat/edge/internal/datacarrier"
+	"github.com/paperboat-oss/paperboat/edge/internal/route"
+	"github.com/paperboat-oss/paperboat/shared/connectorprotocol"
+	"github.com/paperboat-oss/paperboat/shared/safego"
+)
+
+const (
+	defaultDataCarrierRouteOpenTimeout = 10 * time.Second
+)
+
+var (
+	ErrDataCarrierRouteInvalid     = errors.New("invalid durable data-carrier route")
+	ErrDataCarrierRouteUnavailable = datacarrier.PeerLabel("durable data-carrier route is unavailable")
+	ErrDataCarrierRouteTransport   = datacarrier.PeerLabel("durable data-carrier route transport failed")
+)
+
+// DataCarrierRouteRegistry owns the edge's authenticated connector sessions.
+// A single connector carrier may serve many route assignments; assignments
+// select it by the complete connector/session/process/config identity tuple.
+// It never stores or accepts a host-local origin address.
+type DataCarrierRouteRegistry struct {
+	addressAllowed   func(host, address string) bool
+	ingressAuthority func(context.Context, route.RouteRule) (connectorprotocol.IngressDecision, error)
+	ingressLimits    *IngressLimits
+	usage            IngressUsage
+	publicTCPIdle    time.Duration
+	done             chan struct{}
+	once             sync.Once
+	mu               sync.RWMutex
+	closed           bool
+	byKey            map[string]*dataCarrierRouteEntry
+	connected        chan struct{}
+	// lost records tunnels whose carrier just ended, so a request holds for the re-attach.
+	lost lostCarriers
+}
+
+func tunnelLossKey(accountID, tunnelID string) string { return accountID + "/" + tunnelID }
+
+type dataCarrierRouteEntry struct {
+	identity                  datacarrier.Identity
+	machineIdentityPublicKey  string
+	machineIdentityThumbprint string
+	server                    *datacarrier.Server
+	done                      chan struct{}
+	once                      sync.Once
+	state                     ReplicaState
+	// confirmed is the assignment generation of each route this carrier's machine said it serves (ProbeRoutes).
+	confirmed map[string]uint64
+}
+
+// ReplicaState is the edge-local, secret-free selection observation for one
+// authenticated connector session. RouteIDs is the exact admission set for
+// this carrier. Updates replace the complete observation atomically.
+type ReplicaState struct {
+	Ready         bool
+	Generation    uint64
+	RouteIDs      []string
+	HealthyRoutes []string
+	RouteBindings []ReplicaRouteBinding
+	FailureDomain string
+	Latency       time.Duration
+	Capacity      uint32
+	// Engine marks an agent's runtime carrier serving its tunnel routes. A public tunnel stream on it carries
+	// no ingress decision preface: the agent has no connector bootstrap authority to check one against.
+	Engine bool
+}
+
+// ReplicaRouteBinding retains the immutable server assignment tuple for one
+// route on a replica. RouteIDs alone are insufficient because a stale or
+// forged route rule can reuse the same route ID across assignment changes.
+type ReplicaRouteBinding struct {
+	RouteID              string
+	AssignmentID         string
+	AssignmentGeneration uint64
+	RouteGeneration      uint64
+	ConfigContentHash    string
+}
+
+type DataCarrierRouteRegistryConfig struct {
+	IngressAuthority func(context.Context, route.RouteRule) (connectorprotocol.IngressDecision, error)
+	IngressLimits    *IngressLimits
+	Usage            IngressUsage
+	// PublicTCPIdleTimeout closes a public TCP or TLS stream after this long without traffic in
+	// either direction; zero keeps idle streams open.
+	PublicTCPIdleTimeout time.Duration
+	// AddressAllowed, when set, applies the owner's IP allow/deny lists to public TCP and TLS streams.
+	AddressAllowed func(host, address string) bool
+}
+
+func NewDataCarrierRouteRegistry(config DataCarrierRouteRegistryConfig) (*DataCarrierRouteRegistry, error) {
+	if config.PublicTCPIdleTimeout < 0 {
+		return nil, ErrDataCarrierRouteInvalid
+	}
+	limits, err := newIngressLimits(config.IngressLimits)
+	if err != nil {
+		return nil, ErrDataCarrierRouteInvalid
+	}
+	return &DataCarrierRouteRegistry{ingressAuthority: config.IngressAuthority, ingressLimits: limits, usage: config.Usage, publicTCPIdle: config.PublicTCPIdleTimeout, addressAllowed: config.AddressAllowed, done: make(chan struct{}), byKey: make(map[string]*dataCarrierRouteEntry), connected: make(chan struct{}, 1)}, nil
+}
+
+// AttachReplica registers a carrier with its exact route compatibility and
+// current health.
+func (r *DataCarrierRouteRegistry) AttachReplica(server *datacarrier.Server, machineIdentityPublicKey, machineIdentityThumbprint string, state ReplicaState) error {
+	if err := validateReplicaState(server, state); err != nil {
+		return err
+	}
+	if r == nil || server == nil {
+		return ErrDataCarrierRouteInvalid
+	}
+	identity := server.Identity()
+	if err := identity.Validate(); err != nil {
+		return ErrDataCarrierRouteInvalid
+	}
+	entry := &dataCarrierRouteEntry{identity: identity, machineIdentityPublicKey: machineIdentityPublicKey, machineIdentityThumbprint: machineIdentityThumbprint, server: server, done: make(chan struct{}), state: normalizeReplicaState(state)}
+	key := carrierRouteIdentityKey(identity)
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return ErrDataCarrierRouteUnavailable
+	}
+	old := r.byKey[key]
+	if old != nil {
+		if old.server == server {
+			if old.machineIdentityPublicKey != "" && (old.machineIdentityPublicKey != machineIdentityPublicKey || old.machineIdentityThumbprint != machineIdentityThumbprint) {
+				r.mu.Unlock()
+				return ErrDataCarrierRouteUnavailable
+			}
+			old.machineIdentityPublicKey = machineIdentityPublicKey
+			old.machineIdentityThumbprint = machineIdentityThumbprint
+			r.mu.Unlock()
+			return nil
+		}
+		old.once.Do(func() { close(old.done) })
+	}
+	r.byKey[key] = entry
+	r.mu.Unlock()
+	select {
+	case r.connected <- struct{}{}:
+	default: // a wake is already pending; one reconcile covers every carrier connected so far
+	}
+	go r.watch(entry, key)
+	return nil
+}
+
+// Connected wakes the route worker when a carrier session attaches, so a route
+// pending on that carrier is published now instead of at the next control tick.
+// Wakes coalesce into one pending signal; the route worker is its only reader.
+func (r *DataCarrierRouteRegistry) Connected() <-chan struct{} { return r.connected }
+
+// UpdateReplicaState applies an observation only to the exact live session.
+// A delayed observation from an overlapping old session cannot mutate its
+// replacement, even when both share connector and host identity.
+func (r *DataCarrierRouteRegistry) UpdateReplicaState(server *datacarrier.Server, state ReplicaState) error {
+	if err := validateReplicaState(server, state); err != nil {
+		return err
+	}
+	key := carrierRouteIdentityKey(server.Identity())
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry := r.byKey[key]
+	if entry == nil || entry.server != server {
+		return ErrDataCarrierRouteUnavailable
+	}
+	entry.state = normalizeReplicaState(state)
+	return nil
+}
+
+func (r *DataCarrierRouteRegistry) recordOpenLatency(entry *dataCarrierRouteEntry, sample time.Duration) {
+	if r == nil || entry == nil || sample <= 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	current := r.byKey[carrierRouteIdentityKey(entry.identity)]
+	if current != entry || len(entry.state.RouteIDs) == 0 {
+		return
+	}
+	if entry.state.Latency <= 0 {
+		entry.state.Latency = sample
+	} else {
+		// Bounded EWMA smooths transient setup jitter without making a dead
+		// carrier sticky; readiness and stream failures remain hard gates.
+		entry.state.Latency = (entry.state.Latency*7 + sample) / 8
+	}
+}
+
+func validateReplicaState(server *datacarrier.Server, state ReplicaState) error {
+	if server == nil || state.Generation == 0 || state.Generation != server.Identity().Generation || state.FailureDomain == "" || state.Latency < 0 || state.Capacity == 0 {
+		return ErrDataCarrierRouteInvalid
+	}
+	if len(state.RouteIDs) == 0 || len(state.HealthyRoutes) > len(state.RouteIDs) || len(state.RouteBindings) != len(state.RouteIDs) {
+		return ErrDataCarrierRouteInvalid
+	}
+	seen := make(map[string]bool, len(state.RouteIDs))
+	for _, id := range state.RouteIDs {
+		if connectorprotocol.ValidateIdentifier(id) != nil || seen[id] {
+			return ErrDataCarrierRouteInvalid
+		}
+		seen[id] = true
+	}
+	for _, id := range state.HealthyRoutes {
+		if !seen[id] {
+			return ErrDataCarrierRouteInvalid
+		}
+	}
+	bindingSeen := make(map[string]bool, len(state.RouteBindings))
+	for _, binding := range state.RouteBindings {
+		if !seen[binding.RouteID] || bindingSeen[binding.RouteID] || connectorprotocol.ValidateIdentifier(binding.AssignmentID) != nil || binding.AssignmentGeneration == 0 || binding.RouteGeneration == 0 || !validRouteContentHash(binding.ConfigContentHash) {
+			return ErrDataCarrierRouteInvalid
+		}
+		bindingSeen[binding.RouteID] = true
+	}
+	return nil
+}
+
+// writesIngressDecision reports whether a stream opened on entry starts with the decision preface.
+func writesIngressDecision(entry *dataCarrierRouteEntry, decision *connectorprotocol.IngressDecision) bool {
+	return decision != nil && !(entry.state.Engine && decision.Binding.Audience == "public")
+}
+
+func normalizeReplicaState(state ReplicaState) ReplicaState {
+	state.RouteIDs = append([]string(nil), state.RouteIDs...)
+	state.HealthyRoutes = append([]string(nil), state.HealthyRoutes...)
+	state.RouteBindings = append([]ReplicaRouteBinding(nil), state.RouteBindings...)
+	sort.Strings(state.RouteIDs)
+	sort.Strings(state.HealthyRoutes)
+	sort.Slice(state.RouteBindings, func(i, j int) bool { return state.RouteBindings[i].RouteID < state.RouteBindings[j].RouteID })
+	return state
+}
+
+func validRouteContentHash(value string) bool {
+	if len(value) != len("sha256:")+64 || !strings.HasPrefix(value, "sha256:") {
+		return false
+	}
+	for _, character := range value[len("sha256:"):] {
+		if character < '0' || character > '9' && character < 'a' || character > 'f' {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *DataCarrierRouteRegistry) watch(entry *dataCarrierRouteEntry, key string) {
+	defer safego.Report()
+	if entry == nil || entry.server == nil {
+		return
+	}
+	select {
+	case <-entry.server.Done():
+		r.detach(entry, key)
+	case <-entry.done:
+	case <-r.done:
+	}
+}
+
+func (r *DataCarrierRouteRegistry) detach(entry *dataCarrierRouteEntry, key string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if current := r.byKey[key]; current == entry {
+		delete(r.byKey, key)
+		entry.once.Do(func() { close(entry.done) })
+		r.lost.mark(tunnelLossKey(entry.identity.AccountID, entry.identity.TunnelID))
+	}
+}
+
+// Detach is pointer-fenced so a closed/replaced carrier cannot remove a new
+// session that happens to share a connector identity prefix.
+func (r *DataCarrierRouteRegistry) Detach(server *datacarrier.Server) error {
+	if r == nil || server == nil {
+		return ErrDataCarrierRouteInvalid
+	}
+	key := carrierRouteIdentityKey(server.Identity())
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry := r.byKey[key]
+	if entry == nil {
+		return nil
+	}
+	if entry.server != server {
+		return ErrDataCarrierRouteUnavailable
+	}
+	delete(r.byKey, key)
+	entry.once.Do(func() { close(entry.done) })
+	if serverDone(server) {
+		r.lost.mark(tunnelLossKey(entry.identity.AccountID, entry.identity.TunnelID))
+	}
+	return nil
+}
+
+func (r *DataCarrierRouteRegistry) Close() error {
+	if r == nil {
+		return nil
+	}
+	r.once.Do(func() {
+		r.mu.Lock()
+		r.closed = true
+		for key, entry := range r.byKey {
+			delete(r.byKey, key)
+			entry.once.Do(func() { close(entry.done) })
+		}
+		r.mu.Unlock()
+		close(r.done)
+	})
+	return nil
+}
+
+func (r *DataCarrierRouteRegistry) Len() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.byKey)
+}
+
+func carrierRouteIdentityKey(identity datacarrier.Identity) string {
+	return strings.Join([]string{identity.AccountID, identity.HostID, identity.TunnelID, identity.ConnectorID, identity.SessionID, fmt.Sprint(identity.ProcessGeneration), fmt.Sprint(identity.Generation)}, "\x00")
+}
+
+// entriesFor lists the route's eligible carriers best first; one at its stream capacity (it is busy, not gone: an open
+// waits for a free stream) and then a draining one (its host sent goaway, e.g. the worker a handover replaced) sort last.
+func (r *DataCarrierRouteRegistry) entriesFor(rule route.RouteRule, requestID string) ([]*dataCarrierRouteEntry, error) {
+	if r == nil || rule.Kind != route.TunnelHTTPSWSS && rule.Kind != route.TunnelTCP && rule.Kind != route.TunnelUDP && rule.Kind != route.TunnelTLS && rule.Kind != route.TunnelPrivateTCP || rule.AccountID == "" || rule.HostID == "" || rule.TunnelID == "" || rule.ConnectorID == "" || rule.ConnectorSessionID == "" || rule.ConnectorProcessGeneration == 0 || rule.ConfigGeneration == 0 {
+		return nil, ErrDataCarrierRouteInvalid
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var eligible []*dataCarrierRouteEntry
+	for _, entry := range r.byKey {
+		if !carrierForRoute(entry, rule) {
+			continue
+		}
+		if !readyRouteReplica(entry, rule) || unconfirmedSuccessor(entry, rule) || replacedCarrier(entry, rule) {
+			continue
+		}
+		eligible = append(eligible, entry)
+	}
+	if len(eligible) == 0 {
+		return nil, ErrDataCarrierRouteUnavailable
+	}
+	last := make(map[*dataCarrierRouteEntry]int, len(eligible))
+	for _, entry := range eligible {
+		if entry.server.DrainingNow() {
+			last[entry] = 2
+		} else if uint32(entry.server.ActiveStreams()) >= entry.state.Capacity {
+			last[entry] = 1
+		}
+	}
+	sort.Slice(eligible, func(i, j int) bool {
+		if last[eligible[i]] != last[eligible[j]] {
+			return last[eligible[i]] < last[eligible[j]]
+		}
+		return replicaLess(eligible[i], eligible[j], requestID)
+	})
+	return eligible, nil
+}
+
+// unconfirmedSuccessor reports a carrier of the worker that takes over from rule's own (pb update) whose machine has not
+// said yet that it serves the route: it ends every stream until then, so requests stay on the old carrier.
+func unconfirmedSuccessor(entry *dataCarrierRouteEntry, rule route.RouteRule) bool {
+	routeID := carrierRouteID(rule)
+	binding, ok := replicaRouteBinding(entry.state.RouteBindings, routeID)
+	return ok && binding.AssignmentID == rule.AssignmentID && binding.AssignmentGeneration > rule.AssignmentGeneration &&
+		entry.confirmed[routeID] != binding.AssignmentGeneration
+}
+
+// replacedCarrier reports a carrier of the worker that rule's own one replaced: its requests are the successor's now.
+func replacedCarrier(entry *dataCarrierRouteEntry, rule route.RouteRule) bool {
+	binding, ok := replicaRouteBinding(entry.state.RouteBindings, carrierRouteID(rule))
+	return ok && binding.AssignmentID == rule.AssignmentID && binding.AssignmentGeneration < rule.AssignmentGeneration &&
+		entry.identity.SessionID != rule.ConnectorSessionID
+}
+
+// confirm records whether the machine behind rule's own carrier serves the route.
+func (r *DataCarrierRouteRegistry) confirm(rule route.RouteRule, serves bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry := r.byKey[carrierRouteIdentityKey(assignedCarrier(rule))]
+	if entry == nil {
+		return
+	}
+	if !serves {
+		delete(entry.confirmed, carrierRouteID(rule))
+		return
+	}
+	if entry.confirmed == nil {
+		entry.confirmed = make(map[string]uint64)
+	}
+	entry.confirmed[carrierRouteID(rule)] = rule.AssignmentGeneration
+}
+
+// assignedCarrier is the carrier a rule's assignment names.
+func assignedCarrier(rule route.RouteRule) datacarrier.Identity {
+	return datacarrier.Identity{AccountID: rule.AccountID, HostID: rule.HostID, TunnelID: rule.TunnelID, ConnectorID: rule.ConnectorID, SessionID: rule.ConnectorSessionID, ProcessGeneration: rule.ConnectorProcessGeneration, Generation: rule.ConfigGeneration}
+}
+
+// entryForExactAssignment resolves a private-access request to the one
+// connector assignment authorized by its signed grant. Public routing may
+// select among healthy replicas, but private TCP must not switch to a sibling
+// assignment after authorization.
+func (r *DataCarrierRouteRegistry) entryForExactAssignment(rule route.RouteRule) (*dataCarrierRouteEntry, error) {
+	if r == nil || rule.AccountID == "" || rule.HostID == "" || rule.TunnelID == "" || rule.ConnectorID == "" || rule.ConnectorSessionID == "" || rule.ConnectorProcessGeneration == 0 || rule.ConfigGeneration == 0 {
+		return nil, ErrDataCarrierRouteInvalid
+	}
+	identity := assignedCarrier(rule)
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	entry := r.byKey[carrierRouteIdentityKey(identity)]
+	if entry == nil {
+		return nil, fmt.Errorf("%w: exact carrier missing for %s (host %s session %s)", ErrDataCarrierRouteUnavailable, rule.RouteID, rule.HostID, rule.ConnectorSessionID)
+	}
+	if entry.identity != identity || entry.server == nil || !entry.state.Ready || entry.state.Generation != rule.ConfigGeneration {
+		return nil, fmt.Errorf("%w: exact carrier is not ready", ErrDataCarrierRouteUnavailable)
+	}
+	select {
+	case <-entry.server.Done():
+		return nil, ErrDataCarrierRouteUnavailable
+	default:
+	}
+	routeID := carrierRouteID(rule)
+	binding, ok := replicaRouteBinding(entry.state.RouteBindings, routeID)
+	if !ok || !sortedContains(entry.state.HealthyRoutes, routeID) || binding.AssignmentID != rule.AssignmentID || binding.AssignmentGeneration != rule.AssignmentGeneration || binding.RouteGeneration != rule.RouteGeneration || binding.ConfigContentHash != rule.ConfigContentHash {
+		return nil, fmt.Errorf("%w: exact route binding mismatch for %s (bound=%t healthy=%t assignment=%t/%t route_generation=%d/%d hash=%t)", ErrDataCarrierRouteUnavailable,
+			routeID, ok, sortedContains(entry.state.HealthyRoutes, routeID), binding.AssignmentID == rule.AssignmentID, binding.AssignmentGeneration == rule.AssignmentGeneration,
+			binding.RouteGeneration, rule.RouteGeneration, binding.ConfigContentHash == rule.ConfigContentHash)
+	}
+	return entry, nil
+}
+
+func replicaRouteBinding(bindings []ReplicaRouteBinding, routeID string) (ReplicaRouteBinding, bool) {
+	index := sort.Search(len(bindings), func(index int) bool { return bindings[index].RouteID >= routeID })
+	if index >= len(bindings) || bindings[index].RouteID != routeID {
+		return ReplicaRouteBinding{}, false
+	}
+	return bindings[index], true
+}
+
+func sortedContains(values []string, wanted string) bool {
+	index := sort.SearchStrings(values, wanted)
+	return index < len(values) && values[index] == wanted
+}
+
+func replicaLess(left, right *dataCarrierRouteEntry, requestID string) bool {
+	if left.state.Latency != right.state.Latency {
+		return left.state.Latency < right.state.Latency
+	}
+	leftLoad := uint64(left.server.ActiveStreams()) * uint64(right.state.Capacity)
+	rightLoad := uint64(right.server.ActiveStreams()) * uint64(left.state.Capacity)
+	if leftLoad != rightLoad {
+		return leftLoad < rightLoad
+	}
+	// Rotate equal candidates deterministically across failure domains without
+	// ever opening more than one stream for a request.
+	leftScore := replicaTieScore(requestID, left.state.FailureDomain)
+	rightScore := replicaTieScore(requestID, right.state.FailureDomain)
+	if leftScore != rightScore {
+		return leftScore > rightScore
+	}
+	return carrierRouteIdentityKey(left.identity) < carrierRouteIdentityKey(right.identity)
+}
+
+func replicaTieScore(requestID, failureDomain string) uint64 {
+	digest := sha256.Sum256([]byte(requestID + "\x00" + failureDomain))
+	return binary.BigEndian.Uint64(digest[:8])
+}
+
+// routeEntries lists the carriers for one request, best first. A browser or native decision names the
+// rule's own connector session (IngressDecision.Authorize), so such a request opens only on that session.
+func (r *DataCarrierRouteRegistry) routeEntries(ctx context.Context, rule route.RouteRule, requestID string) ([]*dataCarrierRouteEntry, error) {
+	if _, native := ctx.Value(privateIngressDecisionKey{}).(connectorprotocol.IngressDecision); native || rule.AccessMode != "public" {
+		entry, err := r.entryForExactAssignment(rule)
+		if err != nil {
+			return nil, err
+		}
+		return []*dataCarrierRouteEntry{entry}, nil
+	}
+	return r.entriesFor(rule, requestID)
+}
+
+// servedRule is rule as served by entry: the server issues a public decision per carrier session
+// (ingressprojection), so a sibling replica is authorized by its own assignment's decision.
+func servedRule(rule route.RouteRule, entry *dataCarrierRouteEntry) route.RouteRule {
+	binding, ok := replicaRouteBinding(entry.state.RouteBindings, carrierRouteID(rule))
+	if !ok {
+		return rule
+	}
+	rule.HostID, rule.ConnectorID, rule.ConnectorSessionID, rule.ConnectorProcessGeneration = entry.identity.HostID, entry.identity.ConnectorID, entry.identity.SessionID, entry.identity.ProcessGeneration
+	rule.AssignmentID, rule.AssignmentGeneration = binding.AssignmentID, binding.AssignmentGeneration
+	return rule
+}
+
+// ProbeRoutes asks the machine through each staged route's carrier whether it serves the route. It
+// deliberately uses the carrier stream and does not dial OriginAddress.
+func (r *DataCarrierRouteRegistry) ProbeRoutes(ctx context.Context, rules []route.RouteRule) error {
+	if ctx == nil {
+		return ErrDataCarrierRouteInvalid
+	}
+	for _, rule := range rules {
+		probe, cancel := context.WithTimeout(ctx, defaultDataCarrierRouteOpenTimeout)
+		stream, err := r.openExactAssignmentWithTimeout(probe, probe, rule, "request_"+uuid.NewString(), "connector_ready")
+		if err == nil {
+			var ack [1]byte
+			_, err = io.ReadFull(stream, ack[:])
+			if err == nil && ack[0] != 1 {
+				err = ErrDataCarrierRouteUnavailable
+			}
+			if closeErr := stream.Close(); !expectedPrivateStreamClose(closeErr) {
+				err = errors.Join(err, closeErr)
+			}
+		}
+		cancel()
+		r.confirm(rule, err == nil)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ProbePrivateRoutes verifies only the authenticated carrier and route
+// binding for access-only private TCP assignments. It intentionally does not
+// write an HTTP request or inspect the host-local origin address: private TCP
+// forwarding is opened later by its authenticated owner and is never exposed
+// through the public HTTP matcher.
+func (r *DataCarrierRouteRegistry) ProbePrivateRoutes(ctx context.Context, rules []route.RouteRule) error {
+	if ctx == nil {
+		return ErrDataCarrierRouteInvalid
+	}
+	ordered := append([]route.RouteRule(nil), rules...)
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].ID < ordered[j].ID })
+	for _, rule := range ordered {
+		if rule.Kind != route.TunnelPrivateTCP || rule.AccessMode != "private" || rule.Protocol != "private_tcp" {
+			return ErrDataCarrierRouteInvalid
+		}
+		probeContext, cancel := context.WithTimeout(ctx, defaultDataCarrierRouteOpenTimeout)
+		requestID := "request_" + uuid.NewString()
+		stream, err := r.openExactAssignmentWithTimeout(probeContext, probeContext, rule, requestID)
+		if err == nil {
+			err = stream.Close()
+		}
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// routeStreamKind is the stream kind for rule on entry. On a runtime carrier a stream admitted by a
+// viewer's browser decision is http_browser and carries the decision preface the agent re-checks with the
+// server; a public stream carries none.
+func routeStreamKind(ctx context.Context, entry *dataCarrierRouteEntry, rule route.RouteRule) string {
+	if _, browser := ctx.Value(browserDecisionKey{}).(connectorprotocol.IngressDecision); browser && entry.state.Engine && rule.Protocol == "http" {
+		return "http_browser"
+	}
+	return durableStreamKind(rule.Protocol)
+}
+
+func durableStreamKind(protocol string) string {
+	switch strings.ToLower(strings.TrimSpace(protocol)) {
+	case "private_tcp", "tcp", "tls", "udp":
+		return "tcp_private"
+	case "http":
+		return "http"
+	case "https":
+		return "https"
+	case "h2c":
+		return "h2c"
+	case "websocket", "wss":
+		return "websocket"
+	case "sse":
+		return "sse"
+	case "grpc":
+		return "grpc"
+	default:
+		return "https"
+	}
+}
+
+func carrierRouteID(rule route.RouteRule) string {
+	if strings.TrimSpace(rule.RouteID) != "" {
+		return rule.RouteID
+	}
+	if strings.TrimSpace(rule.Target) != "" {
+		return rule.Target
+	}
+	return rule.ID
+}
+
+// DataCarrierRouteTransport forwards an HTTP request over the selected
+// authenticated carrier. The route match is read from Policy's context, so a
+// request cannot choose a different connector by editing its Host header.
+type DataCarrierRouteTransport struct {
+	registry      *DataCarrierRouteRegistry
+	openWait      time.Duration
+	firstByteWait time.Duration
+}
+
+type DataCarrierRouteTransportConfig struct {
+	Registry          *DataCarrierRouteRegistry
+	StreamOpenTimeout time.Duration
+	// ResponseHeaderTimeout bounds the app's time to first byte; zero is originFirstByteTimeout.
+	ResponseHeaderTimeout time.Duration
+}
+
+func NewDataCarrierRouteTransport(config DataCarrierRouteTransportConfig) (*DataCarrierRouteTransport, error) {
+	if config.Registry == nil {
+		return nil, ErrDataCarrierRouteInvalid
+	}
+	if config.StreamOpenTimeout == 0 {
+		config.StreamOpenTimeout = defaultDataCarrierRouteOpenTimeout
+	}
+	if config.ResponseHeaderTimeout == 0 {
+		config.ResponseHeaderTimeout = originFirstByteTimeout
+	}
+	if config.StreamOpenTimeout <= 0 || config.StreamOpenTimeout > time.Minute || config.ResponseHeaderTimeout < 0 {
+		return nil, ErrDataCarrierRouteInvalid
+	}
+	return &DataCarrierRouteTransport{registry: config.Registry, openWait: config.StreamOpenTimeout, firstByteWait: config.ResponseHeaderTimeout}, nil
+}
+
+func (t *DataCarrierRouteTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	if t == nil || t.registry == nil || request == nil || request.URL == nil {
+		return nil, ErrDataCarrierRouteInvalid
+	}
+	if err := request.Context().Err(); err != nil {
+		return nil, err
+	}
+	match, ok := RouteMatchFromContext(request.Context())
+	if !ok || match.Rule.Kind != route.TunnelHTTPSWSS {
+		return nil, ErrDataCarrierRouteInvalid
+	}
+	if match.Rule.WildcardSuffix != "" {
+		match.Rule.Hostname = match.Host // the name this request is for, which its decision is checked against
+	}
+	if (match.Rule.AccessMode == "private" || match.Rule.AccessMode == "team") && !hasBrowserDecision(request.Context(), match) && !hasNativeIngressDecision(request.Context(), match) {
+		// Private durable routes require the explicit private-access decision
+		// contract. This transport has no proof source, so never downgrade one
+		// to public forwarding.
+		return nil, ErrDataCarrierRouteInvalid
+	}
+	host := request.Host
+	if match.Rule.HostOverride != "" {
+		host = match.Rule.HostOverride
+	}
+	var avoid *datacarrier.Server
+	for {
+		server, response, err := t.roundTripOnce(request, match.Rule, host, avoid)
+		if err == nil || request.Context().Err() != nil || server == nil {
+			return response, err
+		}
+		// A replayable request whose carrier went before any answer goes once more, to another carrier when there is one. A
+		// slow app is not asked again, nor a restricted request: its authority names one carrier session.
+		retry := avoid == nil && match.Rule.AccessMode == "public" && replayableRequest(request) && carrierWentAway(err)
+		logCarrierRequestFailure(request, match.Rule.RouteID, server, true, retry, err)
+		if !retry {
+			return nil, err
+		}
+		avoid = server
+	}
+}
+
+// carrierWentAway reports whether the connection broke, and not that the app was slow or answered something broken.
+func carrierWentAway(err error) bool {
+	if errors.Is(err, ErrRuntimeRouteResponseHeaderTimeout) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var network net.Error
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) || errors.As(err, &network)
+}
+
+// roundTripOnce sends request over one carrier of rule and names it; nil when no carrier took the request.
+func (t *DataCarrierRouteTransport) roundTripOnce(request *http.Request, rule route.RouteRule, host string, avoid *datacarrier.Server) (*datacarrier.Server, *http.Response, error) {
+	openContext, cancel := context.WithTimeout(request.Context(), t.openWait)
+	defer cancel()
+	stream, entry, err := t.registry.openWithTimeout(openContext, request.Context(), rule, requestIDFor(request), requestSupportReference(request), avoid)
+	if err != nil {
+		return nil, nil, err
+	}
+	response, err := exchangeOnCarrier(request, stream, request.Context(), nil, host, t.firstByteWait)
+	if err != nil {
+		err = errors.Join(ErrDataCarrierRouteTransport, err)
+	}
+	return entry.server, response, err
+}
+
+// dataCarrierRouteUpgradeBody retains the response reader because it may
+// already contain application bytes read together with the 101 headers.
+// ReverseProxy requires the response body to be an io.ReadWriteCloser before
+// it will bridge an upgraded connection.
+type dataCarrierRouteUpgradeBody struct {
+	reader           io.Reader
+	stream           io.ReadWriteCloser
+	stopCancel       func() bool
+	writeDone        <-chan error
+	closeRequestBody func() error
+	lifetimeCancel   context.CancelFunc
+	once             sync.Once
+	err              error
+}
+
+func (b *dataCarrierRouteUpgradeBody) Read(payload []byte) (int, error) {
+	if b == nil || b.reader == nil {
+		return 0, io.EOF
+	}
+	return b.reader.Read(payload)
+}
+
+func (b *dataCarrierRouteUpgradeBody) Write(payload []byte) (int, error) {
+	if b == nil || b.stream == nil {
+		return 0, net.ErrClosed
+	}
+	return b.stream.Write(payload)
+}
+
+func (b *dataCarrierRouteUpgradeBody) Close() error {
+	if b == nil {
+		return nil
+	}
+	b.once.Do(func() {
+		stopStreamLifetime(b.lifetimeCancel)
+		if b.stopCancel != nil {
+			b.stopCancel()
+		}
+		if b.closeRequestBody != nil {
+			b.err = joinPrivateStreamError(b.err, b.closeRequestBody())
+		}
+		if b.stream != nil {
+			b.err = joinPrivateStreamError(b.err, b.stream.Close())
+		}
+		if b.writeDone != nil {
+			b.err = joinPrivateStreamError(b.err, <-b.writeDone)
+		}
+	})
+	return b.err
+}
+
+// openWithTimeout opens request's stream on the best carrier of rule, avoid (a carrier that just failed) last.
+func (r *DataCarrierRouteRegistry) openWithTimeout(openCtx, lifetimeCtx context.Context, rule route.RouteRule, requestID, reference string, avoid *datacarrier.Server) (io.ReadWriteCloser, *dataCarrierRouteEntry, error) {
+	if openCtx == nil || lifetimeCtx == nil {
+		return nil, nil, ErrDataCarrierRouteInvalid
+	}
+	entries, err := r.routeEntries(openCtx, rule, requestID)
+	if errors.Is(err, ErrDataCarrierRouteUnavailable) && r.lost.recent(tunnelLossKey(rule.AccountID, rule.TunnelID)) {
+		// The tunnel's carrier just ended; hold for the machine's re-attach instead of an instant 503.
+		awaitCarrier(openCtx, carrierReattachWait, func() bool {
+			entries, err = r.routeEntries(openCtx, rule, requestID)
+			return err == nil
+		})
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(entries) > 1 && avoid != nil && entries[0].server == avoid {
+		entries[0], entries[1] = entries[1], entries[0]
+	}
+	// A carrier whose open fails has sent nothing, so any request retries once on the next replica.
+	for index, entry := range entries[:min(len(entries), 2)] {
+		last := index == len(entries)-1 || index == 1
+		stream, err := r.openOnEntry(openCtx, lifetimeCtx, entry, rule, requestID, reference, last)
+		if err == nil {
+			return stream, entry, nil
+		}
+		retry := !last && openCtx.Err() == nil && errors.Is(err, ErrDataCarrierRouteTransport)
+		slog.Warn("tunnel_carrier_open_failed", "route_id", rule.RouteID, "session_id", entry.identity.SessionID, "carrier_closed", serverDone(entry.server), "retry", retry)
+		if !retry {
+			return nil, nil, err
+		}
+	}
+	return nil, nil, ErrDataCarrierRouteUnavailable
+}
+
+// openOnEntry opens one stream on entry. Only the last candidate opens on a draining carrier: a host
+// that sent goaway still serves until it closes (datacarrier.Server.OpenLastResortStream).
+func (r *DataCarrierRouteRegistry) openOnEntry(openCtx, lifetimeCtx context.Context, entry *dataCarrierRouteEntry, rule route.RouteRule, requestID, reference string, last bool) (io.ReadWriteCloser, error) {
+	open := connectorprotocol.StreamOpen{
+		Protocol: connectorprotocol.ProtocolName, Version: connectorprotocol.ProtocolVersion,
+		AccountID: entry.identity.AccountID, TunnelID: entry.identity.TunnelID, ConnectorID: entry.identity.ConnectorID,
+		SessionID: entry.identity.SessionID, ProcessGeneration: entry.identity.ProcessGeneration,
+		Generation: entry.identity.Generation, RouteID: carrierRouteID(rule), RequestID: requestID,
+		Kind: routeStreamKind(openCtx, entry, rule), SupportReference: reference,
+	}
+	decision, err := r.ingressDecision(openCtx, servedRule(rule, entry), open)
+	if err != nil {
+		return nil, err
+	}
+	var lease *IngressLease
+	if decision != nil {
+		lease, err = r.AcquireIngress(openCtx, *decision)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if lease != nil {
+				lease.Release()
+			}
+		}()
+	}
+	started := time.Now()
+	openStream := entry.server.OpenStreamWithLifetime
+	if last {
+		openStream = entry.server.OpenLastResortStream
+	}
+	stream, err := openStream(openCtx, lifetimeCtx, open)
+	if err != nil {
+		return nil, errors.Join(ErrDataCarrierRouteTransport, err)
+	}
+	if writesIngressDecision(entry, decision) {
+		if err := connectorprotocol.WriteIngressDecision(stream, *decision, time.Now().UTC()); err != nil {
+			_ = stream.Close()
+			return nil, err
+		}
+	}
+	var application io.ReadWriteCloser = stream
+	if lease != nil {
+		application = lease.Wrap(lifetimeCtx, stream)
+		lease = nil
+	}
+	r.recordOpenLatency(entry, time.Since(started))
+	return application, nil
+}
+
+func (r *DataCarrierRouteRegistry) openExactAssignmentWithTimeout(openCtx, lifetimeCtx context.Context, rule route.RouteRule, requestID string, readiness ...string) (io.ReadWriteCloser, error) {
+	if openCtx == nil || lifetimeCtx == nil || requestID == "" || connectorprotocol.ValidateIdentifier(requestID) != nil {
+		return nil, ErrDataCarrierRouteInvalid
+	}
+	entry, err := r.entryForExactAssignment(rule)
+	if err != nil {
+		return nil, err
+	}
+	open := connectorprotocol.StreamOpen{Protocol: connectorprotocol.ProtocolName, Version: connectorprotocol.ProtocolVersion, AccountID: entry.identity.AccountID, TunnelID: entry.identity.TunnelID, ConnectorID: entry.identity.ConnectorID, SessionID: entry.identity.SessionID, ProcessGeneration: entry.identity.ProcessGeneration, Generation: entry.identity.Generation, RouteID: carrierRouteID(rule), RequestID: requestID, Kind: durableStreamKind(rule.Protocol)}
+	if len(readiness) == 1 && readiness[0] == "connector_ready" {
+		open.Kind = "connector_ready"
+	}
+	started := time.Now()
+	stream, err := entry.server.OpenStreamWithLifetime(openCtx, lifetimeCtx, open)
+	if err != nil {
+		return nil, errors.Join(ErrDataCarrierRouteTransport, err)
+	}
+	r.recordOpenLatency(entry, time.Since(started))
+	return stream, nil
+}
+
+func hasNativeIngressDecision(ctx context.Context, match route.RouteMatch) bool {
+	d, ok := ctx.Value(privateIngressDecisionKey{}).(connectorprotocol.IngressDecision)
+	return ok && nativeIngressMatches(d, match.Rule)
+}

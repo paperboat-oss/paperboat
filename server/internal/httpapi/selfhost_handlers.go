@@ -1,0 +1,354 @@
+package httpapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"github.com/paperboat-oss/paperboat/server/internal/ratelimit"
+	"github.com/paperboat-oss/paperboat/shared/paging"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/paperboat-oss/paperboat/server/internal/controlplane"
+	"github.com/paperboat-oss/paperboat/server/internal/nodedrain"
+	"github.com/paperboat-oss/paperboat/server/internal/selfhost"
+	"github.com/paperboat-oss/paperboat/server/internal/teams"
+	"github.com/paperboat-oss/paperboat/server/internal/workspace"
+)
+
+type SelfhostHandlers struct {
+	Service *selfhost.Service
+	// Floors is the update policy of each node component ("edge", "relay"); nil marks nothing.
+	Floors map[string]NodeUpdatePolicy
+	// PortProbeLimit bounds port probes per node credential; nil allows all (tests).
+	PortProbeLimit *ratelimit.Limiter
+}
+
+// NodeUpdatePolicy is one node component's update floor and newest published release (clientupdate.NewNode).
+type NodeUpdatePolicy = controlplane.NodeRelease
+
+// markUpdates flags each installation whose node runs an older release than published (UpdateAvailable) or
+// one below the update floor (UpdateRequired, with the message the node itself is told).
+func (h *SelfhostHandlers) markUpdates(ctx context.Context, list []selfhost.Installation) {
+	for i := range list {
+		component := selfhost.ReleaseComponent(list[i].Capability)
+		list[i].UpdateAvailable, list[i].UpdateRequired = controlplane.NodeUpdateState(ctx, h.Floors[component], component, list[i].Version, time.Now())
+	}
+}
+
+func selfhostJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+func selfhostError(w http.ResponseWriter, r *http.Request, e error) {
+	w.Header().Set("Cache-Control", "no-store")
+	status, code, message := 503, "selfhost_unavailable", "Server enrollment is unavailable; retry shortly."
+	var live *selfhost.LivePublicationsError
+	if errors.As(e, &live) {
+		w.Header().Set("Cache-Control", "no-store")
+		writeLiveEdgeChange(w, r, live)
+		return
+	}
+	if writeConfirmEmailFirst(w, r, e) {
+		return
+	}
+	var join *selfhost.JoinError
+	if errors.As(e, &join) {
+		writeError(w, r, joinStatus(join.Code), join.Code, join.Message, e)
+		return
+	}
+	var domain *selfhost.DomainRequiredError
+	switch {
+	case errors.As(e, &domain):
+		status, code, message = 409, "tunnel_domain_required", domain.Message
+	case expectedHTTPErrorOnly(e, selfhost.ErrServerNotFound):
+		status, code, message = 404, "server_not_found", "This server was not found. It may have been removed."
+	case expectedHTTPErrorOnly(e, nodedrain.ErrLastServingEdge):
+		status, code, message = 409, "last_serving_edge", lastServingEdge
+	case expectedHTTPErrorOnly(e, selfhost.ErrShareCode):
+		status, code, message = 404, "share_code_invalid", e.Error()
+	case expectedHTTPErrorOnly(e, selfhost.ErrAlreadyShared):
+		status, code, message = 409, "already_shared", e.Error()
+	case expectedHTTPErrorOnly(e, selfhost.ErrServerExists):
+		status, code, message = 409, "server_exists", e.Error()
+	case expectedHTTPErrorOnly(e, selfhost.ErrInvalid):
+		status, code, message = 400, "invalid_request", e.Error()
+	case expectedHTTPErrorOnly(e, selfhost.ErrInstallationNotFound):
+		status, code, message = 404, "installation_not_found", "Installation was not found."
+	case expectedHTTPErrorOnly(e, teams.ErrSuspended):
+		status, code, message = 409, "team_suspended", teamSuspendedMessage
+	case expectedHTTPErrorOnly(e, selfhost.ErrUnauthorized):
+		status, code, message = 403, "installation_unauthorized", e.Error()
+	case expectedHTTPErrorOnly(e, selfhost.ErrExpired):
+		status, code, message = 410, "enrollment_expired", e.Error()
+	case expectedHTTPErrorOnly(e, selfhost.ErrUsed):
+		status, code, message = 409, "enrollment_used", e.Error()
+	case expectedHTTPErrorOnly(e, selfhost.ErrRevoked):
+		status, code, message = 410, "installation_revoked", e.Error()
+	case expectedHTTPErrorOnly(e, selfhost.ErrUnreachable):
+		status, code, message = 502, "server_unreachable", e.Error()
+	case expectedHTTPErrorOnly(e, selfhost.ErrIngress) || selfhost.IsIngressProbeFailure(e):
+		status, code, message = 409, "ingress_unverified", e.Error()
+	case expectedHTTPErrorOnly(e, selfhost.ErrLimit):
+		status, code, message = 429, "selfhost_limit", e.Error()
+	case expectedHTTPErrorOnly(e, selfhost.ErrUpdateRunning):
+		status, code, message = 409, "update_running", e.Error()
+	case expectedHTTPErrorOnly(e, selfhost.ErrUpdateUnavailable):
+		status, code, message = 503, "release_unavailable", "No published self-host release to update to; retry shortly."
+	case expectedHTTPErrorOnly(e, selfhost.ErrRegionExists):
+		status, code, message = 409, "region_exists", e.Error()
+	case expectedHTTPErrorOnly(e, selfhost.ErrRegionInUse):
+		status, code, message = 409, "region_in_use", e.Error()
+	case expectedHTTPErrorOnly(e, selfhost.ErrRegionNotFound):
+		status, code, message = 404, "region_not_found", "Region was not found."
+	case expectedHTTPErrorOnly(e, selfhost.ErrIncompatibleTopology):
+		status, code, message = 409, "selfhost_topology_incompatible", e.Error()
+	}
+	// Every answer, a refusal too, carries the support reference and request id in its body and is recorded
+	// under that reference, so a customer who quotes it from a 4xx can be found.
+	writeError(w, r, status, code, message, e)
+}
+func selfhostRead(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		return nil, selfhost.ErrInvalid
+	}
+	b, e := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
+	if e != nil {
+		return nil, selfhost.ErrInvalid
+	}
+	return b, nil
+}
+func selfhostDecode(body []byte, v any) error {
+	d := json.NewDecoder(bytes.NewReader(body))
+	if d.Decode(v) != nil || d.Decode(&struct{}{}) != io.EOF {
+		return selfhost.ErrInvalid
+	}
+	return nil
+}
+
+// selfhostDecodeStrict is selfhostDecode that also refuses a field the request does not define.
+func selfhostDecodeStrict(body []byte, v any) error {
+	d := json.NewDecoder(bytes.NewReader(body))
+	d.DisallowUnknownFields()
+	if d.Decode(v) != nil || d.Decode(&struct{}{}) != io.EOF {
+		return selfhost.ErrInvalid
+	}
+	return nil
+}
+
+// regionBody is the body of a region create or rename; the scope may instead come from the query like any other
+// self-host request, and the two must agree when both are given.
+type regionBody struct {
+	Name  string         `json:"name"`
+	ID    string         `json:"id"` // of a new region only
+	Scope selfhost.Scope `json:"scope"`
+}
+
+func (h *SelfhostHandlers) regionWrite(w http.ResponseWriter, r *http.Request, scope selfhost.Scope) (regionBody, selfhost.Scope, error) {
+	var in regionBody
+	b, err := selfhostRead(w, r)
+	if err == nil {
+		err = selfhostDecodeStrict(b, &in)
+	}
+	if err != nil {
+		return in, scope, err
+	}
+	if in.Scope.Kind != "" || in.Scope.ID != "" {
+		if scope.Kind != "" && scope != in.Scope {
+			return in, scope, selfhost.ErrInvalid
+		}
+		scope = in.Scope
+	}
+	return in, scope, nil
+}
+
+func (h *SelfhostHandlers) Account(w http.ResponseWriter, r *http.Request) { h.handle(w, r, false) }
+
+// Customer lists one customer's own servers for staff.
+func (h *SelfhostHandlers) Customer(w http.ResponseWriter, r *http.Request) { h.handle(w, r, true) }
+func (h *SelfhostHandlers) handle(w http.ResponseWriter, r *http.Request, operator bool) {
+	if h == nil || h.Service == nil {
+		selfhostError(w, r, errors.New("unavailable"))
+		return
+	}
+	principal, ok := principalFromContext(r.Context())
+	if !ok || principal.User.ID == "" {
+		w.Header().Set("Cache-Control", "no-store")
+		writeError(w, r, 401, "unauthenticated", "Sign into Paperboat.")
+		return
+	}
+	actor := principal.User.ID
+	q := r.URL.Query()
+	if r.Method == "GET" && r.PathValue("installationID") != "" && len(q) != 0 {
+		selfhostError(w, r, selfhost.ErrInvalid)
+		return
+	}
+	// An operator's paths name whose servers they are about; a parameter that is ignored would show ours as somebody else's.
+	if operator && (q.Has("scope_kind") || q.Has("scope_id")) {
+		selfhostError(w, r, selfhost.ErrInvalid)
+		return
+	}
+	// The lists of installations check their own parameters (selfhostInventoryOptions).
+	isInventory := r.Method == "GET" && (strings.HasSuffix(r.URL.Path, "/installations") || strings.HasSuffix(r.URL.Path, "/servers"))
+	if !isInventory {
+		for key, values := range q {
+			if operator || key != "scope_kind" && key != "scope_id" || len(values) != 1 {
+				selfhostError(w, r, selfhost.ErrInvalid)
+				return
+			}
+		}
+	}
+	scope := selfhost.Scope{Kind: q.Get("scope_kind"), ID: q.Get("scope_id")}
+	if operator {
+		// A customer's own servers have their own paths, so that opening them is recorded as opening their record.
+		scope = selfhost.Scope{Kind: "account", ID: r.PathValue("account_id")}
+		if team := r.PathValue("team_id"); team != "" {
+			scope = selfhost.Scope{Kind: "team", ID: team}
+		}
+	}
+	pin := teamPin(r.Context())
+	if own := (selfhost.Scope{Kind: "team", ID: pin}); pin != "" && scope != own { // a team's token is about the team's servers
+		if scope != (selfhost.Scope{}) {
+			writeOtherWorkspace(w, r, workspace.Scope{ID: pin, TeamID: pin})
+			return
+		}
+		scope = own
+	}
+	var out any = map[string]any{}
+	var e error
+	status := 200
+	switch {
+	case operator && !isInventory:
+		e = selfhost.ErrInvalid
+	case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/regions"):
+		out, e = h.Service.ListRegions(r.Context(), actor, scope)
+	case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/regions"):
+		var in regionBody
+		in, scope, e = h.regionWrite(w, r, scope)
+		if e == nil {
+			out, e = h.Service.CreateRegion(r.Context(), actor, scope, in.Name, in.ID)
+			status = 201
+		}
+	case r.Method == "PATCH" && r.PathValue("regionID") != "":
+		var in regionBody
+		in, scope, e = h.regionWrite(w, r, scope)
+		if in.ID != "" { // never changes: the servers, the tunnels' addresses and the owner's DNS records carry it
+			e = selfhost.ErrInvalid
+		}
+		if e == nil {
+			out, e = h.Service.RenameRegion(r.Context(), actor, scope, r.PathValue("regionID"), in.Name)
+		}
+	case r.Method == "DELETE" && r.PathValue("regionID") != "":
+		e = h.Service.DeleteRegion(r.Context(), actor, scope, r.PathValue("regionID"))
+	case isInventory:
+		var options selfhost.InventoryOptions
+		options, e = selfhostInventoryOptions(r)
+		if e == nil {
+			var inventory selfhost.InstallationInventory
+			inventory, e = h.Service.ListScopedInventory(r.Context(), actor, scope, operator, options)
+			h.markUpdates(r.Context(), inventory.Items)
+			out = inventory
+		}
+	case r.Method == "GET" && r.PathValue("installationID") != "":
+		var found selfhost.Installation
+		found, e = h.Service.GetInstallation(r.Context(), actor, r.PathValue("installationID"), operator)
+		if e == nil && pin != "" && (found.ScopeKind != scope.Kind || found.ScopeID != scope.ID) {
+			e = selfhost.ErrUnauthorized
+		}
+		out = found
+	case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/update"):
+		// The target is the newest self-host release published for every architecture (the floor's ceiling).
+		e = selfhost.ErrUpdateUnavailable
+		if floor := h.Floors["edge"]; floor != nil {
+			var target string
+			if target, e = floor.Latest(); e == nil {
+				out, e = h.Service.RequestUpdate(r.Context(), actor, r.PathValue("installationID"), operator, target)
+			}
+		}
+	case r.Method == "DELETE" && r.PathValue("installationID") != "":
+		e = h.Service.RemoveScoped(r.Context(), actor, r.PathValue("installationID"), operator)
+	case r.Method == "GET" && r.PathValue("capability") != "":
+		out, e = h.Service.PoolScoped(r.Context(), actor, r.PathValue("capability"), scope)
+	case r.Method == "PUT" && r.PathValue("capability") != "":
+		var b []byte
+		b, e = selfhostRead(w, r)
+		var p selfhost.Policy
+		if e == nil {
+			e = selfhostDecode(b, &p)
+		}
+		if e == nil {
+			out, e = h.Service.SetPoolScoped(r.Context(), actor, r.PathValue("capability"), p, scope)
+		}
+	default:
+		e = selfhost.ErrInvalid
+	}
+	if e != nil {
+		selfhostError(w, r, e)
+		return
+	}
+	selfhostJSON(w, status, map[string]any{"data": out})
+}
+
+func selfhostInventoryOptions(r *http.Request) (selfhost.InventoryOptions, error) {
+	q := r.URL.Query()
+	options := selfhost.InventoryOptions{Q: q.Get("q"), Capability: q.Get("capability"), EnrollmentState: q.Get("enrollment_state"), Region: q.Get("region")}
+	for key, values := range q {
+		switch key {
+		case "scope_kind", "scope_id", "limit", "offset", "cursor", "q", "region", "capability", "enrollment_state", "ready", "sort":
+		default:
+			return options, selfhost.ErrInvalid
+		}
+		if len(values) != 1 {
+			return options, selfhost.ErrInvalid
+		}
+	}
+	switch q.Get("sort") {
+	case "", "name":
+	case "newest":
+		options.Newest = true
+	default:
+		return options, selfhost.ErrInvalid
+	}
+	if kind := q.Get("scope_kind"); kind != "" && kind != "account" && kind != "team" && kind != "global" {
+		return options, selfhost.ErrInvalid
+	}
+	if id := q.Get("scope_id"); len(id) > 128 || !utf8.ValidString(id) || strings.ContainsRune(id, '\x00') || (id != "" && q.Get("scope_kind") == "") {
+		return options, selfhost.ErrInvalid
+	}
+	var err error
+	if options.Limit, err = paging.Limit(q); err != nil {
+		return options, selfhost.ErrInvalid
+	}
+	if options.Offset, err = paging.Offset(q); err != nil {
+		return options, selfhost.ErrInvalid
+	}
+	options.After = q.Get("cursor")
+	if q.Has("ready") {
+		switch q.Get("ready") {
+		case "true":
+			v := true
+			options.Ready = &v
+		case "false":
+			v := false
+			options.Ready = &v
+		default:
+			return options, selfhost.ErrInvalid
+		}
+	}
+	if options.Capability != "" && options.Capability != "relay" && options.Capability != "tunnel" {
+		return options, selfhost.ErrInvalid
+	}
+	if options.EnrollmentState != "" && options.EnrollmentState != "pending" && options.EnrollmentState != "enrolled" {
+		return options, selfhost.ErrInvalid
+	}
+	if !utf8.ValidString(options.Q) || len(options.Q) > 160 || strings.ContainsRune(options.Q, '\x00') {
+		return options, selfhost.ErrInvalid
+	}
+	return options, nil
+}

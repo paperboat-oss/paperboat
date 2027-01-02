@@ -1,0 +1,55 @@
+//go:build windows
+
+package hostinstall
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/statedir"
+)
+
+// Uninstall ends every process running from the installed pb.exe before it removes the install root,
+// so a purge with an old CLI still running converges in one run. A temporary state base and the
+// installed-binary seam keep it off the real Program Files and ProgramData trees.
+func TestWindowsPurgeConvergesWhileAnOldCLIIsRunning(t *testing.T) {
+	requireElevatedForOwnedTree(t)
+
+	root := filepath.Join(longPathTempDir(t), "Paperboat")
+	bin := filepath.Join(root, "bin")
+	image := filepath.Join(bin, "pb.exe")
+	for _, dir := range []string{root, bin} {
+		if err := ensureWindowsDirectoryDACL(dir, statedir.WindowsBinaryDACL); err != nil {
+			t.Fatal(err)
+		}
+	}
+	previousPath := installedBinaryPath
+	installedBinaryPath = func() string { return image }
+	t.Cleanup(func() { installedBinaryPath = previousPath })
+	state := filepath.Join(t.TempDir(), "state")
+	t.Cleanup(statedir.SetBaseForTest(state, filepath.Join(t.TempDir(), "run")))
+
+	machine := fakeMachineIntegration(t)
+	exited, _ := startRunningImage(t, image)
+	registered := recordRestartDeletions(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	if err := Uninstall(ctx); err != nil {
+		t.Fatalf("uninstall with an old CLI still running from the install: %v", err)
+	}
+	// The uninstall takes the command off the machine PATH and the firewall group away.
+	if len(machine.pathRemoved) != 1 || machine.pathRemoved[0] != bin || machine.firewallRemovals != 1 {
+		t.Fatalf("PATH removed %v, firewall removals %d; want %s and 1", machine.pathRemoved, machine.firewallRemovals, bin)
+	}
+	waitImageExited(t, exited)
+	if _, err := os.Lstat(root); !os.IsNotExist(err) {
+		t.Fatalf("the install root is still there: %v", err)
+	}
+	if len(*registered) != 0 {
+		t.Fatalf("files were left to the restart although the old CLI was ended first: %v", *registered)
+	}
+}

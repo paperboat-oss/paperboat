@@ -1,0 +1,35 @@
+//go:build !windows
+
+package rootupdate
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/usermode"
+	"github.com/paperboat-oss/paperboat/cli/internal/localtestroot"
+)
+
+// testRoot points statedir at a fresh directory. Unix tests run in user mode, where statedir trusts files owned by
+// the test user.
+func testRoot(t *testing.T) {
+	t.Helper()
+	t.Setenv(usermode.Env, "1")
+	if !usermode.Enabled() {
+		t.Skip("needs a non-root test user")
+	}
+	t.Setenv(localtestroot.EnvName, filepath.Clean(tempDir(t)))
+}
+
+// folderSecurity is what a login user's access to dir hangs on: its mode and owner.
+func folderSecurity(t *testing.T, dir string) string {
+	t.Helper()
+	info, err := os.Lstat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("%v uid %d", info.Mode(), info.Sys().(*syscall.Stat_t).Uid)
+}

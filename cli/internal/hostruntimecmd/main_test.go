@@ -1,0 +1,154 @@
+package hostruntimecmd
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/paperboat-oss/paperboat/cli/internal/errorreport"
+	hostruntime "github.com/paperboat-oss/paperboat/cli/internal/hostruntime/runtime"
+	"github.com/paperboat-oss/paperboat/shared/supportref"
+
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/hostdproto"
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/hostinstall"
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/service"
+)
+
+func TestRunVersion(t *testing.T) {
+	for _, argument := range []string{"version", "--version", "-v"} {
+		var stdout, stderr bytes.Buffer
+		if code := Execute(context.Background(), []string{argument}, strings.NewReader(""), &stdout, &stderr); code != 0 {
+			t.Fatalf("run %s exit code = %d, want 0; stderr = %q", argument, code, stderr.String())
+		}
+		if !strings.HasPrefix(stdout.String(), "pb ") {
+			t.Fatalf("%s version output = %q", argument, stdout.String())
+		}
+	}
+	var faults []errorreport.Fault
+	restore := errorreport.InstallFaultObserver(func(_ context.Context, f errorreport.Fault) { faults = append(faults, f) })
+	defer restore()
+	restoreReporter := errorreport.Install(nil)
+	defer restoreReporter()
+	reference := supportref.New()
+	ctx := supportref.WithContext(context.Background(), reference)
+	var stderr bytes.Buffer
+	if code := Execute(ctx, []string{"version"}, strings.NewReader(""), runtimeFailingOutput{}, &stderr); code != 1 {
+		t.Fatalf("failed output code=%d", code)
+	}
+	if len(faults) != 1 || faults[0].Errno != int(syscall.EIO) || faults[0].SupportReference != reference {
+		t.Fatalf("output failure was not retained: %+v", faults)
+	}
+	if strings.Contains(stderr.String(), "input/output") {
+		t.Fatalf("private cause in output: %q", stderr.String())
+	}
+	var recovered bytes.Buffer
+	if code := Execute(ctx, []string{"version"}, strings.NewReader(""), &recovered, io.Discard); code != 0 || !strings.HasPrefix(recovered.String(), "pb ") {
+		t.Fatal("fresh version output did not recover")
+	}
+
+}
+
+func TestRunRejectsUnknownCommand(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := Execute(context.Background(), []string{"serve"}, strings.NewReader(""), &stdout, &stderr); code != 2 {
+		t.Fatalf("run unknown exit code = %d, want 2", code)
+	}
+	if got := stderr.String(); got != "pb: unknown command\n" {
+		t.Fatalf("stderr = %q", got)
+	}
+}
+
+func TestRuntimeCommandFenceRetainsIndependentCleanupAfterReportedComponent(t *testing.T) {
+	var faults []errorreport.Fault
+	restore := errorreport.InstallFaultObserver(func(_ context.Context, f errorreport.Fault) { faults = append(faults, f) })
+	defer restore()
+	restoreReporter := errorreport.Install(nil)
+	defer restoreReporter()
+	ctx := supportref.WithContext(context.Background(), supportref.New())
+	runtime, err := hostruntime.NewRuntime(hostruntime.Config{Version: "test", Components: []hostruntime.Component{{Capability: "terminal", Required: true, Service: fenceFailedService{}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	componentErr := runtime.Start(ctx)
+	if !errors.Is(componentErr, context.DeadlineExceeded) {
+		t.Fatal("component cause missing")
+	}
+	var output bytes.Buffer
+	componentFaultCount := len(faults)
+	if code := finishRuntimeCommand(ctx, "daemon", &output, componentErr, 1); code != 1 || len(faults) != componentFaultCount {
+		t.Fatalf("reported component was published twice: code=%d faults=%d", code, len(faults))
+	}
+	output.Reset()
+	if code := finishRuntimeCommand(ctx, "daemon", &output, runtimeFailure("runtime cleanup failed", componentErr, syscall.EIO), 1); code != 1 {
+		t.Fatalf("code=%d", code)
+	}
+	if len(faults) < 2 {
+		t.Fatalf("faults=%d", len(faults))
+	}
+	final := faults[len(faults)-1]
+	if final.Cause == "deadline_exceeded" || final.Errno != int(syscall.EIO) || final.SupportReference != supportref.FromContext(ctx) {
+		t.Fatalf("independent cleanup was not final-owned: %+v", final)
+	}
+	if strings.Contains(output.String(), "refused") || strings.Contains(output.String(), "input/output") {
+		t.Fatalf("private cause in output: %q", output.String())
+	}
+	faults = nil
+	output.Reset()
+	if code := Execute(ctx, []string{"version"}, strings.NewReader(""), &output, io.Discard); code != 0 || len(faults) != 0 {
+		t.Fatalf("fresh command code=%d faults=%d", code, len(faults))
+	}
+}
+
+type fenceFailedService struct{}
+
+func (fenceFailedService) Start(context.Context) error    { return context.DeadlineExceeded }
+func (fenceFailedService) Shutdown(context.Context) error { return nil }
+
+type runtimeFailingOutput struct{}
+
+func (runtimeFailingOutput) Write([]byte) (int, error) { return 0, syscall.EIO }
+func TestServiceRefusalExitStatusPreservesIndependentFailures(t *testing.T) {
+	for _, testCase := range []struct {
+		name    string
+		failure error
+		exit    int
+	}{
+		{"pre-stop refusal", hostdproto.ErrMaintenanceBusy, 75},
+		{"pre-stop verification", hostinstall.ErrUpdateVerificationFailed, 76},
+		{"rollback of an install that already committed", hostinstall.ErrNoPendingInstallation, 80},
+		{"joined verification", errors.Join(hostinstall.ErrUpdateVerificationFailed, errors.New("independent IO")), 1},
+		{"joined failure", errors.Join(hostdproto.ErrMaintenanceBusy, errors.New("independent IO failure")), 1},
+		{"unfinished restore", service.RollbackIncomplete(syscall.EIO), RollbackIncompleteExitCode},
+		{"wrapped uncertain failure", fmt.Errorf("operation failed: %w", hostdproto.ErrMaintenanceBusy), 1},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			if got := serviceFailureExitCode(testCase.failure); got != testCase.exit {
+				t.Fatalf("exit status=%d want%d", got, testCase.exit)
+			}
+		})
+	}
+}
+
+// A carrier that fails to start under the service manager must put its cause in the journal.
+func TestServiceFailuresLogTheirCauseAndInteractiveOnesDoNot(t *testing.T) {
+	failure := runtimeFailure("hostd lifecycle socket could not bind", syscall.EADDRINUSE)
+	for _, operation := range []string{"worker"} {
+		var output bytes.Buffer
+		if code := finishRuntimeCommand(context.Background(), operation, &output, failure, 1); code != 1 {
+			t.Fatalf("%s exit %d", operation, code)
+		}
+		if !strings.Contains(output.String(), "pb: cause: ") || !strings.Contains(output.String(), "address already in use") {
+			t.Fatalf("%s hid its cause: %q", operation, output.String())
+		}
+	}
+	var output bytes.Buffer
+	finishRuntimeCommand(context.Background(), "bootstrap", &output, failure, 1)
+	if strings.Contains(output.String(), "cause") || strings.Contains(output.String(), "address already in use") {
+		t.Fatalf("interactive command printed internals: %q", output.String())
+	}
+}

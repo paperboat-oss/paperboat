@@ -1,0 +1,13 @@
+package supportreport
+
+import (
+	"testing"
+
+	"github.com/paperboat-oss/paperboat/shared/reporting"
+)
+
+func TestFaultCarriesSharedFields(t *testing.T) {
+	if missing := reporting.MissingFaultFields(Fault{}); len(missing) != 0 {
+		t.Fatalf("Fault lacks shared fields %v", missing)
+	}
+}

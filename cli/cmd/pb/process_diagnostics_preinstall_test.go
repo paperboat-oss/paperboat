@@ -1,0 +1,48 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/paperboat-oss/paperboat/cli/internal/errorreport"
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/statedir"
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/usermode"
+	"github.com/paperboat-oss/paperboat/cli/internal/localapi"
+)
+
+// Before `pb install` no account's pb creates anything in the state directory, not diagnostics and not the
+// update-policy cache: the administrator's install refuses a folder another account owns.
+func TestPbCreatesNothingInTheStateDirectoryBeforeInstall(t *testing.T) {
+	t.Setenv(usermode.Env, "")
+	base := t.TempDir()
+	t.Cleanup(statedir.SetBaseForTest(base, t.TempDir()))
+	ctx := withHostDependencies(context.Background(), func(d *hostDependencies) {
+		d.daemonPaths = func() (localapi.Paths, error) {
+			return localapi.Paths{StateRoot: filepath.Join(statedir.RuntimeDir(), "daemon")}, nil
+		}
+	})
+	var stderr bytes.Buffer
+	_, closeDiagnostics := openProcessDiagnostics(ctx, []string{"version"}, &errorreport.Reporter{}, &stderr)
+	closeDiagnostics()
+	if stderr.Len() != 0 {
+		t.Fatalf("pb version before install wrote %q, want nothing", stderr.String())
+	}
+	if path := cliPolicyCachePath("https://api.example.test", filepath.Join(base, "config.json")); path != "" {
+		t.Fatalf("update-policy cache at %s before install, want none", path)
+	}
+	if entries, err := os.ReadDir(base); err != nil || len(entries) != 0 {
+		t.Fatalf("state directory before install holds %v (%v), want nothing", entries, err)
+	}
+	if statedir.Privileged() {
+		return // the installed side below is the login user's; root keeps no cache
+	}
+	if err := os.MkdirAll(statedir.RootDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if path := cliPolicyCachePath("https://api.example.test", filepath.Join(base, "config.json")); path == "" {
+		t.Fatal("no update-policy cache for the login user of an installed machine")
+	}
+}

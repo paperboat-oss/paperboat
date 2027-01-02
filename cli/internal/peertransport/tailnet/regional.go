@@ -1,0 +1,186 @@
+package tailnet
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/paperboat-oss/paperboat/shared/base64url"
+	"github.com/paperboat-oss/paperboat/shared/peernetwork"
+	"github.com/paperboat-oss/paperboat/shared/serverclock"
+)
+
+const MaxRegionalCandidates = peernetwork.MaxRegionalCandidates
+
+var ErrRegionalAuthority = errors.New("regional candidate authority is invalid or expired")
+
+type Redundancy string
+
+const (
+	RedundancyNone      Redundancy = "none"
+	RedundancyReduced   Redundancy = "reduced"
+	RedundancyAvailable Redundancy = "available"
+)
+
+// RegionalNode and RegionalCandidates are the shared signed candidate set types (shared/peernetwork).
+type RegionalNode = peernetwork.RegionalNode
+type RegionalCandidates = peernetwork.RegionalCandidates
+
+// regionalRefused is ErrRegionalAuthority naming the check that refused the set, so a refused renewal says which one.
+func regionalRefused(reason string) error { return fmt.Errorf("%w: %s", ErrRegionalAuthority, reason) }
+
+func (a *Authority) ApplyRegionalCandidates(ctx context.Context, token string) error {
+	return a.applyRegionalCandidates(ctx, token, false)
+}
+
+// applyRegionalCandidates verifies and installs a candidate set; restored is the set persisted with the configuration
+// Restore installed (relay_restore.go): its signature was verified when it arrived, every claim is checked again.
+func (a *Authority) applyRegionalCandidates(ctx context.Context, token string, restored bool) error {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || len(token) > MaxConfigurationBytes {
+		return regionalRefused("the set is not a bounded signed token")
+	}
+	decode := func(s string) ([]byte, error) {
+		b, e := base64url.Decode(s)
+		if e != nil || base64.RawURLEncoding.EncodeToString(b) != s {
+			return nil, regionalRefused("the set is not canonical base64")
+		}
+		return b, nil
+	}
+	header, e1 := decode(parts[0])
+	body, e2 := decode(parts[1])
+	sig, e3 := decode(parts[2])
+	var h struct {
+		Algorithm string `json:"alg"`
+		Type      string `json:"typ"`
+		KeyID     string `json:"kid"`
+	}
+	var c RegionalCandidates
+	if e1 != nil || e2 != nil || e3 != nil || peernetwork.DecodeSigned(header, &h) != nil || h.Algorithm != "EdDSA" || h.Type != peernetwork.RegionalCandidatesType || !peernetwork.ValidID(h.KeyID) || peernetwork.DecodeSigned(body, &c) != nil {
+		return regionalRefused("the set's header or body is malformed")
+	}
+	if !restored {
+		pub, found, err := a.options.Keys.Lookup(ctx, h.KeyID)
+		if err != nil || !found || !ed25519.Verify(pub, []byte(parts[0]+"."+parts[1]), sig) {
+			return regionalRefused("the signature does not verify against a known key")
+		}
+	}
+	now := serverclock.Now().UTC()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.current == nil || c.AuthorizationGeneration != a.current.Generation {
+		return regionalRefused("the set belongs to another configuration generation")
+	}
+	if err := c.Check(now); err != nil {
+		return regionalRefused(err.Error())
+	}
+	if c.Issuer != a.options.Issuer || c.AccountID != a.options.Self.AccountID || c.EndpointID != a.options.Self.EndpointID {
+		return regionalRefused("the set names another issuer or endpoint")
+	}
+	if c.ExpiresAt <= now.Unix() {
+		return regionalRefused("the set has expired")
+	}
+	if a.regional != nil && c.Generation < a.regional.Generation {
+		return ErrStaleAuthority
+	}
+	a.regional = &c
+	return nil
+}
+
+// RegionalNodes returns the currently verified control-plane candidates.
+// A node's reported state is not evidence of a live data connection.
+func (a *Authority) RegionalNodes(now time.Time) ([]RegionalNode, error) {
+	if a == nil {
+		return nil, ErrRegionalAuthority
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || a.regional == nil || a.regional.ExpiresAt <= now.UTC().Unix() {
+		return nil, ErrRegionalAuthority
+	}
+	nodes := make([]RegionalNode, len(a.regional.Nodes))
+	for index, node := range a.regional.Nodes {
+		nodes[index] = node
+		nodes[index].Roles = append([]string(nil), node.Roles...)
+		nodes[index].Transports = append([]string(nil), node.Transports...)
+		if node.DrainDeadline != nil {
+			deadline := *node.DrainDeadline
+			nodes[index].DrainDeadline = &deadline
+		}
+	}
+	sort.Slice(nodes, func(i, j int) bool {
+		if nodes[i].Region != nodes[j].Region {
+			return nodes[i].Region < nodes[j].Region
+		}
+		return nodes[i].NodeID < nodes[j].NodeID
+	})
+	return nodes, nil
+}
+
+func eligible(c *RegionalCandidates, role, transport string, regions map[string]bool, now time.Time) ([]RegionalNode, Redundancy, error) {
+	if c == nil || c.ExpiresAt <= now.Unix() {
+		return nil, RedundancyNone, ErrRegionalAuthority
+	}
+	// The nodes' observation age and lease are judged as of signing, not now; "observed in the future" stays a
+	// check against now (a heartbeat can land a second after the set's issue time), widened by the clock leeway: a
+	// machine whose clock is seconds behind the server's (below serverclock.Threshold it is not corrected) would
+	// see every relay as observed in the future, refuse every grant and fail each refresh.
+	future := now.Add(peernetwork.MaxClockSkew).Unix()
+	at := now
+	if signed := time.Unix(c.IssuedAt, 0); signed.Before(now) {
+		at = signed
+	}
+	out := make([]RegionalNode, 0, len(c.Nodes))
+	seen := map[string]bool{}
+	for _, n := range c.Nodes {
+		if !peernetwork.ValidID(n.NodeID) || !peernetwork.ValidID(n.ProcessEpoch) || !peernetwork.ValidID(n.Region) || !peernetwork.ValidID(n.FailureDomain) || seen[n.NodeID] || n.NodeGeneration == 0 || n.State != "ready" || n.ObservedAt > future || at.Unix()-n.ObservedAt > int64(peernetwork.RegionalObservationMaxAge/time.Second) || n.ExpiresAt <= at.Unix() || n.CapacityObservedAt > future || at.Unix()-n.CapacityObservedAt > int64(peernetwork.RegionalObservationMaxAge/time.Second) || n.DrainDeadline != nil {
+			continue
+		}
+		if len(regions) > 0 && !regions[n.Region] || !contains(n.Roles, role) || !contains(n.Transports, transport) || !validEndpointHost(n.EndpointHost) || (n.EndpointTCPPort == 0 && n.EndpointQUICPort == 0) {
+			continue
+		}
+		seen[n.NodeID] = true
+		out = append(out, n)
+	}
+	// The server's order (region, load, id) is kept: it is the node preference within a region.
+	redundancy := RedundancyNone
+	if len(out) == 1 {
+		redundancy = RedundancyReduced
+	}
+	if len(out) > 1 {
+		for i := 1; i < len(out); i++ {
+			if out[i].FailureDomain != out[0].FailureDomain {
+				redundancy = RedundancyAvailable
+				break
+			}
+		}
+		if redundancy == RedundancyNone {
+			redundancy = RedundancyReduced
+		}
+	}
+	return out, redundancy, nil
+}
+func contains(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+func validEndpointHost(value string) bool {
+	if len(value) == 0 || len(value) > 253 {
+		return false
+	}
+	for _, r := range value {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == ':' || r == '-') {
+			return false
+		}
+	}
+	return true
+}

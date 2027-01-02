@@ -1,0 +1,109 @@
+---
+import Feature from "../../layouts/Feature.astro"
+import Shot from "../../components/front/Shot.astro"
+import Part from "../../components/front/Part.astro"
+import Cells from "../../components/front/Cells.astro"
+import Facts from "../../components/front/Facts.astro"
+import Piece from "../../components/front/Piece.astro"
+import Split from "../../components/front/Split.astro"
+import { localDomain } from "../../site"
+
+const basics = [
+  ["Your dev server, elsewhere", "The app on your desktop opens on the laptop, with HTTPS your browser trusts."],
+  ["A database, as if it were local", "Point psql or any other client at the machine's own address."],
+  ["An admin page", "Open the page on staging that should never be public."],
+  ["Nothing to set up", "On your own machines every open port from 1024 up is found by itself, and 80 and 443 too."],
+] as const
+const names = [
+  [`https://3000.studio.${localDomain}`, "Port 3000 on the machine studio, over HTTPS."],
+  [`studio.${localDomain}:3000`, "The same port, as it is."],
+  [`https://grafana.${localDomain}`, 'A port you gave a <a href="/features/services/">name of its own</a>.'],
+  [
+    "127.100.1.7:5432",
+    "The machine's own address on your computer, for a database, SSH, a game server: any TCP or UDP.",
+  ],
+]
+const rules = [
+  ["Being on the network opens nothing", "Every connection is checked: this person, this machine, this port."],
+  ["Ask before you find out", "Test shows who may reach what, and which rule says so. Here even the owner is refused."],
+  ["Down to one port", "Developers get the production database on port 5432, and nothing else there."],
+] as const
+const beside = [
+  ["Network adapter", "Adds one", "None"],
+  ["Your routes and DNS", "Changed", "Untouched"],
+  ["Next to a company VPN", "Can clash", "Keeps running"],
+  ["In a container, no extra rights", "Programs need a proxy to reach machines", "The same as on your laptop"],
+]
+const facts = [
+  ["Who can open it", "You, from your machines and phone. Others need a rule."],
+  ["Lower ports", "Ports under 1024, except 80 and 443, need a rule."],
+  ["Your own domain", "Names under a domain of yours work too, and stay as private."],
+  ["Apps behind a proxy", "Names for Caddy, Traefik or Coolify are passed on to them."],
+  ["Encryption", "End to end, between the two machines."],
+]
+const faq = [
+  {
+    q: "Does it change my DNS, hosts file or VPN?",
+    a: `No. The ${localDomain} names point at your own computer, where Paperboat answers. It runs next to any VPN. Only the phone app uses Android's VPN switch.`,
+  },
+  {
+    q: "Can I ping a machine?",
+    a: "Yes, with <code>pb ping studio</code>. It shows how long the answer takes, and whether the connection is direct or through a relay. Your system's own <code>ping</code> can't tell you that: it only reaches your own computer.",
+  },
+  {
+    q: "Can a teammate open my dev server?",
+    a: 'Once a rule gives them the machine and its port. See <a href="/features/teams/">teams and access</a>.',
+  },
+  {
+    q: "What about a NAS, or someone without Paperboat?",
+    a: 'Publish the NAS as a <a href="/features/services/">service</a>. For someone without Paperboat, make a <a href="/features/tunnels/">tunnel</a>.',
+  },
+]
+---
+
+<Feature
+  slug="private-access"
+  title="Zero-trust private access to your machines | Paperboat"
+  description="Zero-trust access to every port on your machines by name, over TCP and UDP. Nothing is published to the internet."
+  headline="Every port, by its own private name"
+  lead="Open the dev server on your desktop, Grafana at home or the admin page on staging from any of your machines. Nobody else can."
+  docs="/services"
+  scene="tide"
+  facts={facts}
+  faq={faq}
+  related={["services", "exit-node", "tunnels"]}
+  compare="tailscale"
+>
+  <Shot
+    slot="visual"
+    name="machines-dark"
+    phone="services-dark"
+    alt="What a workspace has in the console, each with its private name and its own address"
+  />
+  <Cells slot="first" items={basics} />
+
+  <Part id="names-title" title="How a port is called">
+    <Facts rows={names} label="Addresses and what they reach" mono />
+  </Part>
+
+  <Part id="rules-title" title="No rule, no access" dark>
+    <Split items={rules} scene="sage">
+      <Piece
+        name="policy-test"
+        label="The access test in the console: a terminal on prod-web-1 is denied because no rule allows it"
+      />
+    </Split>
+  </Part>
+
+  <Part
+    id="vpn-title"
+    title="Runs next to your VPN"
+    lead="Paperboat's network runs inside its own program, not in your operating system."
+  >
+    <Facts
+      heads={["", "Tailscale and NetBird, by default", "Paperboat"]}
+      rows={beside}
+      label="What a network changes on your computer"
+    />
+  </Part>
+</Feature>

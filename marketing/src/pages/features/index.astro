@@ -1,0 +1,74 @@
+---
+import "../../styles/front.css"
+import Page from "../../layouts/Page.astro"
+import NightEnd from "../../components/NightEnd.astro"
+import Cells from "../../components/front/Cells.astro"
+import Part from "../../components/front/Part.astro"
+import Shot from "../../components/front/Shot.astro"
+import { featureGroups, features } from "../../features"
+import { breadcrumbSchema } from "../../schema"
+import { consoleUrl, docsUrl, linkTarget } from "../../site"
+
+const parts = {
+  "Work on your machines": {
+    title: "Work on your machines",
+    lead: "A shell, a command or a file on any of them, as if you sat in front of it.",
+    scene: "sage",
+    shot: "terminals-dark",
+    alt: "Open terminals in the console, on four machines",
+  },
+  "Connect and publish": {
+    title: "Reach what runs on them, or put it online",
+    lead: "Private names for yourself, and links for everyone else.",
+    scene: "tide",
+    shot: "tunnels-light",
+    alt: "Seven tunnels in the console, with their addresses and who can open each",
+  },
+  "Set up and share": {
+    title: "Set them up, and share them",
+    lead: "The same secrets and settings everywhere, and access for the people and agents you choose.",
+    scene: "fuji",
+    shot: "team-dark",
+    alt: "The members of a team in the console, with their roles",
+  },
+} as const
+const cells = (group: string) =>
+  features
+    .filter((item) => item.group === group)
+    .map((item) => [item.name, item.line, `/features/${item.slug}/`] as const)
+---
+
+<Page
+  title="Features | Paperboat"
+  description="Terminals, SSH, files, private access, services, exit nodes, tunnels, secrets, recipes and MCP, in one install."
+  schema={[breadcrumbSchema(Astro.site, [["Features", "/features/"]])]}
+>
+  <div class="front">
+    <section class="top">
+      <div class="sheet">
+        <div class="page-head">
+          <div>
+            <h1>Everything in one install</h1>
+            <p class="lead">
+              All of this works between your machines, on Linux, macOS and Windows. Your phone gets
+              <a href="/apps/">an app</a>.
+            </p>
+          </div>
+          <div class="page-actions">
+            <a class="button button-primary" href={consoleUrl}>Get started for free</a>
+            <a class="line-button" href={docsUrl} {...linkTarget(docsUrl)}>Read the docs</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    {featureGroups.map((group, i) => {
+      const { title, lead, scene, shot, alt } = parts[group]
+      return <Part id={`part-${i}`} {title} {lead} dark={i === 1}>
+        <div class={`scene whole wide g-${scene}`}><Shot name={shot} {alt} /></div>
+        <Cells items={cells(group)} />
+      </Part>
+    })}
+  </div>
+  <NightEnd />
+</Page>

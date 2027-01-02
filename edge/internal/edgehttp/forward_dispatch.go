@@ -1,0 +1,370 @@
+package edgehttp
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"time"
+
+	"github.com/paperboat-oss/paperboat/edge/internal/forward"
+	"github.com/paperboat-oss/paperboat/shared/connectorprotocol"
+	"github.com/paperboat-oss/paperboat/shared/httpaccess"
+	"github.com/paperboat-oss/paperboat/shared/safego"
+)
+
+// Forwarder passes a visitor this node cannot serve to the node that can (forward.Mesh).
+type Forwarder interface {
+	Holders(key string) []string
+	Forward(ctx context.Context, conn net.Conn, key string) error
+}
+
+// startingForwarder is a Forwarder that knows when its peer and holder state has first loaded (forward.Mesh).
+type startingForwarder interface {
+	Starting() bool
+	AwaitSeeded(ctx context.Context) bool
+}
+
+// startupSeedWait bounds how long a visitor waits on a fresh node's first holder load before a retryable answer.
+const startupSeedWait = 2 * time.Second
+
+// forwarderStarting reports whether hooks forward but have not loaded who holds which name yet.
+func forwarderStarting(hooks *ForwardHooks) bool {
+	if hooks == nil || hooks.Forwarder == nil {
+		return false
+	}
+	s, ok := hooks.Forwarder.(startingForwarder)
+	return ok && s.Starting()
+}
+
+// MeshAcceptor takes an inbound node link (forward.Mesh). It owns the connection once it returns nil.
+type MeshAcceptor interface{ Accept(conn net.Conn) error }
+
+// ForwardHooks make a SharedTLSListener forward. A node that does not forward (forward_enabled off)
+// sets none, and the listener does not forward.
+type ForwardHooks struct {
+	Forwarder Forwarder
+	Mesh      MeshAcceptor
+}
+
+// SetForwarding installs the forwarding hooks; it may be called while the listener serves.
+func (l *SharedTLSListener) SetForwarding(hooks ForwardHooks) { l.hooks.Store(&hooks) }
+
+// Inject serves a visitor another node forwarded: conn carries the visitor's bytes from its ClientHello on. It applies the visitor's
+// handshake rate (forward.ErrBusy over it) and dispatches the connection as forwarded, which is never forwarded again.
+// It refuses (forward.ErrDraining) only once the listener has ended; a draining edge that closed its listener still serves the visitors its HTTP server accepts.
+// On nil Inject owns conn.
+func (l *SharedTLSListener) Inject(conn net.Conn, visitor net.Addr) error {
+	if host, _, err := net.SplitHostPort(visitor.String()); err == nil {
+		if _, ok := l.handshakes.Admit(host, false); !ok {
+			l.logClosed("handshake_rate", "")
+			l.observe("tls_handshake_rate", errHandshakeRate)
+			return forward.ErrBusy
+		}
+	}
+	l.mu.Lock()
+	if l.ctx.Err() != nil {
+		l.mu.Unlock()
+		return forward.ErrDraining
+	}
+	l.workers.Add(1)
+	l.mu.Unlock()
+	l.startDispatch(conn, true, false)
+	return nil
+}
+
+// forwardVisitor passes the visitor to the node that holds host. It reports whether it took ownership of the
+// connection; false (no forwarding, no holder) leaves the visitor to the local paths. servedHere: this node can still
+// serve host itself, and does when no holder takes the visitor.
+func (l *SharedTLSListener) forwardVisitor(hooks *ForwardHooks, conn, replay net.Conn, host string, servedHere bool) bool {
+	if hooks == nil || hooks.Forwarder == nil {
+		return false
+	}
+	holders := hooks.Forwarder.Holders(host)
+	if len(holders) == 0 {
+		// A fresh node may not know the holder yet: wait briefly for its first load, then look again.
+		// So may a customer's node, which only the server tells, of a name that is new.
+		ctx, cancel := context.WithTimeout(l.ctx, startupSeedWait)
+		waited := true
+		if forwarderStarting(hooks) {
+			hooks.Forwarder.(startingForwarder).AwaitSeeded(ctx)
+		} else if told, ok := hooks.Forwarder.(interface{ Refresh(context.Context) bool }); ok {
+			waited = told.Refresh(ctx)
+		} else {
+			waited = false
+		}
+		cancel()
+		if !waited {
+			return false
+		}
+		if holders = hooks.Forwarder.Holders(host); len(holders) == 0 {
+			return false
+		}
+	}
+	logForwarded(host, holders)
+	// Not a listener worker: run waits for its workers when the listener closes, and a forwarded visitor must outlive a
+	// drain (the mesh ends it, not the listener).
+	go func() {
+		defer safego.Report()
+		owned := true
+		defer func() {
+			if owned {
+				_ = conn.Close()
+			}
+		}()
+		if err := hooks.Forwarder.Forward(l.ctx, replay, host); err != nil {
+			if servedHere && l.Inject(replay, conn.RemoteAddr()) == nil {
+				owned = false
+				return
+			}
+			l.forwardFailed(replay, host, err)
+		}
+	}()
+	return true
+}
+
+// forwardFailed reports a forward that no holder took and answers the visitor, who has been sent nothing yet.
+func (l *SharedTLSListener) forwardFailed(replay net.Conn, host string, err error) {
+	stage := forward.StageLookup
+	var failure *forward.Failure
+	if errors.As(err, &failure) {
+		stage = failure.Stage
+	}
+	if l.holdableName != nil && l.holdableName(host) {
+		logUnserved("forward_failed", host, "no_holder", errors.Is(err, forward.ErrNoHolder), "at", stage, "sync_age_ms", syncAge(l.authority))
+	}
+	if l.unknown == nil {
+		l.observe(stage, err)
+		return
+	}
+	if errors.Is(err, forward.ErrNoHolder) {
+		serveNotFoundPage(replay, l.unknown, l.browser, host)
+		return
+	}
+	// The visitor's 503 page is this failure's one event, under the reference the visitor sees (SetErrorPageReporter).
+	serveBrandedPage(replay, l.unknown, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Connection", "close")
+		writeErrorPage(w, http.StatusServiceUnavailable, forwardUnavailableMessage)
+	})
+}
+
+// serveBrandedPage answers one connection with a page over TLS, bounded to 10 s. It does not pass the request
+// telemetry handler, so it names the answering node itself (edgeNodeHeader, as that handler does for every other response).
+func serveBrandedPage(conn net.Conn, config *tls.Config, handler http.HandlerFunc) {
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	named := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if id := currentNodeID(); id != "" {
+			w.Header().Set(edgeNodeHeader, id)
+		}
+		handler(w, r)
+	})
+	server := &http.Server{ReadHeaderTimeout: 5 * time.Second, ErrorLog: httpaccess.ErrorLog(), Handler: httpaccess.Wrap(httpaccess.Options{Server: "branded_page", HashHost: true}, named)}
+	server.SetKeepAlivesEnabled(false)
+	_ = server.Serve(&oneConnListener{conn: tls.Server(conn, config)})
+}
+
+// hostAdmission is the listener's decision about a TLS server name: what the authority snapshot says and which path
+// serves it. dispatch acts on it; Admit only asks whether it serves.
+type hostAdmission struct {
+	decisions           []connectorprotocol.IngressDecision
+	https               bool
+	infrastructureHTTPS bool
+	authorizedHTTPS     bool
+	// decisionOnly marks a name authorized only by a cached ingress decision for this node: no carrier here admits it,
+	// and it is not withheld. The decision outlives a carrier that left until the server's
+	// next snapshot (and is renewed locally while out of sync), so dispatch forwards such a name to a peer that holds it.
+	decisionOnly bool
+	selected     *connectorprotocol.IngressDecision // the TLS passthrough decision, when that is the path
+	// refused and routeID say why the name was not resolved, for the edge_tls_visitor_closed line.
+	refused, routeID string
+}
+
+// resolveHost decides how host is served from the current authority; false means it is denied (the connection is
+// dropped). It takes no connection and waits for nothing, so dispatch and Admit share it.
+func (l *SharedTLSListener) resolveHost(ctx context.Context, host string) (hostAdmission, bool) {
+	if host != "" && host == l.carrierTunnelHostname {
+		// The node's own tunnel name, like its infrastructure name: no route's decision or a control outage changes it.
+		return hostAdmission{https: true, infrastructureHTTPS: true}, true
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	decisions, err := l.authority.SnapshotForHost(ctx, host)
+	cancel()
+	https := l.httpsHostname(host)
+	infrastructureHTTPS := host == l.infrastructureHostname && https
+	if err != nil {
+		l.observe("public_tcp_reconcile", err)
+		// This exact installation name is reserved for HTTPS by server authority.
+		// Keep health/installation verification usable during control outages;
+		// dynamic route names must never fall back when authority is unavailable.
+		if !infrastructureHTTPS {
+			return hostAdmission{refused: "authority_unavailable"}, false
+		}
+		decisions = nil
+	}
+	// Customer aliases need ingress authority even when the route matcher names
+	// a different host. Configuration membership cannot grant TLS ownership;
+	// only live server-admitted runtime/private carriers supply that exception.
+	admitted := l.admittedHTTPSHostname != nil && l.admittedHTTPSHostname(host)
+	authorizedHTTPS := admitted
+	for _, decision := range decisions {
+		if decision.Binding.Protocol == "http" && namesHost(decision, host) {
+			if decision.Validate(time.Now().UTC()) != nil {
+				return hostAdmission{refused: "http_decision_invalid", routeID: decision.Binding.RouteID}, false
+			}
+			authorizedHTTPS = true
+		}
+	}
+	decisionOnly := authorizedHTTPS && !admitted
+	// A route an operator took down still gets TLS: the HTTP layer answers it with the takedown page
+	// (451 or 403) rather than a dead connection.
+	if !authorizedHTTPS && https {
+		if taken, ok := l.authority.(interface{ Withheld(string) bool }); ok && taken.Withheld(host) {
+			authorizedHTTPS = true
+		}
+	}
+	if decisionOnly {
+		if taken, ok := l.authority.(interface{ Withheld(string) bool }); ok && taken.Withheld(host) {
+			decisionOnly = false
+		}
+	}
+	// A route the server withheld for its own failure gets TLS for its 503 page instead of a close.
+	if !authorizedHTTPS {
+		if failed, ok := l.authority.(interface{ Unavailable(string) bool }); ok && failed.Unavailable(host) {
+			authorizedHTTPS = true
+		}
+	}
+	var selected *connectorprotocol.IngressDecision
+	for _, d := range decisions {
+		if d.Binding.Protocol != "tls" || d.Binding.Hostname != host {
+			continue
+		}
+		// Invalid/expired TLS authority is a denial, never an HTTPS fallback.
+		if https || authorizedHTTPS || selected != nil || d.Binding.PublicPort != 443 || d.Binding.ListenerID != "listener_tls_443" {
+			return hostAdmission{refused: "tls_name_conflict", routeID: d.Binding.RouteID}, false
+		}
+		if d.Validate(time.Now().UTC()) != nil {
+			return hostAdmission{refused: "tls_decision_invalid", routeID: d.Binding.RouteID}, false
+		}
+		current := d
+		selected = &current
+	}
+	return hostAdmission{decisions: decisions, https: https, infrastructureHTTPS: infrastructureHTTPS, authorizedHTTPS: authorizedHTTPS, decisionOnly: decisionOnly, selected: selected}, true
+}
+
+// ServerName is the SNI of a visitor's ClientHello, by the listener's own inspection. It reads memory only, so it
+// does not depend on the listener's context: a draining listener must still be able to tell draining from not-held.
+func (l *SharedTLSListener) ServerName(hello []byte) (string, error) {
+	_, info, err := inspectClientHello(context.Background(), &helloBytesConn{r: bytes.NewReader(hello)}, l.infrastructureHostname)
+	return info.host, err
+}
+
+// refreshingAuthority can ask the server again for a name (control.IngressAuthority).
+type refreshingAuthority interface {
+	RefreshForHost(context.Context, string) ([]connectorprotocol.IngressDecision, error)
+}
+
+// admitLookupWait bounds Admit's question to the server, under the forwarding node's wait for the answer
+// (forward_open_timeout, 3 s).
+const admitLookupWait = 2 * time.Second
+
+// Admit reports whether this listener serves host now, by dispatch's own authority decision, before any visitor is
+// acknowledged (a hold for a route that is not yet attached is not waited for: the forwarder tries another node).
+func (l *SharedTLSListener) Admit(host string) error {
+	if l.ctx.Err() != nil {
+		return forward.ErrDraining // as Inject: an ended listener is draining, not a holder that lost the name
+	}
+	adm, ok := l.resolveHost(l.ctx, host)
+	// The route is here without a decision (it can arrive first): ask the server once more. A decision, or no
+	// answer in time, takes the visitor. An answer without a decision refuses, so the forwarder tries the
+	// next holder now instead of holding the visitor for carrierAuthorityWait.
+	if again, asks := l.authority.(refreshingAuthority); asks && ok && adm.https && !adm.authorizedHTTPS && !adm.infrastructureHTTPS {
+		ctx, cancel := context.WithTimeout(l.ctx, admitLookupWait)
+		defer cancel()
+		if l.servedPublicly(ctx, host, again.RefreshForHost) || ctx.Err() != nil {
+			return nil
+		}
+		adm, ok = l.resolveHost(l.ctx, host) // the answer may have withheld the name, which gets its own page here
+	}
+	if !ok || !(adm.selected != nil || adm.authorizedHTTPS || adm.infrastructureHTTPS) {
+		if l.holdableName != nil && l.holdableName(host) {
+			logUnserved("forward_refused", host, "resolved", ok, "carrier_route", adm.https, "decisions", len(adm.decisions), "sync_age_ms", syncAge(l.authority))
+		}
+		return errNotServed
+	}
+	// A cached decision without a carrier here: refuse, so the forwarder tries the peer that holds the carrier now
+	// (a forwarded visitor is never forwarded again, and would get this node's 503).
+	if adm.decisionOnly && !adm.https && !adm.infrastructureHTTPS {
+		return errNotServed
+	}
+	return nil
+}
+
+// HTTP3Elsewhere reports whether an HTTP/3 visitor for host goes to another edge: dispatch's decision for a TCP visitor, except that a
+// name whose carrier here is not admitted yet goes to the edge that serves it already. It reads memory only.
+func (l *SharedTLSListener) HTTP3Elsewhere(host string) bool {
+	hooks := l.hooks.Load()
+	if hooks == nil || hooks.Forwarder == nil || len(hooks.Forwarder.Holders(host)) == 0 {
+		return false
+	}
+	held, cancel := context.WithCancel(l.ctx)
+	cancel() // the decisions held now: a refresh that is due starts, and is not waited for
+	adm, ok := l.resolveHost(held, host)
+	if !ok || adm.selected != nil || adm.infrastructureHTTPS {
+		return false
+	}
+	return !adm.authorizedHTTPS || adm.decisionOnly && !adm.https || l.moved != nil && l.moved(host)
+}
+
+// ServesHTTPS reports whether dispatch would terminate TLS for host here: the name is admitted by an attached carrier
+// or a current ingress decision, or it is the infrastructure name (a TLS-passthrough name is not: it never terminates).
+func (l *SharedTLSListener) ServesHTTPS(host string) bool {
+	adm, ok := l.resolveHost(l.ctx, host)
+	return ok && (adm.authorizedHTTPS || adm.infrastructureHTTPS)
+}
+
+var errNotServed = errors.New("this node does not serve the name")
+
+// helloBytesConn feeds a captured ClientHello to inspectClientHello; it never writes or blocks.
+type helloBytesConn struct{ r *bytes.Reader }
+
+func (c *helloBytesConn) Read(p []byte) (int, error)     { return c.r.Read(p) }
+func (*helloBytesConn) Write([]byte) (int, error)        { return 0, io.ErrClosedPipe }
+func (*helloBytesConn) Close() error                     { return nil }
+func (*helloBytesConn) CloseWrite() error                { return nil }
+func (*helloBytesConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (*helloBytesConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (*helloBytesConn) SetDeadline(time.Time) error      { return nil }
+func (*helloBytesConn) SetReadDeadline(time.Time) error  { return nil }
+func (*helloBytesConn) SetWriteDeadline(time.Time) error { return nil }
+
+// ServerName and Admit on PublicTCPListeners serve the shared TLS listener; without one the node serves nothing.
+func (p *PublicTCPListeners) ServerName(hello []byte) (string, error) {
+	if shared := p.shared(); shared != nil {
+		return shared.ServerName(hello)
+	}
+	return "", errNotServed
+}
+
+func (p *PublicTCPListeners) Admit(host string) error {
+	if shared := p.shared(); shared != nil {
+		return shared.Admit(host)
+	}
+	return errNotServed
+}
+
+func (p *PublicTCPListeners) shared() *SharedTLSListener {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.sharedTLS
+}
+
+// serveStartingPage answers a name a starting node cannot place yet: retryable, never a definitive not-found.
+func serveStartingPage(conn net.Conn, config *tls.Config) {
+	serveBrandedPage(conn, config, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Connection", "close")
+		writeRefusal(w, r, http.StatusServiceUnavailable, "edge_starting", "Starting", edgeStartingMessage, 2*time.Second)
+	})
+}

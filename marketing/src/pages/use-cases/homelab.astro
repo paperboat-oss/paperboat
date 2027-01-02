@@ -1,0 +1,83 @@
+---
+import Feature from "../../layouts/Feature.astro"
+import Shot from "../../components/front/Shot.astro"
+import Part from "../../components/front/Part.astro"
+import Cells from "../../components/front/Cells.astro"
+import Facts from "../../components/front/Facts.astro"
+import Piece from "../../components/front/Piece.astro"
+import Split from "../../components/front/Split.astro"
+import { localDomain, plans, sshDomain } from "../../site"
+
+const basics = [
+  ["Leave the router alone", "No port forwarding and no dynamic DNS, also behind your provider's NAT."],
+  ["A name for each app", "Jellyfin, Grafana and the NAS open by name, with HTTPS your browser trusts."],
+  ["The NAS and the printer too", "One machine at home is enough. The others need nothing installed."],
+  ["On your phone", "The Android app opens the same names on mobile data."],
+] as const
+const names = [
+  [`https://jellyfin.${localDomain}`, "An app on the server, by the name you gave it."],
+  [`https://8123.homelab.${localDomain}`, "Any port, without naming it first."],
+  [`nas.${localDomain}`, "The NAS, through the server beside it."],
+  [`ssh homelab.${sshDomain}`, "A shell, with the <code>ssh</code> you know."],
+]
+const family = [
+  ["A photo album", "On your own domain. They click the link and need nothing installed."],
+  ["Only for them", "Add their email addresses. Others see a sign-in page."],
+  ["A game server", "TCP and UDP, with an address to join. It needs Pro, or a server of your own."],
+] as const
+const faq = [
+  {
+    q: "Is the free plan enough?",
+    a: `Usually: ${plans[0].machines} machines, private names, terminals, SSH and files. Traffic straight between your machines isn't counted. Through our servers ${plans[0].bandwidth} a month are included, and after that it gets slower but never stops.`,
+  },
+  {
+    q: "Does it work behind CGNAT?",
+    a: "Yes. Your machines connect outward. Where two networks don't let them connect directly, a relay passes on the encrypted traffic.",
+  },
+  {
+    q: "Does it get on with Caddy, Traefik or Coolify?",
+    a: `Yes. Give an app a domain like <code>photos.homelab.${localDomain}</code> in your proxy, and it opens on your other machines.`,
+  },
+  {
+    q: "Can I use my own VPS in between?",
+    a: 'Yes, on every plan. Your tunnels and relayed traffic go through it, and none of it is counted. See <a href="/features/self-hosting/">self-hosting</a>.',
+  },
+  {
+    q: "What does it run on?",
+    a: "Linux and Windows on amd64 and arm64, so also a Raspberry Pi, and macOS on Apple silicon.",
+  },
+]
+---
+
+<Feature
+  kind="use-cases"
+  slug="homelab"
+  title="Reach your home lab from anywhere | Paperboat"
+  description="Open every app at home by a short name, share one on your own domain, and sync your config. No port forwarding."
+  headline="Your home lab, wherever you are"
+  lead="Install Paperboat on the server at home and on your laptop. What runs there opens here, and nobody else can see it."
+  docs="/quick-start"
+  scene="sage"
+  faq={faq}
+  related={["private-access", "services", "exit-node", "self-hosting"]}
+>
+  <Shot
+    slot="visual"
+    name="services-dark"
+    alt="The services of a home in the console: Grafana, Home Assistant, Jellyfin, a NAS and a printer, each with its private name"
+  />
+  <Cells slot="first" items={basics} />
+
+  <Part id="names-title" title="What you type on the train">
+    <Facts rows={names} label="Addresses of things at home" mono />
+  </Part>
+
+  <Part id="family-title" title="One app for the family" dark>
+    <Split items={family} scene="tide">
+      <Piece
+        name="new-tunnel"
+        label="New tunnel in the console: port 3000 of homelab, open to anyone with the link, until it is deleted"
+      />
+    </Split>
+  </Part>
+</Feature>

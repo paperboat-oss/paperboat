@@ -1,0 +1,381 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/paperboat-oss/paperboat/cli/internal/api"
+	"github.com/paperboat-oss/paperboat/cli/internal/config"
+	"github.com/paperboat-oss/paperboat/shared/tunnelv1"
+)
+
+func TestTunnelRouteSelectorsResolveNamesToCanonicalIDs(t *testing.T) {
+	route := api.TunnelRoute{Schema: api.TunnelV1Schema, Kind: "route", ID: "route_1", TunnelID: "tun_1", Name: "default", Protocol: "http", HostMatch: api.TunnelRouteHostMatch{Type: "catch_all"}, Origin: api.TunnelRouteOrigin{Scheme: "http", Address: "127.0.0.1:8080", PreserveHost: true}, Priority: 0, ConnectTimeoutMS: 10000, IdleTimeoutMS: 300000, MaxConcurrentStreams: 128, DesiredState: "active", Generation: 1, ETag: `"route:route_1:1"`}
+
+	t.Run("domain add", func(t *testing.T) {
+		deps := tunnelCommandFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/tunnels/tun_1/routes":
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": api.TunnelRoutePage{Items: []api.TunnelRoute{route}}})
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/tunnels/tun_1/domains":
+				var input api.TunnelDomainInput
+				if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+					t.Fatal(err)
+				}
+				if input.RouteID != route.ID {
+					t.Fatalf("route id=%q", input.RouteID)
+				}
+				domain := api.TunnelDomain{Schema: api.TunnelV1Schema, Kind: "domain_binding", ID: "domain_1", AccountID: "account_1", TunnelID: "tun_1", RouteID: route.ID, Hostname: "app.example.test", MatchType: "exact", State: "waiting_dns", DNS: tunnelv1.DomainDNS{Target: "edge.example.test"}, Certificate: tunnelv1.DomainCertificate{State: "not_requested"}, Generation: 1, ETag: `"domain:domain_1:1"`}
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": api.TunnelDomainMutation{Domain: domain, Operation: validCommandOperation("domain_binding", domain.ID), Changed: true}})
+			default:
+				t.Fatalf("request=%s %s", r.Method, r.URL.Path)
+			}
+		})
+		command := tunnelCobraCommandV1()
+		command.SetArgs([]string{"domain", "add", "tun_1", "app.example.test", "--route", "default"})
+		if err := command.ExecuteContext(deps.context(t.Context())); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("route update", func(t *testing.T) {
+		updated := route
+		deps := tunnelCommandFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/tunnels/tun_1/routes":
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": api.TunnelRoutePage{Items: []api.TunnelRoute{route}}})
+			case r.Method == http.MethodPatch && r.URL.Path == "/v1/tunnels/tun_1/routes/route_1":
+				if r.Header.Get("If-Match") != route.ETag {
+					t.Fatalf("if-match=%q", r.Header.Get("If-Match"))
+				}
+				var patch map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+					t.Fatal(err)
+				}
+				if len(patch) != 2 || patch["name"] != "renamed" || patch["path_prefix"] != "/renamed" {
+					t.Fatalf("route patch did not preserve requested fields: %#v", patch)
+				}
+				updated.Name = patch["name"].(string)
+				path := patch["path_prefix"].(string)
+				updated.PathPrefix = &path
+				updated.Generation = 2
+				updated.ETag = `"route:route_1:2"`
+				operation := validCommandOperation("route", route.ID)
+				operation.State = "running"
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": operation})
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/tunnels/tun_1/routes/route_1":
+				w.Header().Set("ETag", updated.ETag)
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": updated})
+			default:
+				t.Fatalf("request=%s %s", r.Method, r.URL.Path)
+			}
+		})
+		command := newRootCommand()
+		var output bytes.Buffer
+		command.SetOut(&output)
+		command.SetArgs([]string{"tunnel", "route", "update", "tun_1", "default", "--name", "renamed", "--path", "/renamed", "--json"})
+		if err := command.ExecuteContext(deps.context(t.Context())); err != nil {
+			t.Fatal(err)
+		}
+		var result api.TunnelRouteMutation
+		if err := json.Unmarshal(output.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if result.Route.Name != "renamed" || result.Route.PathPrefix == nil || *result.Route.PathPrefix != "/renamed" {
+			t.Fatalf("completed route fields missing: %#v", result.Route)
+		}
+	})
+	t.Run("route remove", func(t *testing.T) {
+		t.Setenv(config.EnvConfigPath, filepath.Join(t.TempDir(), "config.json"))
+		deps := tunnelCommandFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/tunnels/tun_1/routes":
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": api.TunnelRoutePage{Items: []api.TunnelRoute{route}}})
+			case r.Method == http.MethodDelete && r.URL.Path == "/v1/tunnels/tun_1/routes/route_1":
+				if r.Header.Get("If-Match") != route.ETag {
+					t.Fatalf("if-match=%q", r.Header.Get("If-Match"))
+				}
+				removed := route
+				removed.DesiredState = "deleted"
+				removed.Generation = 2
+				removed.ETag = `"route:route_1:2"`
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": api.TunnelRouteMutation{Route: removed, Operation: validCommandOperation("route", route.ID), Changed: true}})
+			default:
+				t.Fatalf("request=%s %s", r.Method, r.URL.Path)
+			}
+		})
+		command := tunnelCobraCommandV1()
+		command.SetArgs([]string{"route", "remove", "tun_1", "default"})
+		if err := command.ExecuteContext(deps.context(t.Context())); err == nil || err.(exitCodeError).code != 2 {
+			t.Fatalf("confirmation error=%v", err)
+		}
+		command = tunnelCobraCommandV1()
+		command.SetArgs([]string{"route", "remove", "tun_1", "default", "--yes"})
+		if err := command.ExecuteContext(deps.context(t.Context())); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// withoutTunnelRetryDelay makes control-plane request retries immediate in this command's context only.
+func withoutTunnelRetryDelay(ctx context.Context) context.Context {
+	return withTimings(ctx, func(timings *commandTimings) { timings.tunnelRequestRetryDelay = func(int) time.Duration { return 0 } })
+}
+
+func TestTunnelRouteMutationRetriesTransientFailureWithSameIdempotencyKey(t *testing.T) {
+	var calls int
+	var keys []string
+	deps := tunnelCommandFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/tunnels/tun_1" {
+			tunnel := validCommandTunnel()
+			w.Header().Set("ETag", tunnel.ETag)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": tunnel})
+			return
+		}
+		calls++
+		keys = append(keys, r.Header.Get("Idempotency-Key"))
+		if calls == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": "temporarily_unavailable", "message": "control plane is retrying"}})
+			return
+		}
+		route := validCommandRoute("route_1", "api")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": api.TunnelRouteMutation{Route: route, Operation: validCommandOperation("route", route.ID), Changed: true}})
+	})
+	command := tunnelCobraCommandV1()
+	command.SetContext(deps.context(withoutTunnelRetryDelay(t.Context())))
+	command.SetArgs([]string{"route", "add", "tun_1", "--name", "api", "--to", "http://127.0.0.1:8080"})
+	if err := command.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 || len(keys) != 2 || keys[0] == "" || keys[0] != keys[1] {
+		t.Fatalf("calls=%d keys=%v", calls, keys)
+	}
+}
+
+func TestTunnelRouteMutationReportsTerminalFailureWithoutWait(t *testing.T) {
+	deps := tunnelCommandFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/tunnels/tun_1" {
+			tunnel := validCommandTunnel()
+			w.Header().Set("ETag", tunnel.ETag)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": tunnel})
+			return
+		}
+		route := validCommandRoute("route_1", "api")
+		operation := validCommandOperation("route", route.ID)
+		operation.Phase = "failed"
+		operation.State = "failed"
+		operation.Progress = 100
+		operation.Error = &tunnelv1.APIError{Schema: api.TunnelV1Schema, Kind: "error", Code: "origin_unreachable", Component: "edge", Message: "origin unavailable", Outcome: "failed", RequestID: "request_1", CorrelationID: operation.CorrelationID}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": api.TunnelRouteMutation{Route: route, Operation: operation, Changed: true}})
+	})
+	command := tunnelCobraCommandV1()
+	command.SetArgs([]string{"route", "add", "tun_1", "--name", "api", "--to", "http://127.0.0.1:8080"})
+	err := command.ExecuteContext(deps.context(t.Context()))
+	var outcome *TunnelOperationOutcomeError
+	if !errors.As(err, &outcome) || outcome.Operation.State != "failed" || outcome.Operation.ID != "operation_1" {
+		t.Fatalf("error=%#v outcome=%#v", err, outcome)
+	}
+}
+
+func TestTunnelRouteAddRejectsHTTPOverTCPOrigin(t *testing.T) {
+	requests := 0
+	deps := tunnelCommandFixture(t, func(http.ResponseWriter, *http.Request) { requests++ })
+	command := tunnelCobraCommandV1()
+	command.SetArgs([]string{"route", "add", "tun_1", "--name", "api", "--to", "tcp://127.0.0.1:8080"})
+	err := command.ExecuteContext(deps.context(t.Context()))
+	if err == nil || !strings.Contains(err.Error(), "HTTP routes cannot target a tcp origin") {
+		t.Fatalf("error=%v", err)
+	}
+	if requests != 0 {
+		t.Fatalf("requests=%d", requests)
+	}
+}
+
+func TestTunnelCreateTeamAudienceUsesCanonicalAPI(t *testing.T) {
+	deps := tunnelCommandFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/tunnels" {
+			t.Fatalf("request = %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("Idempotency-Key") != "idem_test" {
+			t.Fatalf("idempotency = %q", r.Header.Get("Idempotency-Key"))
+		}
+		var body api.TunnelCreateInput
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if body.AccessMode != "team" || body.Origin.Scheme != "https" || body.Origin.Address != "origin.example:443" {
+			t.Fatalf("body = %#v", body)
+		}
+		value := validCommandTunnel()
+		value.Generation = 1
+		value.ETag = `"tunnel:tun_1:1"`
+		value.Name = body.Name
+		value.AccessMode = body.AccessMode
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": api.TunnelMutation{Tunnel: value, Operation: validCommandOperation("tunnel", value.ID)}})
+	})
+	var output bytes.Buffer
+	command := tunnelCobraCommandV1()
+	command.SetOut(&output)
+	command.SetArgs([]string{"create", "demo", "--from", "https://origin.example:443", "--team", "--json"})
+	if err := command.ExecuteContext(deps.context(t.Context())); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), `"id":"tun_1"`) {
+		t.Fatalf("output = %s", output.String())
+	}
+}
+
+func TestTunnelCreateWaitsForCanonicalDomainAndRejectsChangedBinding(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("changed=%v", changed), func(t *testing.T) {
+			initial := validCommandDomain("domain_wait", "app.example.test")
+			initial.State = "issuing_tls"
+			initial.Certificate.State = "issuing"
+			calls := 0
+			deps := tunnelCommandFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				time.Sleep(600 * time.Millisecond) // a slow runner: the poll interval plus this read exceeded the old 1 s --timeout
+				if r.Method != http.MethodGet || r.URL.Path != "/v1/tunnels/tun_1/domains/domain_wait" {
+					t.Fatalf("request=%s %s", r.Method, r.URL.Path)
+				}
+				next := validCommandDomain(initial.ID, initial.Hostname)
+				if changed {
+					next.RouteID = "other_route"
+				}
+				w.Header().Set("ETag", next.ETag)
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": next})
+			})
+			command := tunnelCreateCommand()
+			command.SetContext(deps.context(context.Background()))
+			_ = command.Flags().Set("wait", "true")
+			_ = command.Flags().Set("timeout", "30s")
+			client, _, err := tunnelClient(command)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := waitForCreatedTunnelDomain(command, client, initial)
+			if changed {
+				if !errors.Is(err, api.ErrUnsafeTunnelResponse) {
+					t.Fatalf("changed binding=%v", err)
+				}
+			} else if err != nil || result.State != "ready" {
+				t.Fatalf("readiness state=%s err=%v", result.State, err)
+			}
+			if calls != 1 {
+				t.Fatalf("canonical reads=%d", calls)
+			}
+		})
+	}
+}
+
+// The server rejects public HTTP catch-all routes (the edge needs a hostname),
+// so a public tunnel's default route uses the tunnel's managed hostname.
+func TestTunnelRouteAddDefaultHostMatchFollowsAccessMode(t *testing.T) {
+	for _, test := range []struct {
+		name, accessMode, wantType, wantHost string
+	}{
+		{"public", "public", "managed_exact", ""}, // the server names the tunnel's own address
+		{"private", "private", "catch_all", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var input api.TunnelRouteInput
+			deps := tunnelCommandFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/v1/tunnels/tun_1" {
+					tunnel := validCommandTunnel()
+					tunnel.AccessMode = test.accessMode
+					w.Header().Set("ETag", tunnel.ETag)
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": tunnel})
+					return
+				}
+				if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+					t.Fatal(err)
+				}
+				route := validCommandRoute("route_1", "api")
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": api.TunnelRouteMutation{Route: route, Operation: validCommandOperation("route", route.ID), Changed: true}})
+			})
+			command := tunnelCobraCommandV1()
+			command.SetArgs([]string{"route", "add", "tun_1", "--name", "api", "--to", "http://127.0.0.1:8080"})
+			if err := command.ExecuteContext(deps.context(t.Context())); err != nil {
+				t.Fatal(err)
+			}
+			if input.HostMatch.Type != test.wantType || input.HostMatch.Hostname != test.wantHost {
+				t.Fatalf("host match = %+v, want %s %q", input.HostMatch, test.wantType, test.wantHost)
+			}
+		})
+	}
+}
+
+func TestTunnelRouteAddPublicHTTPWithoutManagedHostnameExplainsTheDomainStep(t *testing.T) {
+	deps := tunnelCommandFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		tunnel := validCommandTunnel()
+		tunnel.AccessMode, tunnel.StableEndpoint, tunnel.SummaryCode = "public", "", "custom_domain_required"
+		w.Header().Set("ETag", tunnel.ETag)
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": tunnel})
+	})
+	command := tunnelCobraCommandV1()
+	command.SetArgs([]string{"route", "add", "tun_1", "--name", "api", "--to", "http://127.0.0.1:8080"})
+	if err := command.ExecuteContext(deps.context(t.Context())); err == nil || !strings.Contains(err.Error(), "verified customer domain") || !strings.Contains(err.Error(), "--domain") && !strings.Contains(err.Error(), "pb tunnel domain add tun_1 HOSTNAME") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+// The domain wait once had its own loop: a 503 burst longer than one read's retries aborted `pb tunnel create
+// --domain --wait`, and --timeout surfaced as a bare context deadline. It now shares the operation wait loop.
+func TestTunnelCreateDomainWaitSurvivesUnavailableAndTimesOutTyped(t *testing.T) {
+	for _, neverReady := range []bool{false, true} {
+		t.Run(fmt.Sprintf("never_ready=%v", neverReady), func(t *testing.T) {
+			initial := validCommandDomain("domain_wait", "app.example.test")
+			initial.State = "issuing_tls"
+			initial.Certificate.State = "issuing"
+			calls := 0
+			deps := tunnelCommandFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if calls <= 6 {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": "temporarily_unavailable", "message": "control plane is retrying"}})
+					return
+				}
+				next := validCommandDomain(initial.ID, initial.Hostname)
+				if neverReady {
+					next = initial
+				}
+				w.Header().Set("ETag", next.ETag)
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": next})
+			})
+			command := tunnelCreateCommand()
+			command.SetContext(deps.context(withoutTunnelRetryDelay(context.Background())))
+			_ = command.Flags().Set("wait", "true")
+			// Ready after 6 refusals must not race the deadline on a slow runner (a macOS run took 15 s); a domain
+			// that never becomes ready ends at the 1 s minimum whatever the load: only "no ready by then" matters.
+			waitFlag := "60s"
+			if neverReady {
+				waitFlag = "1s"
+			}
+			_ = command.Flags().Set("timeout", waitFlag)
+			client, _, err := tunnelClient(command)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := waitForCreatedTunnelDomain(command, client, initial)
+			var timeout *TunnelOperationWaitTimeoutError
+			if neverReady {
+				if !errors.As(err, &timeout) {
+					t.Fatalf("never-ready domain err=%v", err)
+				}
+			} else if err != nil || result.State != "ready" || calls != 7 {
+				t.Fatalf("readiness state=%s err=%v calls=%d", result.State, err, calls)
+			}
+		})
+	}
+}

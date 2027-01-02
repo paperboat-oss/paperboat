@@ -1,0 +1,185 @@
+package config
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestDeploymentExampleLoads(t *testing.T) {
+	if _, err := LoadDeployment(filepath.Join("..", "..", "deploy", "deployment.example.json")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoadDeploymentStrictProfile(t *testing.T) {
+	path := writeDeployment(t, validDeploymentJSON())
+	deployment, err := LoadDeployment(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deployment.CarrierTCPListenAddress != "0.0.0.0:7272" || deployment.CarrierQUICListenAddress != "0.0.0.0:7273" || deployment.TunnelBaseDomain != "tunnels.example.test" || deployment.RuntimeBaseDomain != "runtime.example.test" || deployment.MaxHeaderBytes != 32<<10 {
+		t.Fatalf("deployment = %+v", deployment)
+	}
+}
+
+func TestBrowserAccessNeedsNoLoginOriginHere(t *testing.T) {
+	base := strings.TrimSuffix(validDeploymentJSON(), "}")
+	if _, err := LoadDeployment(writeDeployment(t, base+`,"browser_access_enabled":true}`)); err != nil {
+		t.Fatalf("browser access: %v", err)
+	}
+	// The server names the console; a login origin in the file (what 2026.11.16.2's pbh still writes for its own
+	// edge image) is ignored, never used.
+	if _, err := LoadDeployment(writeDeployment(t, base+`,"browser_access_enabled":true,"browser_login_origin":"https://login.example.test"}`)); err != nil {
+		t.Fatalf("deployment with a login origin: %v", err)
+	}
+}
+
+func TestLoadDeploymentRejectsUnsafeProfiles(t *testing.T) {
+	for _, mutate := range []func(string) string{
+		func(value string) string { return strings.Replace(value, "https://", "http://", 1) },
+		func(value string) string {
+			return strings.Replace(value, `"tunnel_base_domain":"tunnels.example.test"`, `"tunnel_base_domain":"TUNNELS.example.test"`, 1)
+		},
+		func(value string) string {
+			return strings.Replace(value, `"tunnel_base_domain":"tunnels.example.test"`, `"tunnel_base_domain":"example.test"`, 1)
+		},
+		func(value string) string { return strings.TrimSuffix(value, "}") + `,"max_header_bytes":1023}` },
+		func(value string) string { return strings.TrimSuffix(value, "}") + `,"max_header_bytes":131073}` },
+	} {
+		if _, err := LoadDeployment(writeDeployment(t, mutate(validDeploymentJSON()))); err == nil {
+			t.Fatal("unsafe deployment accepted")
+		}
+	}
+}
+
+func TestLoadDeploymentAcceptsCustomGatewayLimits(t *testing.T) {
+	value := strings.TrimSuffix(validDeploymentJSON(), "}") + `,"max_header_bytes":16384}`
+	deployment, err := LoadDeployment(writeDeployment(t, value))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deployment.MaxHeaderBytes != 16<<10 {
+		t.Fatalf("gateway header limit = %d", deployment.MaxHeaderBytes)
+	}
+}
+
+func validDeploymentJSON() string {
+	return `{"control_url":"https://edge-control.example.test","control_credential_file":"/opt/paperboat-edge/private/control.credential","jwks_file":"/opt/paperboat-edge/private/jwks.json","revocations_file":"/opt/paperboat-edge/private/revocations.json","usage_signing_key_file":"/opt/paperboat-edge/private/usage.key","infrastructure_tls_cert_file":"/opt/paperboat-edge/private/tls.crt","infrastructure_tls_key_file":"/opt/paperboat-edge/private/tls.key","connector_advertise_host":"edge.example.test","carrier_tcp_listen_address":"0.0.0.0:7272","carrier_quic_listen_address":"0.0.0.0:7273","public_https_listen_address":"127.0.0.1:18443","private_https_listen_address":"127.0.0.1:19443","public_http_listen_address":"127.0.0.1:18080","tunnel_base_domain":"tunnels.example.test","runtime_base_domain":"runtime.example.test","control_interval":5000000000,"control_timeout":5000000000}`
+}
+
+func writeDeployment(t *testing.T, value string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "deployment.json")
+	if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestSelfHostedStartsWithoutManagedDomains(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "deployment.json")
+	value := validDeploymentJSON()
+	for _, domain := range []string{"tunnels.example.test", "runtime.example.test"} {
+		value = strings.ReplaceAll(value, domain, "")
+	}
+	value = strings.Replace(value, `{`, `{"self_hosted":true,`, 1)
+	if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadDeployment(path); err != nil {
+		t.Fatal(err)
+	}
+	value = strings.Replace(value, `"self_hosted":true`, `"self_hosted":false`, 1)
+	if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadDeployment(path); err == nil {
+		t.Fatal("managed edge accepted unconfigured domains")
+	}
+}
+
+func TestLoadDeploymentRetainsFileReadCause(t *testing.T) {
+	_, err := LoadDeployment(t.TempDir())
+	var original *os.PathError
+	if !errors.As(err, &original) || original.Op != "read" || original.Err == nil {
+		t.Fatalf("file read cause lost: %T", err)
+	}
+}
+
+func TestDeploymentAllowsSharedPublicBaseAndRejectsRuntimeOverlap(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "deployment.json")
+	shared := strings.ReplaceAll(validDeploymentJSON(), "tunnels.example.test", "public.example.test")
+	shared = strings.ReplaceAll(shared, "tunnels.example.test", "public.example.test")
+	if err := os.WriteFile(path, []byte(shared), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadDeployment(path); err != nil {
+		t.Fatal(err)
+	}
+	for _, runtime := range []string{"public.example.test", "nested.public.example.test"} {
+		value := strings.ReplaceAll(shared, "runtime.example.test", runtime)
+		if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadDeployment(path); err == nil {
+			t.Fatal("runtime authority overlapped public namespace")
+		}
+	}
+}
+
+func TestTunnelCarrierIntervalDefaultsBelowControlInterval(t *testing.T) {
+	deployment, err := LoadDeployment(writeDeployment(t, validDeploymentJSON()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := deployment.TunnelChangesInterval(); got != DefaultTunnelCarrierInterval || got >= deployment.ControlInterval {
+		t.Fatalf("default tunnel carrier interval = %s with control interval %s", got, deployment.ControlInterval)
+	}
+	explicit := strings.TrimSuffix(validDeploymentJSON(), "}") + `,"tunnel_carrier_interval":200000000}`
+	deployment, err = LoadDeployment(writeDeployment(t, explicit))
+	if err != nil || deployment.TunnelChangesInterval() != 200*time.Millisecond {
+		t.Fatalf("explicit tunnel carrier interval = %v, %v", deployment.TunnelChangesInterval(), err)
+	}
+	for _, bad := range []string{`,"tunnel_carrier_interval":-1}`, `,"tunnel_carrier_interval":1000000}`, `,"tunnel_carrier_interval":3600000000000}`} {
+		if _, err := LoadDeployment(writeDeployment(t, strings.TrimSuffix(validDeploymentJSON(), "}")+bad)); err == nil {
+			t.Fatalf("accepted tunnel carrier interval %s", bad)
+		}
+	}
+}
+
+func TestPublicTCPIdleTimeoutDefaultsToOneHour(t *testing.T) {
+	deployment, err := LoadDeployment(writeDeployment(t, validDeploymentJSON()))
+	if err != nil || deployment.PublicTCPIdle() != time.Hour {
+		t.Fatalf("default public TCP idle timeout = %s, %v", deployment.PublicTCPIdle(), err)
+	}
+	explicit := strings.TrimSuffix(validDeploymentJSON(), "}") + `,"public_tcp_idle_timeout":600000000000}`
+	if deployment, err = LoadDeployment(writeDeployment(t, explicit)); err != nil || deployment.PublicTCPIdle() != 10*time.Minute {
+		t.Fatalf("explicit public TCP idle timeout = %s, %v", deployment.PublicTCPIdle(), err)
+	}
+	for _, bad := range []string{`,"public_tcp_idle_timeout":-1}`, `,"public_tcp_idle_timeout":1000000000}`, `,"public_tcp_idle_timeout":90000000000000}`} {
+		if _, err := LoadDeployment(writeDeployment(t, strings.TrimSuffix(validDeploymentJSON(), "}")+bad)); err == nil {
+			t.Fatalf("accepted public TCP idle timeout %s", bad)
+		}
+	}
+}
+
+func TestRequestBodyIdleTimeoutDefaultsToNginxSixtySeconds(t *testing.T) {
+	deployment, err := LoadDeployment(writeDeployment(t, validDeploymentJSON()))
+	if err != nil || deployment.RequestBodyIdle() != 60*time.Second {
+		t.Fatalf("default request body idle timeout = %s, %v", deployment.RequestBodyIdle(), err)
+	}
+	explicit := strings.TrimSuffix(validDeploymentJSON(), "}") + `,"request_body_idle_timeout":5000000000}`
+	if deployment, err = LoadDeployment(writeDeployment(t, explicit)); err != nil || deployment.RequestBodyIdle() != 5*time.Second {
+		t.Fatalf("explicit request body idle timeout = %s, %v", deployment.RequestBodyIdle(), err)
+	}
+	for _, bad := range []string{`,"request_body_idle_timeout":-1}`, `,"request_body_idle_timeout":1000000}`, `,"request_body_idle_timeout":7200000000000}`} {
+		if _, err := LoadDeployment(writeDeployment(t, strings.TrimSuffix(validDeploymentJSON(), "}")+bad)); err == nil {
+			t.Fatalf("accepted request body idle timeout %s", bad)
+		}
+	}
+}

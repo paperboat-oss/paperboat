@@ -1,0 +1,297 @@
+package hostruntimecmd
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"github.com/paperboat-oss/paperboat/cli/internal/windowsbuild"
+	"io"
+	"runtime"
+	"slices"
+	"strings"
+
+	"github.com/paperboat-oss/paperboat/cli/internal/api"
+	"github.com/paperboat-oss/paperboat/cli/internal/causetext"
+	"github.com/paperboat-oss/paperboat/cli/internal/commandhint"
+	"github.com/paperboat-oss/paperboat/cli/internal/config"
+	"github.com/paperboat-oss/paperboat/cli/internal/machineguard"
+
+	"github.com/paperboat-oss/paperboat/cli/internal/buildinfo"
+	"github.com/paperboat-oss/paperboat/cli/internal/errorreport"
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/bootstrap"
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/hostdproto"
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/hostinstall"
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/installlock"
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/service"
+	"github.com/paperboat-oss/paperboat/cli/internal/windows/elevation"
+	"github.com/paperboat-oss/paperboat/shared/supportref"
+)
+
+// MaintenanceBusyExitCode preserves a pre-stop refusal across Unix elevation.
+const MaintenanceBusyExitCode = 75
+const UpdateVerificationExitCode = 76
+
+// NoPendingInstallationExitCode preserves "rollback found no journal: the install already committed"
+// across Unix elevation.
+const NoPendingInstallationExitCode = 80
+
+// RollbackIncompleteExitCode preserves "the command failed and restoring the previous state did not finish".
+const RollbackIncompleteExitCode = 81
+
+// EnrollmentRefusedExitCode is `bootstrap --enroll-only` when the server finally refused the token
+// (expired, used, revoked or for another OS): paperboatd stops offering it, and a container's
+// pb daemon --foreground ends with the refusal.
+const EnrollmentRefusedExitCode = 83
+
+// enrollmentExitCode is a failed bootstrap's exit code: EnrollmentRefusedExitCode for an enroll-only final refusal.
+func enrollmentExitCode(args []string, err error) int {
+	if slices.Contains(args, "--enroll-only") && bootstrap.OnlyOutcome(err, bootstrap.ErrEnrollmentTokenExpired,
+		bootstrap.ErrEnrollmentTokenUsed, bootstrap.ErrEnrollmentTokenInvalid, bootstrap.ErrPairingPlatformUnsupported) {
+		return EnrollmentRefusedExitCode
+	}
+	return 1
+}
+
+// TrustPendingExitCode preserves "the certificate was not approved; browser HTTPS stays pending" across elevation.
+const TrustPendingExitCode = 82
+
+const rollbackIncompleteMessage = "The command failed, and restoring the previous state did not finish, so parts of Paperboat may run different versions. Run pb doctor to see why, then run the same command again: it finishes the restore first."
+
+// ServiceUsageExitCode (sysexits EX_USAGE) is a privileged service asked for an operation it does not
+// have: a newer pb driving an older build. The caller maps it to a typed error; it never parses output.
+const ServiceUsageExitCode = 64
+
+// serviceUsageError is an unknown privileged service operation or argument.
+type serviceUsageError struct{ message string }
+
+func (e serviceUsageError) Error() string { return e.message }
+
+const usage = `pb daemon internal host runtime.
+
+Usage:
+  pb daemon __host
+  pb daemon __sessions
+
+This entry point is managed by Paperboat services and is not a user command.`
+
+// Execute runs a validated host-runtime mode from the endpoint daemon or short-lived service management command.
+func Execute(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if ctx == nil || stdin == nil || stdout == nil || stderr == nil {
+		return 2
+	}
+	return execute(ctx, args, stdin, stdout, stderr)
+}
+
+func execute(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if supportref.FromContext(ctx) == "" {
+		ctx = supportref.WithContext(ctx, supportref.New())
+	}
+	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+		if _, err := fmt.Fprintln(stdout, usage); err != nil {
+			return finishRuntimeCommand(ctx, "help", stderr, runtimeFailure("host runtime help could not be written", err), 1)
+		}
+		return 0
+	}
+
+	if args[0] == "version" || args[0] == "--version" || args[0] == "-v" {
+		if _, err := fmt.Fprintf(stdout, "pb %s (%s)\n", buildinfo.Version, buildinfo.Commit); err != nil {
+			return finishRuntimeCommand(ctx, "version", stderr, runtimeFailure("host runtime version could not be written", err), 1)
+		}
+		return 0
+	}
+	if args[0] == "bootstrap" {
+		if err := runBootstrap(ctx, args[1:], stdin, stdout, stderr); err != nil {
+			return finishRuntimeCommand(ctx, args[0], stderr, err, enrollmentExitCode(args[1:], err))
+		}
+		return 0
+	}
+	if args[0] == "service" {
+		if err := runServiceCommand(ctx, args[1:], stdin, stdout, stderr); err != nil {
+			return finishRuntimeCommand(ctx, args[0], stderr, err, serviceFailureExitCode(err))
+		}
+		return 0
+	}
+	if args[0] == "worker" {
+		if err := runWorker(ctx, args[1:], stdin, stdout, stderr); err != nil {
+			return finishRuntimeCommand(ctx, args[0], stderr, err, 1)
+		}
+		return 0
+	}
+
+	return finishRuntimeCommand(ctx, "command", stderr, runtimeFailure("unknown command"), 2)
+}
+
+func runtimeFailureMessage(err error) string {
+	if failure, ok := err.(*CommandFailure); ok && failure != nil {
+		return failure.message
+	}
+	var unsupported *windowsbuild.UnsupportedWindowsError
+	if errors.As(err, &unsupported) {
+		return unsupported.Error()
+	}
+	var remote *elevation.RemoteError
+	if errors.As(err, &remote) && remote != nil {
+		if message := elevation.RuntimeInstallFailureMessage(remote.Code); message != "" {
+			// The helper's message is the step plus its cause (RuntimeStepFailureMessage).
+			if strings.HasPrefix(remote.Message, message) {
+				message = strings.TrimSpace(remote.Message)
+			}
+			return message + " Run pb doctor, then retry."
+		}
+	}
+	// A step that failed in this (unelevated) process, such as the readiness wait of a first pair, names itself too:
+	// without this the user saw only the generic string below.
+	var named interface{ ElevationFailureCode() string }
+	if errors.As(err, &named) {
+		if message := elevation.RuntimeStepFailureMessage(err); message != "" {
+			return message + " Run pb doctor, then run the same command again."
+		}
+	}
+	switch {
+	case errors.Is(err, service.ErrLifecycleRollbackIncomplete):
+		return rollbackIncompleteMessage
+	case errors.Is(err, elevation.ErrElevationRestrictedJob):
+		return elevation.ErrElevationRestrictedJob.Error()
+	case errors.Is(err, bootstrap.ErrEnrollmentTokenExpired):
+		return "The enrollment token expired. Create a new enrollment with Add machine and retry."
+	case errors.Is(err, bootstrap.ErrEnrollmentTokenUsed):
+		return "The enrollment token was already used. Rerun the original pairing command on its machine to resume it, or create a new enrollment with Add machine."
+	case errors.Is(err, bootstrap.ErrEnrollmentTokenInvalid):
+		return "The enrollment token was revoked or invalid. Create a new enrollment with Add machine and retry."
+	case errors.Is(err, bootstrap.ErrPairingPlatformUnsupported):
+		return "This enrollment command does not support this operating system. Create a new enrollment with Add machine and choose its command for this operating system."
+	case errors.Is(err, config.ErrCredentialStoreUnavailable):
+		return credentialStoreUnavailableMessage(runtime.GOOS)
+	case errors.Is(err, bootstrap.ErrPairingExpired):
+		return "The machine pairing expired. Create a new enrollment with Add machine and retry."
+	case errors.Is(err, bootstrap.ErrInstallationUnavailable):
+		return "This enrollment was already used or is no longer available. Create a new enrollment with Add machine and retry."
+	case errors.Is(err, bootstrap.ErrResumeBinding):
+		return "An unfinished earlier enrollment on this machine used a different enrollment. Run `pb reset` with this enrollment token file to discard it, then pair again."
+	case errors.Is(err, bootstrap.ErrPairingDenied):
+		return "The machine pairing was denied. Create a new enrollment with Add machine if this machine should be added."
+	case errors.Is(err, bootstrap.ErrMachineNameTaken):
+		var holder bootstrap.NameHolder
+		_ = errors.As(err, &holder)
+		return cmp.Or(holder.Sentence, "This name is already used in this workspace. Choose another name.") + machineNameTakenRecovery
+	case errors.Is(err, bootstrap.ErrMachineOtherAccount):
+		return otherAccountMessage
+	case errors.Is(err, bootstrap.ErrTeamSSORequired):
+		return teamSSOMessage
+	}
+	var refused *api.APIError
+	if errors.As(err, &refused) && api.AuthoredRefusal(refused.Status, refused.Code, nil) != nil {
+		return refused.Message // what is in the way, and the way out with its link
+	}
+	var request bootstrap.RequestError
+	if errors.As(err, &request) {
+		return fmt.Sprintf("Machine pairing request failed: %s. Check the server connection and retry pairing.", request.Error())
+	}
+	var stage *installationStageError
+	if errors.As(err, &stage) && stage != nil {
+		return stage.Error()
+	}
+	if message, ok := hostinstall.FailureMessage(err); ok {
+		return "Paperboat installation failed: " + message + ". Run pb doctor, then retry."
+	}
+	// A step's authored failure wrapped by its caller ("initialize Paperboat CLI session: %w") still names the step.
+	if message, ok := FailureMessage(err); ok {
+		return message
+	}
+	return genericRuntimeFailure
+}
+
+const genericRuntimeFailure = "Paperboat host runtime command failed; run pb doctor, then retry."
+
+// Integer-returning commands own their original failure before returning a
+// native status to the outer CLI. The outer owner must not invent an exception.
+func finishRuntimeCommand(ctx context.Context, operation string, output io.Writer, err error, code int) int {
+	if err == nil {
+		return code
+	}
+	serviceOperation := operation
+	switch operation {
+	case "bootstrap":
+		operation = "pair"
+	case "worker":
+		operation = "daemon"
+	default:
+		operation = errorreport.Operation(operation)
+	}
+	outputFailed := false
+	message := "pb: " + commandhint.Rewrite(runtimeFailureMessage(err))
+	// A not-ready rollback's caller says the failing step "is printed above": print it. A pairing failure
+	// without a classified message also names its failing step and reason.
+	if longRunningRuntimeService(serviceOperation) || serviceOperation == "bootstrap" && runtimeFailureMessage(err) == genericRuntimeFailure || serviceOperation == "service" && runtimeFailureMessage(err) == genericRuntimeFailure {
+		// Services run under the service manager with nobody to ask; the journal
+		// is the only place their real cause can be found. The privileged install
+		// step's caller says "its reason is printed above", so an unclassified
+		// failure must print its cause there too (the same administrator).
+		message += "\npb: cause: " + causetext.Text(err)
+	}
+	if _, writeErr := fmt.Fprintln(output, message); writeErr != nil {
+		outputFailed = true
+		err = runtimeFailure("host runtime command failed and its result could not be written", err, writeErr)
+	}
+	unowned := unreportedRuntimeFailure(err)
+	fault := errorreport.ProjectFault(ctx, "paperboat-daemon", operation, "command", "command_failed", err)
+	if unowned == nil {
+		return code
+	}
+	if (code == 2 && !outputFailed) || (code == ServiceUsageExitCode && !outputFailed) || fault.Outcome == "canceled" || fault.Outcome == "rejected" || !outputFailed && expectedRuntimeFailure(err) {
+		observeRuntimeFailure(ctx, operation, err)
+	} else {
+		errorreport.Current().CaptureFailure(ctx, "paperboat-daemon", operation, "command", "unexpected_cli_failure", unowned)
+	}
+	return code
+}
+
+// Only a direct refusal proves that no independent failure changed installation
+// state. Joined or wrapped failures retain the generic uncertain exit status.
+func serviceFailureExitCode(err error) int {
+	if errors.Is(err, service.ErrLifecycleRollbackIncomplete) {
+		return RollbackIncompleteExitCode
+	}
+	if err == hostdproto.ErrMaintenanceBusy || err == installlock.ErrBusy {
+		return MaintenanceBusyExitCode
+	}
+	if err == hostinstall.ErrUpdateVerificationFailed {
+		return UpdateVerificationExitCode
+	}
+	if errors.Is(err, hostinstall.ErrNoPendingInstallation) {
+		return NoPendingInstallationExitCode
+	}
+	if errors.Is(err, machineguard.ErrTrustPending) {
+		return TrustPendingExitCode
+	}
+	if _, usage := err.(serviceUsageError); usage {
+		return ServiceUsageExitCode
+	}
+	return 1
+}
+
+// longRunningRuntimeService reports the commands that systemd or launchd starts.
+func longRunningRuntimeService(operation string) bool {
+	switch operation {
+	case "worker":
+		return true
+	}
+	return false
+}
+
+// machineNameTakenRecovery: a container restarted with fresh state re-enrolls under its old name (its hostname).
+const machineNameTakenRecovery = " Pair with `pb pair --name <name>`; if an old record of this machine has the name, " +
+	"remove it with `pb machine revoke <name>`, then create a new enrollment and retry."
+
+// credentialStoreUnavailableMessage names the fix for the platform's own credential store; Linux never shows keychain text.
+func credentialStoreUnavailableMessage(goos string) string {
+	switch goos {
+	case "darwin":
+		return "Paperboat could not use this account's credential store. On macOS over SSH the login keychain is locked: run `security unlock-keychain` first, or run this in the Mac's own Terminal, then retry."
+	case "linux":
+		return "Paperboat could not use this account's credential store. The desktop keyring (Secret Service) is locked or out of reach here: unlock it in the desktop session, or retry from a session without it, where Paperboat uses its protected file store."
+	default:
+		return "Paperboat could not use this account's credential store. Sign in to this computer's desktop session, then retry."
+	}
+}

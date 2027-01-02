@@ -1,0 +1,735 @@
+// pbh installs and manages a local, account-agnostic Paperboat data-plane node.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/paperboat-oss/paperboat/helper/internal/containers"
+	"github.com/paperboat-oss/paperboat/helper/internal/proxycert"
+	"github.com/paperboat-oss/paperboat/helper/internal/report"
+	_ "github.com/paperboat-oss/paperboat/helper/internal/reportcause"
+	"github.com/paperboat-oss/paperboat/helper/internal/selfhost"
+	"github.com/paperboat-oss/paperboat/helper/internal/selfupdate"
+	"github.com/paperboat-oss/paperboat/shared/buildinfo"
+	"github.com/paperboat-oss/paperboat/shared/edgeports"
+	"github.com/paperboat-oss/paperboat/shared/installation"
+	"github.com/paperboat-oss/paperboat/shared/logging"
+	"github.com/paperboat-oss/paperboat/shared/releaseindex"
+	"github.com/paperboat-oss/paperboat/shared/reporting"
+	"github.com/paperboat-oss/paperboat/shared/safego"
+	"github.com/paperboat-oss/paperboat/shared/tufroot"
+	"github.com/spf13/cobra"
+)
+
+// version is this pbh's release; the update tests set older and newer ones.
+var version = buildinfo.Version
+
+// Official helper packages receive the configured address endpoint at build time.
+var defaultAddressURL string
+
+// defaultReleaseURL is Paperboat's signed release feed (https://HOST/tuf), where every pbh gets its updates.
+var defaultReleaseURL string
+
+// defaultDocsURL is where the guide is, for the Docs link of the console and the admin panel.
+var defaultDocsURL string
+
+const defaultState = "/var/lib/paperboat-selfhost"
+const defaultBinaries = "/usr/local/lib/paperboat-selfhost"
+
+func main() {
+	useOwnEnvironment()
+	containers.ReleaseHost = strings.TrimSuffix(strings.TrimPrefix(defaultReleaseURL, "https://"), "/tuf")
+	reporter, err := reporting.NewOnNode("paperboat-selfhost", reportName(defaultState))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error reporting is off:", err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx = reporting.WithSupportReference(ctx, reporting.Reference())
+	// The error limits survive a restart beside the installation's state (in memory only when that directory is
+	// missing or not writable), so a crash-looping service gets no fresh allowance.
+	reporter.PersistFloodState(filepath.Join(defaultState, reporting.FloodStateFile))
+	// Error records become events too; the log output itself is unchanged.
+	logging.SetDefault()
+	stopLogReports := logging.Start(reporter)
+	reportGoroutinePanics(ctx, reporter)
+	code := execute(ctx, reporter, os.Args[1:], os.Stdout, os.Stderr)
+	safego.Hold() // a goroutine's panic is being reported with this reporter, and ends the process
+	stop()
+	stopLogReports()
+	reporter.Close()
+	safego.Hold()
+	os.Exit(code)
+}
+
+// reportGoroutinePanics reports a panic in a long-lived goroutine (the self-host supervisor's, see safego). The panic
+// then ends the process as it always did, printing its own stack.
+func reportGoroutinePanics(ctx context.Context, reporter *reporting.Reporter) {
+	safego.SetReporter(func() {
+		fault := reporter.CaptureFailure(ctx, "process_panic", reporting.PanicFailure{})
+		if fault.CorrelationID != "" {
+			fmt.Fprintf(os.Stderr, "pbh stopped after an internal process panic; support reference %s\n", fault.CorrelationID)
+		}
+	}, reporter.CloseContext)
+}
+func execute(ctx context.Context, reporter *reporting.Reporter, args []string, out, diagnostic io.Writer) (code int) {
+	args, debug = takeFlag(args, "--debug")
+	args, _ = takeFlag(args, noTelemetryFlag)
+	invocationArgs = args
+	debug = debug || pbhSetting(installation.Debug) == "1"
+	defer func() {
+		if recover() != nil {
+			fault := reporter.CaptureFailure(ctx, "process_panic", reporting.PanicFailure{})
+			fmt.Fprintf(diagnostic, "pbh stopped (%s); support reference %s\n", fault.Cause, fault.SupportReference)
+			code = 2
+		}
+	}()
+	if !serviceCommand(args) && !debug {
+		reporter.DiscardLocalFaults()
+	}
+	observe := func(ctx context.Context, definition string, err error) {
+		observeSelfhost(ctx, reporter, definition, err)
+		reportChildExit(diagnostic, ctx, definition, err)
+	}
+	if err := runTree(ctx, args, out, observe); err != nil {
+		var child elevatedExit
+		if errors.As(err, &child) {
+			return int(child)
+		}
+		var mistyped usageError
+		if errors.As(err, &mistyped) {
+			fmt.Fprintf(diagnostic, "pbh: %s\n", mistyped.Error())
+			return usageExitCode
+		}
+		code := 1
+		if errors.As(err, new(servedError)) {
+			code = servedExitCode
+		} else if errors.As(err, new(skewRefusal)) {
+			code = skewRefusedExitCode
+		}
+		// A refusal carries no underlying error: its message is everything there is to say, to us too.
+		switch err.(type) {
+		case commandError, skewRefusal:
+			fmt.Fprintf(diagnostic, "pbh: %s\n", err.Error())
+			return code
+		}
+		fault := reporter.CaptureFailure(withServerReference(ctx, err), "selfhost_command", err)
+		said := ownWords(err, nil)
+		if len(said) == 0 {
+			said = []string{"the command did not finish. Try it again; pbh doctor checks this machine"}
+		}
+		for i, words := range said {
+			if i == len(said)-1 && (debug || !errors.As(err, new(commandError))) {
+				words += fmt.Sprintf(" (%s); support reference %s", causeWords(fault), fault.SupportReference)
+			}
+			fmt.Fprintln(diagnostic, "pbh:", words)
+		}
+		return code
+	}
+	return 0
+}
+
+// causeWords is why, in the operating system's words where no cause of ours says it.
+func causeWords(fault reporting.Fault) string {
+	if fault.Cause == "system_error" && fault.Errno != 0 {
+		return syscall.Errno(fault.Errno).Error()
+	}
+	return fault.Cause
+}
+
+// ownWords are the messages in err that pbh wrote for people, the outer ones first, without one that another already holds.
+func ownWords(err error, said []string) []string {
+	if words, ok := err.(commandError); ok {
+		if !slices.ContainsFunc(said, func(s string) bool { return strings.Contains(s, string(words)) }) {
+			said = append(said, string(words))
+		}
+		return said
+	}
+	switch wrapper := err.(type) {
+	case interface{ Unwrap() error }:
+		if inner := wrapper.Unwrap(); inner != nil {
+			said = ownWords(inner, said)
+		}
+	case interface{ Unwrap() []error }:
+		for _, inner := range wrapper.Unwrap() {
+			said = ownWords(inner, said)
+		}
+	}
+	return said
+}
+
+// withServerReference makes the reference the server answered a failed request under the one this failure is
+// reported and shown with, so the shown reference, GlitchTip's and the server's stored one are the same.
+func withServerReference(ctx context.Context, err error) context.Context {
+	return reporting.WithSupportReference(ctx, containers.RequestReference(err))
+}
+
+// shown is err's text for a place that prints a failed server request itself (main prints the reference of the errors
+// it receives): the reference the server answered under goes with it, so the printed line can be found in the
+// server's reports.
+func shown(err error) string {
+	if reference := containers.RequestReference(err); reference != "" {
+		return err.Error() + " (support reference " + reference + ")"
+	}
+	return err.Error()
+}
+
+// observeSelfhost records a self-host failure. A runtime child (relay, edge) that keeps exiting is one event per
+// streak; nil for selfhost_child is a child that stayed up (helper/internal/selfhost supervise) and ends the streak.
+func observeSelfhost(ctx context.Context, reporter *reporting.Reporter, definition string, err error) {
+	ctx = withServerReference(ctx, err)
+	switch {
+	case definition != "selfhost_child":
+		reporter.ObserveFailure(ctx, definition, err)
+	case err == nil:
+		reporter.RecoverStreak("", definition)
+	default:
+		reporter.FailStreak(ctx, "", definition, err)
+	}
+}
+
+// reportChildExit writes the stopped runtime container's last output line next
+// to its selfhost_child_failed record, which carries only the cause code.
+func reportChildExit(w io.Writer, ctx context.Context, definition string, err error) {
+	var exit *containers.ChildExit
+	if definition != "selfhost_child" || !errors.As(err, &exit) {
+		return
+	}
+	reference := reporting.SupportReference(ctx)
+	if reference == "" {
+		reference = reporting.Reference()
+	}
+	fmt.Fprintf(w, "pbh: a container stopped (last output %q); support reference %s\n", exit.LastLine, reference)
+}
+
+// run executes the command tree without the reporter plumbing of execute:
+// the internal re-dispatch and the tests use it.
+func run(ctx context.Context, args []string, out io.Writer) error {
+	return runTree(ctx, args, out, nil)
+}
+
+// notWithdrawn is the installer's question about the release it has just downloaded: the signed list says whether it may still be used.
+func notWithdrawn(ctx context.Context, out io.Writer) error {
+	feed, err := defaultFeed()
+	if err != nil || !releaseindex.IsVersion(version) {
+		return nil // a development build is in no list
+	}
+	cache, err := os.MkdirTemp("", "pbh-check-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(cache)
+	feed.client.Timeout = 15 * time.Second
+	err = selfupdate.Permitted(ctx, feed.url, tufroot.TrustedRoot, cache, version, runtime.GOARCH, feed.client)
+	if errors.Is(err, selfupdate.ErrWithdrawn) {
+		return withMessage("Paperboat "+version+" was withdrawn, so it is not installed. Unset PB_VERSION to get the newest one", err)
+	}
+	if err != nil { // the package's own signature is checked already
+		fmt.Fprintf(out, "Could not check whether %s was withdrawn; installing the signed download.\n", version)
+		if debug {
+			fmt.Fprintln(out, err)
+		}
+	}
+	return nil
+}
+
+// installOptions is what `pbh install` runs on.
+type installOptions struct {
+	src       flagSource
+	dir       string
+	noService bool
+	images    containers.Images
+}
+
+func installCommandC() *cobra.Command {
+	command := &cobra.Command{
+		Use:   "install",
+		Short: "Add this machine with an install command, or upgrade the node that runs here",
+		Long: `Add this machine to Paperboat as a node, or upgrade the node that runs here. There is one way to add one: copy the install
+command and run it on the machine. For your workspace it is in the console (Network, your region, Add node); for a
+Paperboat of your own, in its admin panel (Regions, the region, Add node). The command carries --api and a join token that works once, for one
+hour. The node gets its region and name from it, and what it runs is chosen where the command came from. Run the command again when it
+was cut off. On a machine that has a node, pbh install upgrades it in place and keeps its data (pbh update does that with the
+newest release). For a Paperboat of your own use pbh setup. Needs root (it re-runs itself with sudo) unless --no-service is given.`,
+		Example: "  pbh install --api https://api.example.test --join-file /root/join",
+		Args:    noArgsUsage("unexpected install arguments"),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			src := cmdFlags{cmd}
+			dir, _ := cmd.Flags().GetString("state-dir")
+			noService, _ := cmd.Flags().GetBool("no-service")
+			images := containers.Images{Relay: src.flagValue("relay-image"), Edge: src.flagValue("edge-image")}
+			return install(cmd.Context(), installOptions{src: src, dir: dir, noService: noService, images: images}, cmd.OutOrStdout())
+		},
+	}
+	fs := command.Flags()
+	fs.String("endpoint-host", "", "this machine's public IP address (detected when omitted)")
+	fs.String("claim-listen", fmt.Sprintf("[::]:%d", edgeports.Claim), "local claim HTTPS listen address; its host is also where the relay and edge listen ([::] is IPv4 and IPv6, 0.0.0.0 IPv4 only)")
+	fs.String("control-ca", "", "CA certificate file for a private control plane (default: public roots)")
+	addSentryFlagsC(command)
+	addJoinFlagsC(command)
+	fs.String("state-dir", defaultState, "protected installation directory")
+	fs.Bool("no-service", false, "initialize without systemd (isolated testing)")
+	fs.String("relay-image", "", "relay container image (default: this release's own)")
+	fs.String("edge-image", "", "edge container image (default: this release's own)")
+	return command
+}
+
+func install(ctx context.Context, o installOptions, out io.Writer) (err error) {
+	src := o.src
+	dir := o.dir
+	if dir == "" {
+		dir = defaultState
+	}
+	noService := o.noService
+	relayImage, edgeImage := o.images.Relay, o.images.Edge
+	defer func() {
+		if err == nil && !noService && dir == defaultState {
+			installManuals(out)
+		}
+	}()
+	if err := containers.CheckHost(); err != nil {
+		return fmt.Errorf("%w: %w", commandError("unsupported self-host operating system"), err)
+	}
+	if !noService && os.Geteuid() != 0 {
+		return elevatedHere(ctx, out)
+	}
+	if !noService && dir != defaultState {
+		return commandError("system service requires default state directory")
+	}
+	if containers.ServerInstalled(dir) {
+		return commandError("this machine runs Paperboat from " + settingsPath + ": change the file and run pbh apply")
+	}
+	if !noService {
+		if err := servicePackageReady(filepath.Join(defaultBinaries, "pbh")); err != nil {
+			return err
+		}
+	}
+	proxy, err := lineProxy(src.flagValue("proxy-file"))
+	if err != nil {
+		return err
+	}
+	if !noService {
+		if err := keepLine(proxy, out); err != nil {
+			return err
+		}
+	}
+	if err := releaseImages(map[string]*string{"relay": &relayImage, "edge": &edgeImage}); err != nil {
+		return err
+	}
+	images := containers.Images{Relay: relayImage, Edge: edgeImage}
+	if api, token, err := joinLine(src); err != nil {
+		return err
+	} else if strings.HasPrefix(token, containers.MainCodePrefix) {
+		return installMachine(ctx, src, dir, api, token, images, noService, out)
+	}
+	if _, err := containers.LoadMachine(dir); !errors.Is(err, os.ErrNotExist) {
+		return commandError("this machine runs Paperboat from " + settingsPath + ": change the file and run pbh apply")
+	}
+	sentry, err := sentryFromFlags(src)
+	if err != nil {
+		return err
+	}
+	if sentry, err = sentry.fromSettings(); err != nil {
+		return err
+	}
+	joiner, err := joinerFromFlags(src)
+	if err != nil {
+		return err
+	}
+	var target containers.JoinTarget
+	if joiner != nil {
+		if target, err = prepareJoin(ctx, joiner, src, dir); err != nil {
+			return err
+		}
+	}
+	c, existing, err := existingInstallConfig(dir, src)
+	if err != nil {
+		return err
+	}
+	if !existing && joiner == nil {
+		return commandError("nothing is installed here yet. Add this machine with an install command: in the console under Network, your region, Add node, or in the admin panel under Regions, the region, Add node. For a Paperboat of your own run pbh setup")
+	}
+	selected := []string{"relay", "tunnel"}
+	if existing {
+		selected = nil
+		for _, component := range c.Components {
+			selected = append(selected, component.Capability)
+		}
+	}
+	// A first install that fails before its runtime starts leaves no state
+	// behind; once the runtime is installed, failures keep the installation.
+	fresh := !existing
+	defer func() {
+		if fresh && err != nil {
+			// Join only a real second failure: a refusal stays the error it is.
+			if discard := discardFreshInstall(dir); discard != nil {
+				err = errors.Join(err, discard)
+			}
+		}
+	}()
+	for _, capability := range selected {
+		if _, err := images.Image(capability); err != nil {
+			return fmt.Errorf("%w: %w", commandError("configure the selected runtime image; use the release installer"), err)
+		}
+	}
+	if _, err := exec.LookPath("docker"); err != nil {
+		return commandError("Docker is not installed; run the self-host installer, then the install command again")
+	}
+	// Before anything is installed: pbh doctor fails a node without the per-address limits, so install refuses it too.
+	if !noService && slices.Contains(selected, "tunnel") {
+		if err := requireNft(); err != nil {
+			return err
+		}
+	}
+	if !noService {
+		if err := ensureRuntimeImages(ctx, images, selected, out); err != nil {
+			return err
+		}
+	}
+	if !existing {
+		c, err = freshInstallConfig(ctx, src, target)
+		if err != nil {
+			return err
+		}
+		if err := checkClaimListen(c.Listen); err != nil {
+			return err
+		}
+		if c, err = stageInstallFiles(dir, src, c); err != nil {
+			return err
+		}
+	}
+	if !noService {
+		// Before the containers start, so they log to the journal it sizes.
+		if _, err := containers.SetupJournal(ctx, pbhSetting, out); err != nil {
+			return commandError("the log size setting is invalid: " + err.Error() + "; fix it and run the install command again")
+		}
+	}
+	if err := selfhost.Initialize(dir, c); err != nil {
+		return err
+	}
+	if _, err := containers.WriteProxyEnvironment(dir, containers.ProxyEnvironment(pbhSetting)); err != nil {
+		return err
+	}
+	if err := sentry.apply(dir); err != nil {
+		return err
+	}
+	if err := installRuntimeImages(ctx, dir, c, images, noService); err != nil {
+		return err
+	}
+	fresh = false
+	if !noService {
+		if err := setupHostNetwork(ctx, execCommander, defaultHostPaths(dir), out, c); err != nil {
+			return err
+		}
+		fmt.Fprint(out, openPorts(c, out))
+	}
+	ready, err := selfhost.RuntimeReady(dir)
+	if err != nil {
+		return err
+	}
+	if ready && joiner != nil {
+		fmt.Fprintln(out, "This node is added. The console shows it, and there you choose what it runs.")
+		return nil
+	}
+	if ready {
+		fmt.Fprintln(out, "Paperboat self-host service installed; existing ownership and runtime configuration preserved.")
+		return nil
+	}
+	if joiner == nil {
+		fmt.Fprintln(out, "The service is installed, but this machine is not added to Paperboat yet: run its install command again.")
+		return nil
+	}
+	done := "This node is added. The console shows it, and there you choose what it runs."
+	if target.Node != nil {
+		done = "This node is added. The admin panel shows it under Regions, and there you choose what it runs."
+	}
+	return completeJoin(ctx, joiner.Add, dir, done, out)
+}
+
+// serve runs the installation. A claim address already in use is reported by
+// name, because the service journal is the only place the operator will look.
+func serve(ctx context.Context, dir string, out io.Writer, observe func(context.Context, string, error)) error {
+	go followInstallation(ctx, dir, out)
+	go func() {
+		defer safego.Report()
+		reportMachine(ctx, dir, out)
+	}()
+	go func() {
+		defer safego.Report()
+		keepProxyCertificate(ctx, dir, out)
+	}()
+	server, web := func() error { return containers.ServeServer(ctx, dir, out) }, containers.ServerInstalled(dir)
+	if !web && containers.PagesInstalled(dir) {
+		server, web = func() error { return containers.ServePages(ctx, dir, out) }, true
+	}
+	node := func() error { return serveNode(ctx, dir, out, observe) }
+	_, machine := containers.LoadMachine(dir)
+	switch {
+	case !web && !nodeInstalled(dir) && machine == nil: // it only watches
+		<-ctx.Done()
+		return nil
+	case !web:
+		return node()
+	case !nodeInstalled(dir):
+		return server()
+	}
+	return serveBoth(ctx, dir, out, observe, server, node)
+}
+
+// reportMachine tells the installation's server how this machine does, from the moment it has joined. A failure here only costs
+// the report.
+func reportMachine(ctx context.Context, dir string, out io.Writer) {
+	for ctx.Err() == nil {
+		m, err := containers.LoadMachine(dir)
+		if err == nil && len(m.Parts) > 0 {
+			client, err := m.Client(dir, 30*time.Second)
+			if err != nil {
+				fmt.Fprintf(out, "this machine reports nothing to %s: %s\n", m.ServerURL, err)
+				return
+			}
+			report.Run(ctx, report.Options{MachineID: m.ID, Key: m.Key, ServerURL: m.ServerURL, Address: m.Address, Client: client, Parts: m.Parts, Version: version, StateDir: dir, Out: out})
+			return
+		}
+		pause(ctx, joinedPoll)
+	}
+}
+
+// keepProxyCertificate has the server make and renew the certificate of this machine's HTTPS proxy over DNS, so no port has to be
+// open to the internet. Only a machine with the server or a page has a proxy.
+func keepProxyCertificate(ctx context.Context, dir string, out io.Writer) {
+	// A machine with only pages cannot see whether the server makes certificates over DNS, so it asks.
+	if c, err := containers.LoadProxyConfig(dir); err != nil || !c.OverDNS && !(c.PagesOnly && c.TLS == containers.TLSACME) {
+		return // ServeServer says what is wrong with the configuration
+	}
+	for ctx.Err() == nil {
+		m, err := containers.LoadMachine(dir)
+		if err != nil || len(m.Parts) == 0 {
+			pause(ctx, joinedPoll)
+			continue
+		}
+		client, err := m.Client(dir, 30*time.Second)
+		if err != nil {
+			fmt.Fprintf(out, "this machine gets no certificate from %s: %s\n", m.ServerURL, err)
+			return
+		}
+		said := ""
+		_ = (&proxycert.Keeper{Dir: containers.ProxyCertificateDir(dir), Server: m.ServerURL, Client: client, MachineID: m.ID, Key: m.Key,
+			Changed: func(ctx context.Context) error { return containers.LoadProxyCertificate(ctx, dir) },
+			Names:   func(ctx context.Context) error { return followNames(ctx, dir) },
+			Failed: func(err error) {
+				if err.Error() != said { // it tries again every minute
+					said = err.Error()
+					fmt.Fprintln(out, "The HTTPS proxy's certificate:", said)
+				}
+			}}).Run(ctx)
+	}
+}
+
+// joinedPoll is how soon a machine that has just joined starts to report.
+const joinedPoll = 5 * time.Second
+
+func nodeInstalled(dir string) bool {
+	_, err := selfhost.ReadConfig(dir)
+	return !errors.Is(err, os.ErrNotExist)
+}
+
+// partRetry is how long a part that stopped waits before it starts again, as RestartSec for a service with one part.
+var partRetry = 3 * time.Second
+
+// serveBoth runs the server and the node of one machine. Each is started again on its own when it stops, so a server that
+// fails does not cut the tunnels, nor the other way round. The node starts once the server has: its edge asks the server first.
+func serveBoth(ctx context.Context, dir string, out io.Writer, observe func(context.Context, string, error), server, node func() error) error {
+	began := time.Now()
+	keep := func(name string, run func() error) {
+		defer safego.Report()
+		for ctx.Err() == nil {
+			if err := run(); err != nil && ctx.Err() == nil {
+				fmt.Fprintf(out, "the %s stopped and is started again: %s\n", name, shown(err))
+				if observe != nil {
+					observe(ctx, "selfhost_command", err)
+				}
+			}
+			pause(ctx, partRetry)
+		}
+	}
+	var parts sync.WaitGroup
+	parts.Go(func() { keep("server", server) })
+	parts.Go(func() {
+		for ctx.Err() == nil {
+			status, err := containers.ReadServerStatus(dir)
+			if err == nil && !status.At.Before(began) && status.State != "starting" {
+				break
+			}
+			pause(ctx, partRetry/3)
+		}
+		keep("node", node)
+	})
+	parts.Wait()
+	return nil
+}
+
+func pause(ctx context.Context, d time.Duration) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(d):
+	}
+}
+
+func serveNode(ctx context.Context, dir string, out io.Writer, observe func(context.Context, string, error)) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	containers.RemoveStaleLogins()
+	reapplyHostFirewall(ctx, execCommander, defaultHostPaths(dir), out)
+	roles := make(chan struct{}, 1)
+	go updateLoop(ctx, dir, out, roles)
+	err := containers.Serve(ctx, dir, version, out, roles, observe)
+	if errors.Is(err, syscall.EADDRINUSE) {
+		if c, readErr := selfhost.ReadConfig(dir); readErr == nil {
+			return claimListenError(c.Listen, err)
+		}
+	}
+	return err
+}
+
+// publicAddress asks for the address this machine is seen at over network: tcp, or tcp4 for IPv4 only.
+func publicAddress(ctx context.Context, network string) (string, error) {
+	addressURL := pbhSetting(installation.AddressURL)
+	if addressURL == "" {
+		addressURL = defaultAddressURL
+	}
+	if addressURL == "" {
+		return "", commandError("public address detection is not configured; use --endpoint-host IP")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, addressURL, nil)
+	if err != nil {
+		return "", err
+	}
+	//paperboat:allow-source-policy default-http owner=pbh reason=owned-clone-bounded-timeout
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	defer transport.CloseIdleConnections()
+	transport.DialContext = func(ctx context.Context, _, address string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, address)
+	}
+	client := &http.Client{Timeout: 10 * time.Second, Transport: transport}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", commandError("could not detect this machine's public IP address; run the install command again with --endpoint-host <ip>, or set PAPERBOAT_ADDRESS in "+settingsPath), err)
+	}
+	defer resp.Body.Close()
+	var v struct {
+		Address string `json:"address"`
+	}
+	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&v) != nil || net.ParseIP(v.Address) == nil {
+		return "", commandError("could not detect this machine's public IP address; run the install command again with --endpoint-host <ip>, or set PAPERBOAT_ADDRESS in " + settingsPath)
+	}
+	return v.Address, nil
+}
+
+// servicePackageReady proves the release installer placed the runtime binary
+// that the systemd unit executes. Install checks it before writing any state.
+func servicePackageReady(binary string) error {
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return fmt.Errorf("%w: %w", commandError("systemd is required for automatic service startup"), err)
+	}
+	return servicePackageBinary(binary)
+}
+
+func servicePackageBinary(binary string) error {
+	info, err := os.Stat(binary)
+	if err != nil {
+		return fmt.Errorf("%w: %w", commandError(fmt.Sprintf("%s is missing; install pbh with the release installer, then run this command again", binary)), err)
+	}
+	if !info.Mode().IsRegular() {
+		return commandError(fmt.Sprintf("%s is not a regular file; reinstall with the release installer", binary))
+	}
+	return nil
+}
+
+// serviceStopTimeout is systemd's TimeoutStopSec: pbh's own stop removes the edge container, whose drain takes up to
+// containers.StopTimeout; 15 s killed pbh mid-drain.
+const serviceStopTimeout = containers.StopTimeout + 15*time.Second
+
+// Tests replace these: the unit file's path and the systemctl runner.
+var (
+	serviceUnitFile            = "/etc/systemd/system/paperboat-selfhost.service"
+	systemctlCommand commander = systemctlCommander
+)
+
+// restartService starts the service with what is installed now. The relay and the edge of a claimed node on this machine keep
+// running meanwhile and the next service adopts them: through the edge people reach the console.
+func restartService(ctx context.Context, dir string) error {
+	if ready, _ := selfhost.RuntimeReady(dir); ready {
+		images, err := containers.LoadImages(dir)
+		if err != nil {
+			return err
+		}
+		if _, err := containers.PrepareHandoff(ctx, dir, images); err != nil {
+			return err
+		}
+	}
+	err := installService(ctx)
+	if err != nil {
+		err = errors.Join(err, containers.ClearHandoff(dir))
+	}
+	return err
+}
+
+// KillMode=mixed: a stop signals pbh alone. A docker command it runs, signalled with it, could fail before pbh knew of the
+// stop, and pbh would take that for a failure and stop the server.
+func installService(ctx context.Context) error {
+	service := `[Unit]
+Description=Paperboat
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/lib/paperboat-selfhost/pbh serve
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=` + strconv.Itoa(int(serviceStopTimeout/time.Second)) + `
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/paperboat-selfhost
+
+[Install]
+WantedBy=multi-user.target
+`
+	if err := os.WriteFile(serviceUnitFile, []byte(service), 0644); err != nil {
+		return err
+	}
+	bounded, cancel := context.WithTimeout(ctx, serviceCommandTimeout)
+	defer cancel()
+	for _, args := range [][]string{{"daemon-reload"}, {"enable", "paperboat-selfhost.service"}, {"restart", "paperboat-selfhost.service"}} {
+		if _, err := systemctlCommand(bounded, "systemctl", args...); err != nil {
+			return fmt.Errorf("%w: %w", commandError("systemd configuration failed; state preserved for retry"), err)
+		}
+	}
+	return nil
+}
+
+// commandError text is authored at the command boundary; external error text
+// is retained for typed consumers and never reused for public diagnostics.
+type commandError string
+
+func (e commandError) Error() string { return string(e) }

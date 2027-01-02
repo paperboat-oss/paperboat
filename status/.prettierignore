@@ -1,0 +1,7 @@
+dist
+.astro
+.wrangler
+# Notes and docs are wrapped by hand.
+*.md
+# Recorded from the real service: kept as it came.
+test/fixtures

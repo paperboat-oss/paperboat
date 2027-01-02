@@ -1,0 +1,34 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/paperboat-oss/paperboat/cli/internal/api"
+)
+
+// A renewal answered 429 (the account's live operations or sessions are at their cap, held by others until they expire)
+// must not end a transfer that already moved data: the sender waits out Retry-After and asks again, until the
+// transfer's own recovery window ends the context.
+// The wait floor and cap below are fixed.
+const renewLimitCap = time.Minute
+
+func retryRenewalOnLimit[T any](ctx context.Context, call func() (T, error)) (T, error) {
+	for {
+		value, err := call()
+		var refusal *api.APIError
+		if err == nil || !errors.As(err, &refusal) || refusal.Status != http.StatusTooManyRequests {
+			return value, err
+		}
+		wait := min(max(refusal.RetryAfter, timingsOf(ctx).renewLimitFloor), renewLimitCap)
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return value, errors.Join(err, ctx.Err())
+		case <-timer.C:
+		}
+	}
+}

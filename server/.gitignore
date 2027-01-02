@@ -1,0 +1,15 @@
+# Beside what the root .gitignore covers
+*.dll
+*.so
+*.dylib
+go.work
+go.work.sum
+
+# Env & secrets
+.env
+.env.*
+!.env.example
+
+# OS & editor
+.DS_Store
+*.swp

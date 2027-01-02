@@ -1,0 +1,12 @@
+{
+  "name": "@paperboat/brand",
+  "private": true,
+  "license": "MIT",
+  "version": "0.0.0",
+  "description": "Paperboat brand: tokens, fonts, base styles, the mark and lockup, favicons. Imported by the marketing site and the status page.",
+  "dependencies": {
+    "@fontsource-variable/figtree": "^5.3.1",
+    "@fontsource-variable/geist": "^5.3.1",
+    "@fontsource-variable/jetbrains-mono": "^5.3.1"
+  }
+}

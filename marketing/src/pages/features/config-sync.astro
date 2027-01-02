@@ -1,0 +1,93 @@
+---
+import Feature from "../../layouts/Feature.astro"
+import Shot from "../../components/front/Shot.astro"
+import Part from "../../components/front/Part.astro"
+import Cells from "../../components/front/Cells.astro"
+import Listing from "../../components/front/Listing.astro"
+import Split from "../../components/front/Split.astro"
+import { schemaUrl } from "../../site"
+
+const schema = schemaUrl("config-sync")
+const file = `{
+  "pull": { "repository": "dotfiles" },
+  "paths": {
+    "shell/zshrc": { "local_path": "~/.zshrc", "kind": "file" },
+    "nvim": { "local_path": "~/.config/nvim", "kind": "directory" },
+  },
+  "os": {
+    "darwin": {
+      "paths": {
+        "fonts": { "local_path": "~/Library/Fonts", "kind": "directory" },
+      },
+    },
+  },
+}`
+const basics = [
+  ["A new laptop, like the old one", "Connect your repository, and your shell, editor and tools are as you know them."],
+  ["You see each change first", "What comes from the repository waits for your yes, unless you turn that off."],
+  ["A conflict is a question", "If a file changed in both places, nothing is overwritten until you choose."],
+] as const
+const choices = [
+  ["Nothing by surprise", "Only files you name are synced."],
+  [
+    "Per system and per machine",
+    "A Mac keeps a file elsewhere than Linux, and one machine can have a place of its own.",
+  ],
+  ["Secrets stay out", "Keys, .env files, credentials and shell history are never synced, whatever the file says."],
+  [
+    "Written for you",
+    `Your AI agent can write the file from its <a href="${schema}" target="_blank" rel="noopener">schema</a>.`,
+  ],
+] as const
+const facts = [
+  ["Repositories", "GitHub, GitLab, your own server or a folder. No Git needed."],
+  ["Direction", "Both ways, only from the repository, or only to it."],
+  ["Who can read it", "Whoever can open the repository. We don't encrypt them."],
+  ["In a team", "A team offers a repository, and each member may follow it."],
+]
+const faq = [
+  {
+    q: "Can I keep my repository as it is?",
+    a: "Yes. You say which path in it belongs where on the machine. Paperboat adds one file of its own, and only if you want the same settings for all machines.",
+  },
+  {
+    q: "Where do secrets go instead?",
+    a: 'Into <a href="/features/env/">ENV</a>, which is encrypted. A Git repository keeps old versions for good.',
+  },
+  {
+    q: "What happens when I stop?",
+    a: "Your files and your repository stay as they are.",
+  },
+  {
+    q: "Is this a dotfile manager?",
+    a: "It does one part of that job: the same files in the right place, on all your machines. It has no templates and runs no scripts.",
+  },
+]
+---
+
+<Feature
+  slug="config-sync"
+  title="Sync dotfiles across machines | Paperboat"
+  description="Keep the same dotfiles and settings on every machine, from a Git repository you own. By default, you approve each change."
+  headline="The same setup on every machine"
+  lead="Your shell, editor and tool settings, from a Git repository you own. Nothing changes until you say so."
+  docs="/config-sync"
+  scene="sage"
+  facts={facts}
+  faq={faq}
+  related={["env", "recipes", "terminal"]}
+  compare="diy"
+>
+  <Shot
+    slot="visual"
+    name="config-dark"
+    alt="Config sync in the console: five machines that follow the repository ana/dotfiles, one of them with a conflict"
+  />
+  <Cells slot="first" items={basics} />
+
+  <Part id="file-title" title="You say which files, and where they go" link={["Open the schema", schema]}>
+    <Split items={choices} scene="fuji">
+      <Listing name="config-sync.jsonc" code={file} />
+    </Split>
+  </Part>
+</Feature>

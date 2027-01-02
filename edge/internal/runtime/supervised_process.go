@@ -1,0 +1,173 @@
+package runtime
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+)
+
+// SupervisedProcess owns one child generation at a time and performs a
+// bounded number of restarts before surfacing a terminal failure.
+type SupervisedProcess struct {
+	spec ProcessSpec
+
+	mu       sync.Mutex
+	current  *Process
+	done     chan struct{}
+	wake     chan struct{}
+	wakeOnce sync.Once
+	err      error
+	started  bool
+	stopping bool
+}
+
+func (p *SupervisedProcess) Start(ctx context.Context) error {
+	p.mu.Lock()
+	if p.started || p.stopping {
+		p.mu.Unlock()
+		return ErrProcessInvalid
+	}
+	child, err := NewProcess(p.spec)
+	if err != nil {
+		p.mu.Unlock()
+		return err
+	}
+	p.started = true
+	p.current = child
+	p.mu.Unlock()
+	if err := child.Start(ctx); err != nil {
+		p.mu.Lock()
+		p.err = err
+		p.stopping = true
+		p.mu.Unlock()
+		close(p.done)
+		return err
+	}
+	go p.supervise(ctx)
+	return nil
+}
+
+func (p *SupervisedProcess) Done() <-chan struct{} { return p.done }
+
+func (p *SupervisedProcess) Shutdown(ctx context.Context) error {
+	p.mu.Lock()
+	if !p.started || p.stopping {
+		done := p.done
+		p.mu.Unlock()
+		select {
+		case <-done:
+			return nil
+		default:
+			return nil
+		}
+	}
+	p.stopping = true
+	child := p.current
+	p.mu.Unlock()
+	p.wakeOnce.Do(func() { close(p.wake) })
+	var err error
+	if child != nil {
+		err = child.Shutdown(ctx)
+	}
+	select {
+	case <-p.done:
+		return err
+	case <-ctx.Done():
+		return errors.Join(err, ctx.Err())
+	}
+}
+
+var _ Component = (*SupervisedProcess)(nil)
+
+func (p *SupervisedProcess) supervise(ctx context.Context) {
+	restarts := 0
+	var lastErr error
+	for {
+		p.mu.Lock()
+		child := p.current
+		stopping := p.stopping
+		p.mu.Unlock()
+		if stopping {
+			close(p.done)
+			return
+		}
+		if child != nil {
+			<-child.Done()
+			lastErr = child.Err()
+			if lastErr == nil {
+				lastErr = errors.New("child exited")
+			}
+		}
+		p.mu.Lock()
+		if p.stopping {
+			p.mu.Unlock()
+			close(p.done)
+			return
+		}
+		if restarts >= p.spec.RestartLimit {
+			p.err = fmt.Errorf("child restart limit exhausted after %d restarts: %w", restarts, lastErr)
+			p.stopping = true
+			p.mu.Unlock()
+			close(p.done)
+			return
+		}
+		restarts++
+		p.mu.Unlock()
+
+		timer := time.NewTimer(restartDelay(p.spec.RestartBackoff, p.spec.RestartMaxWait, restarts))
+		select {
+		case <-timer.C:
+		case <-p.wake:
+			if !timer.Stop() {
+				<-timer.C
+			}
+			close(p.done)
+			return
+		case <-ctx.Done():
+			if !timer.Stop() {
+				<-timer.C
+			}
+			p.mu.Lock()
+			p.stopping = true
+			p.mu.Unlock()
+			close(p.done)
+			return
+		}
+
+		next, err := NewProcess(p.spec)
+		if err == nil {
+			err = next.Start(ctx)
+		}
+		if err != nil {
+			lastErr = err
+			p.mu.Lock()
+			p.current = nil
+			p.mu.Unlock()
+			continue
+		}
+		p.mu.Lock()
+		if p.stopping {
+			p.mu.Unlock()
+			_ = next.Shutdown(context.Background())
+			close(p.done)
+			return
+		}
+		p.current = next
+		p.mu.Unlock()
+	}
+}
+
+// restartDelay is backoff doubled per earlier restart, capped at maximum. It doubles only while
+// below the cap, so a long run of restarts never overflows to zero or a negative delay.
+func restartDelay(backoff, maximum time.Duration, restart int) time.Duration {
+	wait := min(backoff, maximum)
+	for i := 1; i < restart && wait < maximum; i++ {
+		if wait > maximum/2 {
+			return maximum
+		}
+		wait *= 2
+	}
+	return wait
+}

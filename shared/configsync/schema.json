@@ -1,0 +1,339 @@
+{
+  "$defs": {
+    "kind": {
+      "description": "Whether a path is a single file or a directory tree.",
+      "enum": [
+        "file",
+        "directory"
+      ],
+      "examples": [
+        "file",
+        "directory"
+      ],
+      "type": "string"
+    },
+    "mode": {
+      "description": "How files move: pull_only when this machine only receives changes, push_only when it only publishes them, bidirectional for both.",
+      "enum": [
+        "pull_only",
+        "push_only",
+        "bidirectional"
+      ],
+      "examples": [
+        "pull_only"
+      ],
+      "type": "string"
+    },
+    "onConflict": {
+      "description": "What happens when a file differs on the machine and in the repository: ask changes neither side until a person chooses, repository_wins writes the repository's version and keeps the machine's as a copy, while later changes still wait for approval unless automatic_updates is true.",
+      "enum": [
+        "ask",
+        "repository_wins"
+      ],
+      "examples": [
+        "repository_wins"
+      ],
+      "type": "string"
+    },
+    "repositoryTarget": {
+      "additionalProperties": false,
+      "description": "A registered config sync repository.",
+      "properties": {
+        "branch": {
+          "description": "The Git branch to sync; the repository's branch when left out.",
+          "examples": [
+            "main"
+          ],
+          "maxLength": 1024,
+          "type": "string"
+        },
+        "repository": {
+          "description": "The name of a connected config sync repository (pb config repository list).",
+          "examples": [
+            "dotfiles"
+          ],
+          "maxLength": 253,
+          "minLength": 1,
+          "type": "string"
+        },
+        "url": {
+          "description": "Where this machine reaches that repository when it is not the connected address, like a mounted folder; it never chooses another repository, and a GitHub repository has none.",
+          "examples": [
+            "/mnt/shared/dotfiles.git"
+          ],
+          "maxLength": 4096,
+          "type": "string"
+        }
+      },
+      "required": [
+        "repository"
+      ],
+      "type": "object"
+    },
+    "ruleConfig": {
+      "additionalProperties": false,
+      "description": "How one path syncs, each key left out being inherited from the os section or the shared file.",
+      "properties": {
+        "exclude": {
+          "description": "The patterns of files that never sync, with the same rules as include.",
+          "examples": [
+            [
+              "**/*.tmp",
+              "private/**"
+            ]
+          ],
+          "items": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "include": {
+          "description": "For a directory, the patterns of the files that sync (** matches across directories); patterns are relative, use / and contain no ..",
+          "examples": [
+            [
+              "*.json",
+              "snippets/**"
+            ]
+          ],
+          "items": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "$ref": "#/$defs/kind",
+          "description": "Whether the path is a single file or a directory tree.",
+          "examples": [
+            "directory"
+          ]
+        },
+        "local_path": {
+          "description": "Where the path lives on this machine: absolute, or starting with ~ or %APPDATA%; destinations are never inferred.",
+          "examples": [
+            "~/.config/editor",
+            "%APPDATA%/editor/settings.json"
+          ],
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "section": {
+      "additionalProperties": false,
+      "description": "One os or machine section: the keys of the file except os and machine.",
+      "examples": [
+        {
+          "mode": "pull_only"
+        }
+      ],
+      "properties": {
+        "$schema": {
+          "description": "The address of this file's JSON Schema, so editors check and complete it; Paperboat ignores it.",
+          "examples": [
+            "https://example.test/config-sync.schema.json"
+          ],
+          "type": "string"
+        },
+        "automatic_updates": {
+          "default": false,
+          "description": "Whether changes found in the repository are applied without asking.",
+          "examples": [
+            true
+          ],
+          "type": "boolean"
+        },
+        "mode": {
+          "$ref": "#/$defs/mode",
+          "default": "bidirectional",
+          "description": "Which way files move: pull_only, push_only or bidirectional.",
+          "examples": [
+            "pull_only"
+          ]
+        },
+        "on_conflict": {
+          "$ref": "#/$defs/onConflict",
+          "default": "ask",
+          "description": "What happens when a file differs on the machine and in the repository, also at the first sync: ask changes neither side until a person chooses, repository_wins writes the repository's version and keeps the machine's as a copy (pb config status says where); later changes still wait for approval unless automatic_updates is true.",
+          "examples": [
+            "repository_wins"
+          ]
+        },
+        "paths": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ruleConfig"
+          },
+          "description": "The files and directories that sync, keyed by their path inside the repository (relative, with / separators, no .. and no Windows reserved names, like editor/settings.json); two paths may not contain one another.",
+          "examples": [
+            {
+              "shell/zshrc": {
+                "kind": "file",
+                "local_path": "~/.zshrc"
+              }
+            }
+          ],
+          "propertyNames": {
+            "pattern": "^[^\\\\\\x00]+$"
+          },
+          "type": "object"
+        },
+        "pull": {
+          "$ref": "#/$defs/repositoryTarget",
+          "description": "The repository this machine pulls from.",
+          "examples": [
+            {
+              "repository": "dotfiles"
+            }
+          ]
+        },
+        "push": {
+          "$ref": "#/$defs/repositoryTarget",
+          "description": "The repository this machine pushes to; the pull repository when left out.",
+          "examples": [
+            {
+              "branch": "laptop",
+              "repository": "dotfiles"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Which files and directories config sync keeps in a Git repository, where they live on each machine and which way they move, in the shared .paperboat/config-sync.jsonc or a machine's own config-sync.jsonc (which wins), with // comments and trailing commas allowed (HuJSON) and an empty file valid.",
+  "examples": [
+    {
+      "mode": "pull_only",
+      "paths": {
+        "shell/zshrc": {
+          "local_path": "~/.zshrc",
+          "kind": "file"
+        },
+        "editor": {
+          "local_path": "~/.config/editor",
+          "kind": "directory",
+          "exclude": [
+            "**/*.tmp"
+          ]
+        }
+      }
+    }
+  ],
+  "properties": {
+    "$schema": {
+      "description": "The address of this file's JSON Schema, so editors check and complete it; Paperboat ignores it.",
+      "examples": [
+        "https://example.test/config-sync.schema.json"
+      ],
+      "type": "string"
+    },
+    "automatic_updates": {
+      "default": false,
+      "description": "Whether changes found in the repository are applied without asking.",
+      "examples": [
+        true
+      ],
+      "type": "boolean"
+    },
+    "machine": {
+      "additionalProperties": {
+        "$ref": "#/$defs/section"
+      },
+      "description": "Settings for one machine, keyed by its Paperboat name, overriding the os section; only in the repository's shared file, never in a machine's own file, and a section holds the same keys except os and machine.",
+      "examples": [
+        {
+          "laptop": {
+            "mode": "pull_only"
+          }
+        }
+      ],
+      "propertyNames": {
+        "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+      },
+      "type": "object"
+    },
+    "mode": {
+      "$ref": "#/$defs/mode",
+      "default": "bidirectional",
+      "description": "Which way files move: pull_only, push_only or bidirectional.",
+      "examples": [
+        "pull_only"
+      ]
+    },
+    "on_conflict": {
+      "$ref": "#/$defs/onConflict",
+      "default": "ask",
+      "description": "What happens when a file differs on the machine and in the repository, also at the first sync: ask changes neither side until a person chooses, repository_wins writes the repository's version and keeps the machine's as a copy (pb config status says where); later changes still wait for approval unless automatic_updates is true.",
+      "examples": [
+        "repository_wins"
+      ]
+    },
+    "os": {
+      "additionalProperties": {
+        "$ref": "#/$defs/section"
+      },
+      "description": "Settings for one operating system, keyed linux, darwin or windows, overriding the file's top-level settings on that system; a section holds the same keys except os and machine.",
+      "examples": [
+        {
+          "windows": {
+            "paths": {
+              "editor/settings.json": {
+                "local_path": "%APPDATA%/editor/settings.json"
+              }
+            }
+          }
+        }
+      ],
+      "propertyNames": {
+        "pattern": "^(linux|darwin|windows)$"
+      },
+      "type": "object"
+    },
+    "paths": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ruleConfig"
+      },
+      "description": "The files and directories that sync, keyed by their path inside the repository (relative, with / separators, no .. and no Windows reserved names, like editor/settings.json); two paths may not contain one another.",
+      "examples": [
+        {
+          "shell/zshrc": {
+            "kind": "file",
+            "local_path": "~/.zshrc"
+          }
+        }
+      ],
+      "propertyNames": {
+        "pattern": "^[^\\\\\\x00]+$"
+      },
+      "type": "object"
+    },
+    "pull": {
+      "$ref": "#/$defs/repositoryTarget",
+      "description": "The repository this machine pulls from.",
+      "examples": [
+        {
+          "repository": "dotfiles"
+        }
+      ]
+    },
+    "push": {
+      "$ref": "#/$defs/repositoryTarget",
+      "description": "The repository this machine pushes to; the pull repository when left out.",
+      "examples": [
+        {
+          "branch": "laptop",
+          "repository": "dotfiles"
+        }
+      ]
+    }
+  },
+  "title": "Paperboat config sync file",
+  "type": "object"
+}

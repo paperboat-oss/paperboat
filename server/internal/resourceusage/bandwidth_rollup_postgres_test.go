@@ -1,0 +1,110 @@
+package resourceusage
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/paperboat-oss/paperboat/server/internal/config"
+	"github.com/paperboat-oss/paperboat/server/internal/db"
+	"github.com/paperboat-oss/paperboat/server/internal/retention"
+	"github.com/paperboat-oss/paperboat/server/internal/workspace"
+)
+
+func TestOldBandwidthHistoryReadsTheSameWithoutItsReportsPostgres(t *testing.T) {
+	dsn := os.Getenv("PAPERBOAT_TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("isolated PostgreSQL required")
+	}
+	if err := db.ValidateIsolatedTestDSN(dsn, os.Getenv("PAPERBOAT_DATABASE_DSN")); err != nil {
+		t.Fatal(err)
+	}
+	store, err := db.Open(config.Database{Driver: "postgres", DSN: dsn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+	if err := db.Migrate(ctx, store); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	suffix := strings.ToLower(now.Format("150405.000000"))
+	suffix = strings.ReplaceAll(suffix, ".", "") + "_rollup"
+	user, workspaceID := "rollup_"+suffix, "personal:rollup_"+suffix
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := store.SQL().ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO users(id,workos_subject,primary_email,status) VALUES($1,$1,$1||'@usage.invalid','active')`, user)
+	t.Cleanup(func() {
+		_, _ = store.SQL().ExecContext(ctx, `DELETE FROM bandwidth_events WHERE workspace_hash=hashtextextended($1,0)`, workspaceID)
+		_, _ = store.SQL().ExecContext(ctx, `DELETE FROM users WHERE id=$1`, user)
+	})
+	// Two old hours (older than the exact window) and one recent hour.
+	old := now.Truncate(time.Hour).Add(-20 * 24 * time.Hour)
+	recent := now.Truncate(time.Hour).Add(-3 * time.Hour)
+	type row struct {
+		resource, mode, actor string
+		at                    time.Time
+		up, down              int64
+	}
+	rows := []row{
+		{"r1", "direct", "", old.Add(5 * time.Minute), 10, 1}, {"r1", "direct", "", old.Add(15 * time.Minute), 20, 2},
+		{"r1", "direct", "", old.Add(25 * time.Minute), 30, 3}, {"r1", "direct", "", old.Add(70 * time.Minute), 40, 4},
+		{"r2", "edge", "", old.Add(7 * time.Minute), 5, 50}, {"r2", "edge", "", old.Add(8 * time.Minute), 6, 60},
+		{"r2", "edge", user, old.Add(9 * time.Minute), 7, 70}, {"r1", "direct", "", recent.Add(5 * time.Minute), 100, 10},
+	}
+	for i, r := range rows {
+		var actor any
+		if r.actor != "" {
+			actor = r.actor
+		}
+		exec(`SELECT record_bandwidth($1,$2,'tunnel',$3,$3||'-'||$1,'','','',$4,'managed','','',$5,$6,$7,$8,$9)`, suffix+string(rune('a'+i)), workspaceID, r.resource, r.mode, r.up, r.down, r.at.Add(-30*time.Second), r.at, actor)
+	}
+	service := New(store)
+	read := func(start, end time.Time, actor string) string {
+		t.Helper()
+		got, err := service.Get(ctx, user, workspace.Scope{ID: "personal"}, Query{Start: start, End: end, ActorAccountID: actor})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(got)
+		return string(raw)
+	}
+	// The last two start or end inside an old hour: its row counts whole, where its last report ended.
+	windows := [][2]time.Time{{old, old.Add(2 * time.Hour)}, {old, old.Add(time.Hour)}, {old.Add(time.Hour), old.Add(2 * time.Hour)}, {old.Add(-time.Hour), now}, {old.Add(6 * time.Minute), old.Add(80 * time.Minute)}, {old.Add(10 * time.Minute), now}}
+	before := make([]string, len(windows))
+	for i, w := range windows {
+		before[i] = read(w[0], w[1], "")
+	}
+	memberBefore := read(old, old.Add(2*time.Hour), user)
+
+	cfg := config.Default().Retention
+	cfg.Batch = 3
+	for pass := 0; pass < 2; pass++ {
+		if _, err := retention.Run(ctx, store, cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var left int
+	if err := store.SQL().QueryRowContext(ctx, `SELECT count(*) FROM bandwidth_reports WHERE workspace_hash=hashtextextended($1,0)`, workspaceID).Scan(&left); err != nil {
+		t.Fatal(err)
+	}
+	if left != 1 {
+		t.Fatalf("%d reports left, want only the recent one", left)
+	}
+	for i, w := range windows {
+		if got := read(w[0], w[1], ""); got != before[i] {
+			t.Fatalf("window %d reads differently after retention:\nbefore %s\nafter  %s", i, before[i], got)
+		}
+	}
+	if got := read(old, old.Add(2*time.Hour), user); got != memberBefore {
+		t.Fatalf("member filter reads differently after retention:\nbefore %s\nafter  %s", memberBefore, got)
+	}
+}

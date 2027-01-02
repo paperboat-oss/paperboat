@@ -1,0 +1,37 @@
+---
+/** Careers: no open roles yet. List a role here when one opens. */
+import "../styles/front.css"
+import Page from "../layouts/Page.astro"
+import Top from "../components/front/Top.astro"
+import Words from "../components/front/Words.astro"
+import { breadcrumbSchema } from "../schema"
+import { company } from "../legal-data"
+import { sourceUrl } from "../site"
+---
+
+<Page
+  title="Careers at Paperboat"
+  description="Work on Paperboat, the open source way to reach every machine you own. There are no open roles right now."
+  schema={[breadcrumbSchema(Astro.site, [["Careers", "/careers/"]])]}
+>
+  <div class="front">
+    <Top title="Careers">
+      <p>We're a small team building Paperboat in the open. There are no open roles right now.</p>
+    </Top>
+
+    <Words id="roles-title" title="Keep in touch">
+      <p>
+        When we open a role, it is listed here. If you'd like us to keep you in mind, write to
+        <a href={`mailto:${company.contactEmail}`}>{company.contactEmail}</a> with a few lines about yourself and a link
+        to something you've built.
+      </p>
+    </Words>
+
+    <Words id="how-title" title="See how we work">
+      <p>
+        Paperboat is open source, so the code shows it best. Issues and pull requests are welcome on
+        <a href={sourceUrl} target="_blank" rel="noopener">GitHub</a>.
+      </p>
+    </Words>
+  </div>
+</Page>

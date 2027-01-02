@@ -1,0 +1,124 @@
+//go:build darwin || linux
+
+package hostruntimecmd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/paperboat-oss/paperboat/cli/internal/config"
+	"github.com/paperboat-oss/paperboat/cli/internal/localdaemon"
+)
+
+func bootstrapLocalDaemonInstaller(cfg *config.Config) func(context.Context) error {
+	return func(ctx context.Context) error {
+		return onceSystemInstalled(systemWorkerExecutable(), func() error {
+			executable, err := liveExecutable(os.Executable, systemWorkerExecutable())
+			if err != nil {
+				return err
+			}
+			return localdaemon.InstallSystemService(ctx, executable, cfg.Path(), cfg.ServerURL)
+		})
+	}
+}
+
+// onceSystemInstalled runs the daemon check only where a system pb exists, and lets a missing unit through. A computer `pb install` never ran on has
+// neither it nor a daemon unit: the runtime installation that follows writes both, as on Windows. Checking there
+// failed such a pairing before it began, on the account's own binary.
+func onceSystemInstalled(systemExecutable string, check func() error) error {
+	if _, err := os.Lstat(systemExecutable); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	// A re-pair (or a pair after pb reset) keeps the system pb but its purge removed the daemon unit and
+	// operator record: the runtime installation that follows rewrites both, and binding checks again.
+	if err := check(); err != nil && !errors.Is(err, localdaemon.ErrSystemServiceMissing) {
+		return err
+	}
+	return nil
+}
+
+// daemonBindWindow is how long pairing waits for the installed daemon: its service cutover and start,
+// then its first refresh, which on a slow control plane uses its whole budget.
+const daemonBindWindow = 30*time.Second + localdaemon.FirstRefreshBudget
+
+// awaitBoundDaemon waits until probe shows the replaced daemon serving expectedVersion. On timeout it
+// names what the last probe saw, so a failed pair says why and not only that time ran out.
+func awaitBoundDaemon(ctx context.Context, probe func(context.Context) (localdaemon.UpdateProbe, error), expectedVersion string) error {
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	var lastProbe localdaemon.UpdateProbe
+	var lastErr error
+	for {
+		state, err := probe(ctx)
+		if err == nil && boundDaemonServing(state, expectedVersion) {
+			return nil
+		}
+		if ctx.Err() == nil {
+			lastProbe, lastErr = state, err
+		}
+		select {
+		case <-ctx.Done():
+			if lastErr != nil {
+				return fmt.Errorf("the installed local daemon did not answer: %w: %w", lastErr, ctx.Err())
+			}
+			if !lastProbe.Running {
+				return fmt.Errorf("the installed local daemon service is not running: %w", ctx.Err())
+			}
+			return fmt.Errorf("the installed local daemon did not become ready at version %s (state %q, version %q): %w", expectedVersion, lastProbe.State, lastProbe.Version, ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+// boundDaemonServing reports that the installed daemon was replaced and runs the expected version for
+// this enrollment. A daemon still starting or degraded is bound: it retries by itself, and pairing
+// succeeds, says the service is degraded, and pb status and pb doctor say why. Not enrolled, the wrong
+// version or not running is not bound.
+func boundDaemonServing(probe localdaemon.UpdateProbe, expectedVersion string) bool {
+	if !probe.Running || probe.Version != expectedVersion {
+		return false
+	}
+	return probe.State == "ready" || probe.State == "starting" || probe.State == "degraded"
+}
+
+// daemonSettleWindow bounds how long pairing waits, after binding, for a daemon that is still starting
+// to publish its first state. Binding does not wait for that (a slow control plane would fail a working
+// pair), but without this wait the first command after `pb setup` or `pb pair` met a daemon that was
+// still starting (`pb doctor` right after setup would say degraded, healthy seconds later).
+const daemonSettleWindow = 60 * time.Second
+
+// pairedMessage is what pairing prints once the daemon is bound: ready when it settled within
+// daemonSettleWindow, otherwise that it is still starting and where to watch it.
+func pairedMessage(ctx context.Context, probe func(context.Context) (localdaemon.UpdateProbe, error)) string {
+	settleCtx, cancel := context.WithTimeout(ctx, daemonSettleWindow)
+	defer cancel()
+	if settled, ok := awaitBoundDaemonSettled(settleCtx, probe); ok {
+		if settled.State == "degraded" && len(settled.HealthTitles) > 0 {
+			return "Paperboat is paired, but its local service is degraded: " + strings.Join(settled.HealthTitles, "; ") + ". Paperboat retries it by itself; run `pb doctor` to follow it."
+		}
+		return pairedReadyMessage
+	}
+	return "Paperboat is paired; its local service is still starting. Run `pb status` to see when it is ready."
+}
+
+// awaitBoundDaemonSettled reports whether the bound daemon left "starting" (ready, or degraded with its
+// own reason, which pb status and pb doctor show) before ctx ends, and what it settled on.
+func awaitBoundDaemonSettled(ctx context.Context, probe func(context.Context) (localdaemon.UpdateProbe, error)) (localdaemon.UpdateProbe, bool) {
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		state, err := probe(ctx)
+		if err == nil && state.Running && state.State != "" && state.State != "starting" {
+			return state, true
+		}
+		select {
+		case <-ctx.Done():
+			return localdaemon.UpdateProbe{}, false
+		case <-ticker.C:
+		}
+	}
+}

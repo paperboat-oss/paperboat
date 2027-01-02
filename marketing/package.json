@@ -1,0 +1,39 @@
+{
+  "name": "paperboat-marketing",
+  "private": true,
+  "description": "The Paperboat marketing site and docs.",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "bun@1.4.5",
+  "scripts": {
+    "dev": "astro dev",
+    "prebuild": "bun ../packages/ui/tools/notices.mjs",
+    "build": "astro build",
+    "preview": "astro preview",
+    "check": "astro check",
+    "check:status": "node test/status.mjs",
+    "check:site": "node test/site-check.mjs",
+    "brand": "bun tools/brand-assets.mjs",
+    "check:brand": "bun tools/brand-assets.mjs --check",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "dependencies": {
+    "@fontsource-variable/figtree": "^5.3.1",
+    "@fontsource-variable/geist": "^5.3.1",
+    "@fontsource-variable/jetbrains-mono": "^5.3.1",
+    "astro": "^7.5.2",
+    "vite": "^8.4.4"
+  },
+  "devDependencies": {
+    "@astrojs/check": "^0.9.12",
+    "@fontsource/figtree": "^5.3.1",
+    "@fontsource/geist": "^5.3.1",
+    "@phosphor-icons/core": "^2.1.1",
+    "@resvg/resvg-js": "^2.6.2",
+    "prettier": "3.10.3",
+    "prettier-plugin-astro": "1.1.2",
+    "satori": "^0.67.1",
+    "typescript": "^5.9.3"
+  }
+}

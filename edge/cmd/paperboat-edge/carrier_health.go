@@ -1,0 +1,42 @@
+package main
+
+import (
+	"context"
+	"sync/atomic"
+	"time"
+
+	edgeruntime "github.com/paperboat-oss/paperboat/edge/internal/runtime"
+)
+
+type trackedCarrierComponent struct {
+	edgeruntime.Component
+	running atomic.Bool
+}
+
+func (c *trackedCarrierComponent) Start(ctx context.Context) error {
+	if err := c.Component.Start(ctx); err != nil {
+		return err
+	}
+	c.running.Store(true)
+	return nil
+}
+func (c *trackedCarrierComponent) Shutdown(ctx context.Context) error {
+	c.running.Store(false)
+	return c.Component.Shutdown(ctx)
+}
+
+// Drain passes the stop's first step to a carrier that drains (edgeruntime.CarrierAssembly).
+func (c *trackedCarrierComponent) Drain(ctx context.Context, deadline time.Time) {
+	if carrier, ok := c.Component.(interface {
+		Drain(context.Context, time.Time)
+	}); ok {
+		carrier.Drain(ctx, deadline)
+	}
+}
+
+func (c *trackedCarrierComponent) Done() <-chan error {
+	if source, ok := c.Component.(interface{ Done() <-chan error }); ok {
+		return source.Done()
+	}
+	return nil
+}

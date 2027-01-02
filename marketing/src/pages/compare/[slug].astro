@@ -1,0 +1,203 @@
+---
+/** One comparison: what each is for, who should pick which, the rows that matter, what each does better, prices, how to move. */
+import "../../styles/front.css"
+import Page from "../../layouts/Page.astro"
+import CompareTable from "../../components/CompareTable.astro"
+import NightEnd from "../../components/NightEnd.astro"
+import Ask from "../../components/front/Ask.astro"
+import Cells from "../../components/front/Cells.astro"
+import Facts from "../../components/front/Facts.astro"
+import Part from "../../components/front/Part.astro"
+import { checked, paperboat, products } from "../../compare-data"
+import { breadcrumbSchema, faqSchema } from "../../schema"
+import { consoleUrl } from "../../site"
+
+export function getStaticPaths() {
+  return products.map((product) => ({ params: { slug: product.slug }, props: { product } }))
+}
+const { product } = Astro.props
+const title = `Paperboat vs ${product.label}`
+const others = products.filter((item) => item.slug !== product.slug)
+const host = (url: string) => new URL(url).hostname.replace(/^www\./, "")
+/** What another product does, with the page of theirs that says so. */
+const sourced = ({ text, source }: { text: string; source?: string }) =>
+  source
+    ? `${text} <a class="source" href="${source}" target="_blank" rel="noopener" aria-label="Source: ${host(source)}">Source</a>`
+    : text
+const glance = product.glance.map((row) => [row.label, sourced(row.them), row.us])
+const schema = [
+  breadcrumbSchema(Astro.site, [
+    ["Compare", "/compare/"],
+    [product.label, `/compare/${product.slug}/`],
+  ]),
+  faqSchema(product.faq),
+]
+---
+
+<Page title={`${title}: differences and pricing`} description={product.description} schema={schema}>
+  <div class="front">
+    <section class="top">
+      <div class="sheet">
+        <div class="page-head">
+          <div>
+            <h1>{title}</h1>
+            <p class="lead">{product.verdict}</p>
+          </div>
+          <div class="page-actions">
+            <a class="button button-primary" href={consoleUrl}>Get started for free</a>
+          </div>
+        </div>
+        <div class="cells two">
+          {[[product.label, product.pickThem] as const, ["Paperboat", product.pickUs] as const].map(
+            ([name, lines]) => <div>
+              <h2>Pick {name} if</h2>
+              <ul>
+                {lines.map((line) => <li>{line}</li>)}
+              </ul>
+            </div>,
+          )}
+        </div>
+      </div>
+    </section>
+
+    <Part id="glance-title" title="What differs">
+      <Facts heads={["", product.label, "Paperboat"]} rows={glance} label={title} />
+    </Part>
+
+    <Part id="gains-title" title="What you gain" dark>
+      <Cells items={product.gains.map((point) => [point.title, point.body] as const)} />
+    </Part>
+
+    <Part id="wins-title" title={`Where ${product.label} is stronger`}>
+      <Cells
+        items={product.theyWin.map(
+          (point) => [point.title, sourced({ text: point.body, source: point.source })] as const,
+        )}
+      />
+      {product.together && <div class="cells">
+        <div>
+          <h3>Using both</h3>
+          <p class="together">{product.together}</p>
+        </div>
+      </div>}
+    </Part>
+
+    <Part id="pricing-title" title="What it costs">
+      <div class="cells two">
+        {[
+          [product.label, product.pricing.lines, product.pricing.source, host(product.pricing.source)] as const,
+          ["Paperboat", paperboat.pricing, "/pricing/", "Our plans"] as const,
+        ].map(([name, lines, href, link]) => <div>
+          <h3>{name}</h3>
+          <ul>
+            {lines.map((line) => <li>{line}</li>)}
+          </ul>
+          <a class="more" href={href} {...(href.startsWith("/") ? {} : { target: "_blank", rel: "noopener" })}
+            >{link}</a
+          >
+        </div>)}
+      </div>
+    </Part>
+
+    <Part id="moving-title" title="Moving over">
+      <ol class="steps">
+        {product.switching.map((step) => <li>
+          <p>{step.text}</p>
+          {step.code?.split("\n").map((line) => <code>{line}</code>)}
+        </li>)}
+      </ol>
+    </Part>
+
+    <Ask items={product.faq} />
+
+    <Part
+      id="table-title"
+      title="Everything, side by side"
+      lead={`Every answer about ${product.label} links to its source, checked in ${checked}.`}
+    >
+      <div class="table"><CompareTable products={[product]} picked={[product.slug]} /></div>
+    </Part>
+
+    <Part id="others-title" title="Other comparisons">
+      <Cells
+        items={others.map((item) => [`Paperboat vs ${item.label}`, item.tagline, `/compare/${item.slug}/`] as const)}
+      />
+    </Part>
+  </div>
+  <NightEnd />
+</Page>
+
+<style>
+  .cells h2 {
+    font-size: var(--text-card);
+    letter-spacing: -0.01em;
+  }
+
+  .cells li {
+    padding-block: 11px;
+    border-top: 1px solid var(--line);
+    line-height: 1.5;
+    text-wrap: pretty;
+  }
+
+  .cells ul {
+    margin-top: 16px;
+  }
+
+  .together {
+    max-width: 60em;
+  }
+
+  .more {
+    display: inline-block;
+    margin-top: 12px;
+    color: var(--ink);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+
+  .steps {
+    counter-reset: step;
+    border-top: 1px solid var(--line);
+  }
+
+  .steps li {
+    counter-increment: step;
+    display: grid;
+    grid-template-columns: 2.5em minmax(0, 1fr);
+    gap: 10px 0;
+    padding: 17px var(--pad);
+    line-height: 1.55;
+  }
+
+  .steps li + li {
+    border-top: 1px solid var(--line);
+  }
+
+  .steps li::before {
+    content: counter(step);
+    color: var(--cobalt);
+  }
+
+  .steps p {
+    max-width: 60em;
+  }
+
+  .steps code {
+    grid-column: 2;
+    justify-self: start;
+    max-width: 100%;
+    overflow-x: auto;
+    padding: 8px 14px;
+    border-radius: 8px;
+    background: var(--surface);
+    font-family: var(--font-mono);
+    font-size: var(--text-code);
+    color: var(--ink);
+  }
+
+  .table {
+    padding: 0 var(--pad) clamp(40px, 5vw, 72px);
+    border-top: 1px solid var(--line);
+  }
+</style>

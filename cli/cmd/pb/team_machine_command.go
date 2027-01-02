@@ -1,0 +1,238 @@
+package main
+
+import (
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/paperboat-oss/paperboat/cli/internal/api"
+	"github.com/spf13/cobra"
+)
+
+func teamMachineCommand() *cobra.Command {
+	c := &cobra.Command{
+		Use:   "machine",
+		Short: "Share machines and manage exact team access",
+		Long:  "Share a personal enrollment, or explicitly transfer it to a team and back. Each teammate uses their own PB account and starts separate terminal sessions. All remote work runs as the enrolled OS user, so it shares that user's OS file and process permissions. Tunnel management covers existing private/team tunnels; create tunnels locally on the target machine. Machine grants do not grant ENV administration, public publication, resharing, or attachment to another person's terminal.",
+		Args: func(_ *cobra.Command, args []string) error {
+			if len(args) != 0 {
+				return localArgumentError("unknown team machine action; run `pb team machine --help` to list supported actions")
+			}
+			return nil
+		},
+		RunE: func(command *cobra.Command, _ []string) error { return command.Help() },
+	}
+	for _, action := range []string{"share", "unshare", "transfer-to-team", "transfer-to-personal", "remove"} {
+		c.AddCommand(teamMachineActionCommand(action))
+	}
+	for _, action := range []string{"approve", "decline"} {
+		c.AddCommand(teamMachineDecisionCommand(action))
+	}
+	c.AddCommand(teamMachineRequestsCommand(), teamMachineGrantCommand())
+	return c
+}
+
+// confirmTeamMachine asks before a change of ownership; removal cannot be undone, so it asks for the machine's name.
+func confirmTeamMachine(c *cobra.Command, action, team, machine string) error {
+	switch action {
+	case "transfer-to-team":
+		return confirmMutation(c, "", "Make "+team+" the owner of machine "+machine+"?")
+	case "transfer-to-personal":
+		return confirmMutation(c, "", "Return machine "+machine+" from "+team+" to the account that enrolled it?")
+	}
+	return confirmPermanent(c, "Remove machine "+machine+" from "+team+"? Its enrollment is revoked.", func() (string, error) {
+		client, err := backendForCommand(c)
+		if err != nil {
+			return "", err
+		}
+		bindings, err := client.ListTeamMachines(c.Context(), team)
+		for _, binding := range bindings {
+			if binding.MachineID == machine {
+				return firstNonEmpty(binding.Alias, machine), err
+			}
+		}
+		return machine, err
+	})
+}
+
+func teamMachineActionCommand(action string) *cobra.Command {
+	descriptions := map[string]string{"share": "Share your personal machine with a team (grants are separate)", "unshare": "Withdraw the team's grants while retaining personal ownership", "transfer-to-team": "Transfer your machine's enrollment to team ownership", "transfer-to-personal": "Return a team-owned machine to the personal account that enrolled it", "remove": "Revoke a team-owned machine's enrollment"}
+	c := &cobra.Command{Use: action + " <team> <machine-id>", Short: descriptions[action], Args: commandArgs(cobra.ExactArgs(2)), RunE: func(c *cobra.Command, args []string) error {
+		if !validTeamCLIIdentifier(args[0]) || !validTeamCLIIdentifier(args[1]) {
+			return localArgumentError("team and machine must be valid identifiers")
+		}
+		confirmation := ""
+		if hasConfirmation(action) {
+			if err := confirmTeamMachine(c, action, args[0], args[1]); err != nil {
+				return err
+			}
+			confirmation = args[1]
+		}
+		client, err := backendForCommand(c)
+		if err != nil {
+			return err
+		}
+		generation, err := currentTeamGeneration(c, client, args[0])
+		if err != nil {
+			return err
+		}
+		out, err := client.MutateTeamMachine(c.Context(), args[0], api.TeamMachineRequest{OperationID: newIdempotencyKey(), ExpectedGeneration: generation, MachineID: args[1], Action: strings.ReplaceAll(action, "-", "_"), Confirmation: confirmation})
+		if err != nil {
+			return err
+		}
+		j, _ := c.Flags().GetBool("json")
+		if err := writeTeamOutput(c, j, out); err != nil {
+			return err
+		}
+		if action == "remove" && !j {
+			_, err := fmt.Fprintln(c.OutOrStdout(), "If this machine was lost or compromised, rotate your ENV keys with `pb env rotate`.")
+			return err
+		}
+		return nil
+	}}
+	teamGenerationFlag(c)
+	c.Flags().Bool("json", false, "print canonical JSON")
+	if hasConfirmation(action) {
+		addYesFlag(c)
+	}
+	return c
+}
+
+// hasConfirmation: the actions that change who owns or keeps a machine need its exact id.
+func hasConfirmation(action string) bool {
+	return action == "transfer-to-team" || action == "transfer-to-personal" || action == "remove"
+}
+func teamMachineGrantCommand() *cobra.Command {
+	c := &cobra.Command{Use: "grant <team> <machine-id>", Short: "Set all-member or selected-member machine capabilities", Long: "Set the complete capability list for one all-member or selected-member grant. Effective access is the union of both grants. Use --active=false to revoke this grant. Team roles alone do not grant machine use.", Args: commandArgs(cobra.ExactArgs(2)), RunE: func(c *cobra.Command, args []string) error {
+		all, _ := c.Flags().GetBool("all-members")
+		member, _ := c.Flags().GetString("member")
+		caps, _ := c.Flags().GetStringSlice("capability")
+		active, _ := c.Flags().GetBool("active")
+		if !validTeamCLIIdentifier(args[0]) || !validTeamCLIIdentifier(args[1]) {
+			return localArgumentError("team and machine must be valid identifiers")
+		}
+		if all == (member != "") {
+			return localArgumentError("choose exactly one of --all-members or --member ACCOUNT")
+		}
+		if member != "" && !validTeamAccount(member) {
+			return localArgumentError("name the member by email address or account ID")
+		}
+		if err := validateMachineGrantCapabilities(caps); err != nil {
+			return err
+		}
+		audience := "selected_member"
+		if all {
+			audience = "all_members"
+		}
+		client, err := backendForCommand(c)
+		if err != nil {
+			return err
+		}
+		generation, err := currentTeamGeneration(c, client, args[0])
+		if err != nil {
+			return err
+		}
+		if member, err = teamAccountID(c.Context(), client, args[0], member); err != nil {
+			return err
+		}
+		out, err := client.GrantTeamMachine(c.Context(), args[0], api.TeamMachineGrantRequest{OperationID: newIdempotencyKey(), ExpectedGeneration: generation, MachineID: args[1], Audience: audience, AccountID: member, Capabilities: caps, Active: active})
+		if err != nil {
+			return policyRefusal(c, err)
+		}
+		j, _ := c.Flags().GetBool("json")
+		return writeTeamOutput(c, j, out)
+	}}
+	teamGenerationFlag(c)
+	c.Flags().Bool("all-members", false, "grant every current and future accepted team member")
+	c.Flags().String("member", "", "grant only this member (email address or account ID)")
+	c.Flags().StringSlice("capability", nil, "exact capabilities: "+strings.Join(teamMachineCapabilities, ","))
+	c.Flags().Bool("active", true, "set false to revoke this grant")
+	c.Flags().Bool("json", false, "print canonical JSON")
+	return c
+}
+
+// teamMachineCapabilities are the capabilities an owner can grant on a shared machine. The server
+// accepts exactly this set (teams.MachineCapabilities); a test in the server module keeps them equal.
+var teamMachineCapabilities = []string{"terminal", "exec", "managed_ssh", "files", "tunnel_manage", "private_access"}
+
+func validateMachineGrantCapabilities(caps []string) error {
+	if len(caps) < 1 || len(caps) > len(teamMachineCapabilities) {
+		return localArgumentError("provide one to " + strconv.Itoa(len(teamMachineCapabilities)) + " exact --capability values")
+	}
+	seen := map[string]bool{}
+	for _, capability := range caps {
+		if !slices.Contains(teamMachineCapabilities, capability) {
+			return localArgumentError("capability must be one of " + strings.Join(teamMachineCapabilities, ", "))
+		}
+		if seen[capability] {
+			return localArgumentError("capabilities must not contain duplicates")
+		}
+		seen[capability] = true
+	}
+	return nil
+}
+
+// teamMachineDecisionCommand lets an owner or admin accept or decline a machine a member asked to add.
+func teamMachineDecisionCommand(action string) *cobra.Command {
+	short := map[string]string{"approve": "Accept a machine a member asked to add to the team", "decline": "Decline a machine a member asked to add to the team"}[action]
+	c := &cobra.Command{Use: action + " <team> <machine-id>", Short: short, Args: commandArgs(cobra.ExactArgs(2)), RunE: func(c *cobra.Command, args []string) error {
+		if !validTeamCLIIdentifier(args[0]) || !validTeamCLIIdentifier(args[1]) {
+			return localArgumentError("team and machine must be valid identifiers")
+		}
+		client, err := backendForCommand(c)
+		if err != nil {
+			return err
+		}
+		generation, err := currentTeamGeneration(c, client, args[0])
+		if err != nil {
+			return err
+		}
+		out, err := client.MutateTeamMachine(c.Context(), args[0], api.TeamMachineRequest{OperationID: newIdempotencyKey(), ExpectedGeneration: generation, MachineID: args[1], Action: action})
+		if err != nil {
+			return err
+		}
+		j, _ := c.Flags().GetBool("json")
+		if j {
+			return writeTeamOutput(c, j, out)
+		}
+		verb := map[string]string{"approve": "Accepted", "decline": "Declined"}[action]
+		_, err = fmt.Fprintf(c.OutOrStdout(), "%s machine %s for team %s.\n", verb, args[1], args[0])
+		return err
+	}}
+	teamGenerationFlag(c)
+	c.Flags().Bool("json", false, "print canonical JSON")
+	return c
+}
+
+// teamMachineRequestsCommand lists machines waiting for the team's owners and admins.
+func teamMachineRequestsCommand() *cobra.Command {
+	c := &cobra.Command{Use: "requests <team>", Short: "List machines waiting for a team owner or admin", Args: commandArgs(cobra.ExactArgs(1)), RunE: func(c *cobra.Command, args []string) error {
+		if !validTeamCLIIdentifier(args[0]) {
+			return localArgumentError("team must be a valid identifier")
+		}
+		client, err := backendForCommand(c)
+		if err != nil {
+			return err
+		}
+		team, err := client.GetTeam(c.Context(), args[0])
+		if err != nil {
+			return err
+		}
+		if j, _ := c.Flags().GetBool("json"); j {
+			return writeCLIJSON(c.OutOrStdout(), team.MachineRequests)
+		}
+		if len(team.MachineRequests) == 0 {
+			_, err = fmt.Fprintln(c.OutOrStdout(), "No machines are waiting.")
+			return err
+		}
+		for _, request := range team.MachineRequests {
+			if _, err = fmt.Fprintf(c.OutOrStdout(), "%s\t%s\t%s\tfrom %s\n", request.MachineID, request.Alias, request.State, request.RequestedBy); err != nil {
+				return err
+			}
+		}
+		return nil
+	}}
+	c.Flags().Bool("json", false, "print JSON")
+	return c
+}

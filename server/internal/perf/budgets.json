@@ -1,0 +1,323 @@
+{
+ "read_p50_ms": 50,
+ "iterations": 15,
+ "endpoints": [
+  {
+   "actor": "user_perf_0001",
+   "path": "/v1/me",
+   "max_queries": 6
+  },
+  {
+   "actor": "user_perf_0002",
+   "path": "/v1/workspaces",
+   "max_queries": 8
+  },
+  {
+   "actor": "user_perf_0001",
+   "path": "/v1/machines",
+   "max_queries": 14,
+   "reason": "the page's ids and rows are read in one repeatable-read snapshot (a machine removed between the two reads failed the list, 8fcb11a87): BEGIN, SET LOCAL and COMMIT"
+  },
+  {
+   "actor": "user_perf_0002",
+   "path": "/v1/machines",
+   "max_queries": 14,
+   "reason": "the page's ids and rows are read in one repeatable-read snapshot (a machine removed between the two reads failed the list, 8fcb11a87): BEGIN, SET LOCAL and COMMIT"
+  },
+  {
+   "actor": "user_perf_0003",
+   "path": "/v1/machines",
+   "max_queries": 14,
+   "reason": "the page's ids and rows are read in one repeatable-read snapshot (a machine removed between the two reads failed the list, 8fcb11a87): BEGIN, SET LOCAL and COMMIT"
+  },
+  {
+   "actor": "user_perf_0002",
+   "path": "/v1/machines?limit=200",
+   "max_queries": 14,
+   "p50_ms": 310,
+   "reason": "200 machines with their access description; per-machine permission functions (pagination step); the page's ids and rows are read in one repeatable-read snapshot (a machine removed between the two reads failed the list, 8fcb11a87): BEGIN, SET LOCAL and COMMIT"
+  },
+  {
+   "actor": "user_perf_0001",
+   "path": "/v1/machines?workspace=perf-team-001",
+   "max_queries": 20,
+   "p50_ms": 1300,
+   "reason": "50 team machines with policy-backed access (the seed grants through workspace policy rules since 3581da80; before, members had no access and the budget measured nothing); per-machine access functions, set-based access next"
+  },
+  {
+   "actor": "user_perf_0003",
+   "path": "/v1/machines?workspace=perf-team-001",
+   "max_queries": 20,
+   "p50_ms": 1400,
+   "reason": "50 team machines with policy-backed access (the seed grants through workspace policy rules since 3581da80; before, members had no access and the budget measured nothing); per-machine access functions, set-based access next"
+  },
+  {
+   "actor": "user_perf_0001",
+   "path": "/v1/machines?workspace=perf-team-001&limit=200",
+   "max_queries": 20,
+   "p50_ms": 3660,
+   "reason": "200 team machines: per-machine access description; set-based team access (next)"
+  },
+  {
+   "actor": "user_perf_0003",
+   "path": "/v1/machines?workspace=perf-team-001&limit=200",
+   "max_queries": 20,
+   "p50_ms": 3660,
+   "reason": "same as the team owner's 200-row team list (the seed's grants are policy rules, so the member's access is evaluated per machine)"
+  },
+  {
+   "actor": "user_perf_0001",
+   "path": "/v1/machines/overview",
+   "max_queries": 8
+  },
+  {
+   "actor": "user_perf_0001",
+   "path": "/v1/machines/update-summary",
+   "max_queries": 8
+  },
+  {
+   "actor": "user_perf_0002",
+   "path": "/v1/machines/{solo_machine}",
+   "max_queries": 12
+  },
+  {
+   "actor": "user_perf_0001",
+   "path": "/v1/machines/{team_machine}?workspace=perf-team-001",
+   "max_queries": 12,
+   "p50_ms": 60,
+   "reason": "measured 22 ms p50 on the loaded gate host"
+  },
+  {
+   "actor": "user_perf_0003",
+   "path": "/v1/machines/{team_machine}?workspace=perf-team-001",
+   "max_queries": 12
+  },
+  {
+   "actor": "user_perf_0002",
+   "path": "/v1/machines/{solo_machine}/terminal-sessions",
+   "max_queries": 26,
+   "p50_ms": 280,
+   "reason": "one query for the page's records and one page context for its live detail, not per row: measured 21"
+  },
+  {
+   "actor": "user_perf_0001",
+   "path": "/v1/machines/{team_machine}/terminal-sessions?workspace=perf-team-001",
+   "max_queries": 16,
+   "p50_ms": 70,
+   "reason": "measured 26 ms p50 on the loaded gate host"
+  },
+  {
+   "actor": "user_perf_0001",
+   "path": "/v1/terminal-sessions",
+   "max_queries": 12,
+   "p50_ms": 60,
+   "reason": "measured 22 ms p50 on the loaded gate host"
+  },
+  {
+   "actor": "user_perf_0002",
+   "path": "/v1/terminal-sessions",
+   "max_queries": 16,
+   "p50_ms": 280,
+   "reason": "the grants of the page are read once, not per row: measured 12"
+  },
+  {
+   "actor": "user_perf_0003",
+   "path": "/v1/terminal-sessions",
+   "max_queries": 16,
+   "p50_ms": 150,
+   "reason": "the grants of the page are read once, not per row: measured 12"
+  },
+  {
+   "actor": "user_perf_0001",
+   "path": "/v1/terminal-sessions?workspace=perf-team-001",
+   "max_queries": 20,
+   "p50_ms": 250,
+   "reason": "the grants of the page are read once, not per row: measured 16"
+  },
+  {
+   "actor": "user_perf_0003",
+   "path": "/v1/terminal-sessions?workspace=perf-team-001",
+   "max_queries": 22,
+   "p50_ms": 280,
+   "reason": "the grants of the page are read once, not per row: measured 18"
+  },
+  {
+   "actor": "user_perf_0001",
+   "path": "/v1/tunnels?lifetime=temporary",
+   "max_queries": 4
+  },
+  {
+   "actor": "user_perf_0002",
+   "path": "/v1/tunnels?lifetime=temporary",
+   "max_queries": 10,
+   "p50_ms": 600,
+   "reason": "routes and domains read once per page, not per tunnel: measured 6"
+  },
+  {
+   "actor": "user_perf_0003",
+   "path": "/v1/tunnels?lifetime=temporary",
+   "max_queries": 10,
+   "p50_ms": 100,
+   "reason": "routes and domains read once per page, not per tunnel: measured 6"
+  },
+  {
+   "actor": "user_perf_0003",
+   "path": "/v1/tunnels?lifetime=temporary&workspace=perf-team-001",
+   "max_queries": 10
+  },
+  {
+   "actor": "user_perf_0002",
+   "path": "/v1/tunnels/{solo_temporary}",
+   "max_queries": 8
+  },
+  {
+   "actor": "user_perf_0002",
+   "path": "/v1/tunnels",
+   "max_queries": 8,
+   "p50_ms": 150,
+   "reason": "tunnel health refresh before listing"
+  },
+  {
+   "actor": "user_perf_0003",
+   "path": "/v1/tunnels",
+   "max_queries": 8
+  },
+  {
+   "actor": "user_perf_0003",
+   "path": "/v1/tunnels?workspace=perf-team-001",
+   "max_queries": 10
+  },
+  {
+   "actor": "user_perf_0002",
+   "path": "/v1/tunnels/{solo_tunnel}",
+   "max_queries": 8
+  },
+  {
+   "actor": "user_perf_0002",
+   "path": "/v1/tunnels/{solo_tunnel}/routes",
+   "max_queries": 5
+  },
+  {
+   "actor": "user_perf_0001",
+   "path": "/v1/teams",
+   "max_queries": 16,
+   "p50_ms": 4220,
+   "reason": "team view embeds every member, machine and grant (6.4 MB); paginated team endpoints planned with "
+  },
+  {
+   "actor": "user_perf_0003",
+   "path": "/v1/teams",
+   "max_queries": 24,
+   "p50_ms": 3450,
+   "reason": "same 6.4 MB team view"
+  },
+  {
+   "actor": "user_perf_0001",
+   "path": "/v1/teams/perf-team-001",
+   "max_queries": 16,
+   "p50_ms": 2780,
+   "reason": "same 6.4 MB team view"
+  },
+  {
+   "actor": "user_perf_0001",
+   "path": "/v1/activity",
+   "max_queries": 9
+  },
+  {
+   "actor": "user_perf_0001",
+   "path": "/v1/activity?workspace=perf-team-001",
+   "max_queries": 11
+  },
+  {
+   "actor": "user_perf_0001",
+   "path": "/v1/usage?start=2026-09-22T00:00:00Z&end=2026-10-22T00:00:00Z",
+   "max_queries": 13
+  },
+  {
+   "actor": "user_perf_0003",
+   "path": "/v1/usage?workspace=perf-team-001&start=2026-09-22T00:00:00Z&end=2026-10-22T00:00:00Z",
+   "max_queries": 14
+  },
+  {
+   "actor": "user_perf_0002",
+   "path": "/v1/billing/workspaces/personal",
+   "max_queries": 14
+  },
+  {
+   "actor": "user_perf_0003",
+   "path": "/v1/billing/workspaces/teams/perf-team-001",
+   "max_queries": 15,
+   "reason": "measured 15: billing, plan overview, usage, top-ups and add-ons are one statement each, none per row"
+  },
+  {
+   "actor": "user_perf_0002",
+   "path": "/v1/team-inbox/requests",
+   "max_queries": 8
+  },
+  {
+   "actor": "user_perf_0003",
+   "path": "/v1/team-inbox/requests",
+   "max_queries": 8
+  },
+  {
+   "actor": "user_perf_0002",
+   "path": "/v1/team-invitations",
+   "max_queries": 5
+  },
+  {
+   "actor": "user_perf_0001",
+   "path": "/v1/teams/perf-team-001/invitations",
+   "max_queries": 5
+  },
+  {
+   "actor": "user_perf_0003",
+   "path": "/v1/favorites",
+   "max_queries": 10
+  },
+  {
+   "actor": "user_perf_0002",
+   "path": "/v1/auth/cli-client-sessions",
+   "max_queries": 5
+  },
+  {
+   "actor": "user_perf_0001",
+   "path": "/v1/environment/scopes",
+   "max_queries": 10
+  },
+  {
+   "actor": "user_perf_0002",
+   "path": "/v1/config-sync/status",
+   "max_queries": 15,
+   "p50_ms": 60,
+   "reason": "measured 22 ms p50 on the loaded gate host"
+  },
+  {
+   "actor": "user_perf_0003",
+   "path": "/v1/machine-services",
+   "max_queries": 6
+  },
+  {
+   "actor": "user_perf_0003",
+   "path": "/v1/machine-services?workspace=perf-team-001",
+   "max_queries": 12
+  },
+  {
+   "actor": "user_perf_0002",
+   "path": "/v1/config-repositories",
+   "max_queries": 5
+  },
+  {
+   "actor": "user_perf_0050",
+   "path": "/v1/machines",
+   "max_queries": 14,
+   "reason": "the page's ids and rows are read in one repeatable-read snapshot (a machine removed between the two reads failed the list, 8fcb11a87): BEGIN, SET LOCAL and COMMIT"
+  },
+  {
+   "actor": "user_perf_0050",
+   "path": "/v1/machines?workspace=perf-team-001",
+   "max_queries": 20,
+   "p50_ms": 2600,
+   "reason": "ordinary member who may use half of a 1000-machine team, in the team workspace: 501 machines, per-machine access functions (10.7 s before 3cdce5f8 and 148); set-based access next"
+  }
+ ]
+}
