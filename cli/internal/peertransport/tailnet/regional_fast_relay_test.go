@@ -27,6 +27,8 @@ type answeringRegionalEngine struct {
 	peer      *regionalControl
 	peerKey   key.NodePublic
 	clientKey key.NodePublic
+	routes    []tailcfg.DERPRegionID // what the peer's route was set to
+	unproven  bool
 }
 
 func (e *answeringRegionalEngine) answering(id tailcfg.DERPRegionID) (RegionalNode, time.Duration, bool) {
@@ -98,8 +100,17 @@ func (e *answeringRegionalEngine) SendRelayControl(_ key.NodePublic, id tailcfg.
 	return nil
 }
 
-func (e *answeringRegionalEngine) SetPeerRelayRegion(key.NodePublic, tailcfg.DERPRegionID) error {
+func (e *answeringRegionalEngine) SetPeerRelayRegion(_ key.NodePublic, id tailcfg.DERPRegionID) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.routes, e.unproven = append(e.routes, id), false
 	return nil
+}
+
+func (e *answeringRegionalEngine) PeerRelayUnproven(key.NodePublic) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.unproven
 }
 
 // startAnsweringRecovery runs the recovery loop of a machine paired with one peer over the relays ids, each in its own region.
@@ -244,5 +255,37 @@ func TestABrokenRelayConnectionMovesThePairAtOnce(t *testing.T) {
 				t.Fatalf("moved off a live relay: %+v", got)
 			}
 		})
+	})
+}
+
+// A provisional route can be set after the sweep that found the selected relay again. The next sweep sets the route back, once, also
+// when the relay went away again in between; a route nobody touched is never set again.
+func TestAnUnprovenRouteIsSetBackToTheSelectedRelayOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, e := startAnsweringRecovery(t, []string{"relay_other", "relay_used"}, map[string]time.Duration{"relay_used": 10 * time.Millisecond})
+		routes := func(within time.Duration) []tailcfg.DERPRegionID {
+			time.Sleep(within)
+			synctest.Wait()
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			set := e.routes
+			e.routes = nil
+			return set
+		}
+		routes(20 * time.Second)
+		if got := routes(time.Minute); len(got) != 0 {
+			t.Fatalf("a healthy route was set again: %v", got)
+		}
+		e.set("relay_used", false)
+		e.mu.Lock()
+		e.unproven = true
+		e.mu.Unlock()
+		if got := routes(time.Minute); len(got) != 0 {
+			t.Fatalf("a route was set to a relay that does not answer: %v", got)
+		}
+		e.set("relay_used", true)
+		if got := routes(time.Minute); len(got) != 1 || got[0] != regionalID("relay_used") {
+			t.Fatalf("routes set after a provisional one: %v, want relay_used once", got)
+		}
 	})
 }

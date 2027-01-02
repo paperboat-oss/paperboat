@@ -396,6 +396,32 @@ func TestHeardOnRenewsTheReplyRoute(t *testing.T) {
 	awaitRegion(t, s, peer, one.RegionID, time.Second)
 }
 
+// A provisional route is a guess until the peer is heard on it or a real reply route takes its place; what arrives on another relay
+// proves nothing about it.
+func TestAProvisionalRouteIsUnprovenUntilThePeerIsHeardOnIt(t *testing.T) {
+	peer := key.NewNode().Public()
+	s, one, two, three := startRoutesServer(t, time.Hour, peer)
+	if err := s.SetPeerContacts(map[key.NodePublic]PeerContact{peer: {Disco: key.NewDisco().Public(), Home: one.RegionID}}); err != nil {
+		t.Fatal(err)
+	}
+	for name, prove := range map[string]func(){
+		"heard on it":   func() { s.lb.heardOn(peer, two.RegionID) },
+		"a reply route": func() { _ = s.lb.setPeerRelayRegion(peer, three.RegionID) },
+	} {
+		if err := s.SetProvisionalRelayRegion(peer, two.RegionID); err != nil {
+			t.Fatal(err)
+		}
+		awaitRegion(t, s, peer, two.RegionID, time.Second)
+		s.lb.heardOn(peer, three.RegionID)
+		if !s.PeerRelayUnproven(peer) {
+			t.Fatal("a provisional route counts as proven")
+		}
+		if prove(); s.PeerRelayUnproven(peer) {
+			t.Fatalf("%s: the route still counts as unproven", name)
+		}
+	}
+}
+
 // A machine that reports no home drops what its peers held as its home; a route pinned since stays.
 func TestSignedHomeClearedByTheServerFallsBackToTheEnginesOwn(t *testing.T) {
 	peer, pinned := key.NewNode().Public(), key.NewNode().Public()
