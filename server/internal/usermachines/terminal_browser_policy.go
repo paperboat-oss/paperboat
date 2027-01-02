@@ -277,7 +277,7 @@ SELECT s.id,s.owner_account,m.user_id,coalesce(s.owner_team_id,'personal'),m.id,
        p.audience,coalesce(p.team_id,''),p.allowed_emails,p.interactive_emails,p.generation,
        (s.owner_account=actor.id),
        coalesce(tm.active,false),coalesce(team_paid_entitled(p.team_id),false),coalesce(team_member_sso_ok(p.team_id,actor.id),false),coalesce(t.generation,0),
-       CASE WHEN s.owner_account<>actor.id OR NOT (m.user_id=actor.id AND m.owner_team_id IS NULL) AND team_machine_capability_allowed(actor.id,p.team_id,m.id,'terminal')
+       CASE WHEN true
         THEN coalesce(t.suspended_generation,0) ELSE 0 END,coalesce(tm.membership_generation,0),coalesce(b.generation,0),coalesce(owner_member.active,false),
        CASE WHEN s.owner_account=actor.id THEN '' ELSE coalesce(terminal_policy_role(actor.id,s.id,CASE WHEN p.audience='team' THEN p.team_id END),'') END
 FROM user_machine_terminal_sessions s
