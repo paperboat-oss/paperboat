@@ -255,7 +255,8 @@ CREATE TABLE paperboat.machine_front_desks (
 
 CREATE TABLE paperboat.machine_sign_ins (
     machine_id text NOT NULL,
-    session_id text NOT NULL,
+    session_id text, -- none: nobody is signed in there
+    reported_at timestamp with time zone DEFAULT now() NOT NULL, -- by the machine's own clock
     CONSTRAINT machine_sign_ins_pkey PRIMARY KEY (machine_id)
 );
 CREATE INDEX machine_sign_ins_session ON paperboat.machine_sign_ins USING btree (session_id);
@@ -1396,7 +1397,8 @@ CREATE TRIGGER team_machine_access_owner AFTER UPDATE OF owner_team_id, configur
 CREATE TRIGGER terminal_access_target AFTER UPDATE OF state, online, revoked_at, deleted_at, configured_capabilities, observed_capabilities ON paperboat.user_machines FOR EACH ROW EXECUTE FUNCTION paperboat.revoke_unavailable_shared_terminal_target();
 CREATE TRIGGER user_machines_assign_fallback_alias BEFORE INSERT ON paperboat.user_machines FOR EACH ROW EXECUTE FUNCTION paperboat.assign_user_machine_fallback_alias();
 CREATE TRIGGER user_machines_delete_favorites BEFORE DELETE ON paperboat.user_machines FOR EACH ROW EXECUTE FUNCTION paperboat.delete_machine_operational_references();
-CREATE TRIGGER user_machines_end_browser_ports AFTER UPDATE OF owner_team_id ON paperboat.user_machines FOR EACH ROW WHEN ((old.owner_team_id IS DISTINCT FROM new.owner_team_id)) EXECUTE FUNCTION paperboat.end_browser_ports_of_moved_machine();
+-- A machine that joins with another key has no port addresses left: each was for the installation it was made on.
+CREATE TRIGGER user_machines_end_browser_ports AFTER UPDATE OF owner_team_id, installation_generation ON paperboat.user_machines FOR EACH ROW WHEN (((old.owner_team_id, old.installation_generation) IS DISTINCT FROM (new.owner_team_id, new.installation_generation))) EXECUTE FUNCTION paperboat.end_browser_ports_of_moved_machine();
 CREATE TRIGGER user_machines_end_exit_offers AFTER UPDATE OF owner_team_id, user_id ON paperboat.user_machines FOR EACH ROW WHEN (((old.owner_team_id, old.user_id) IS DISTINCT FROM (new.owner_team_id, new.user_id))) EXECUTE FUNCTION paperboat.end_exit_offers();
 CREATE TRIGGER user_machines_keep_held_presence BEFORE UPDATE ON paperboat.user_machines FOR EACH ROW WHEN ((new.presence_server IS NOT NULL)) EXECUTE FUNCTION paperboat.keep_held_presence();
 CREATE TRIGGER user_machines_move_service_addresses AFTER UPDATE OF owner_team_id, user_id ON paperboat.user_machines FOR EACH ROW WHEN (((old.owner_team_id IS DISTINCT FROM new.owner_team_id) OR (old.user_id <> new.user_id))) EXECUTE FUNCTION paperboat.move_service_addresses();
