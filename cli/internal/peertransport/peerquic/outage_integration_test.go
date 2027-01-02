@@ -40,6 +40,7 @@ func TestRunningStreamGoesOnSoonAfterALongOutage(t *testing.T) {
 }
 
 func testStreamAfterALongOutage(t *testing.T, fromMachine bool) {
+	defer time.Sleep(time.Second) // runs last: what still sends ends before the test's clock stops
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	clientTLS, serverTLS := probeTLSConfigs(t)
