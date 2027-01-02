@@ -413,3 +413,36 @@ func TestCreateWithoutARecordTerminatesTheShell(t *testing.T) {
 		t.Fatalf("manager lists %d session(s) after the failed create", len(left))
 	}
 }
+
+// People come and go at a terminal that stays: what earlier ones typed never stops the typing of the next.
+func TestPastAttachmentsDoNotStopTyping(t *testing.T) {
+	var exited atomic.Int32
+	manager, err := NewManager(ManagerConfig{
+		Launch: func(pty.Command) (PTYProcess, error) {
+			return &capacityProcess{done: make(chan struct{}), exited: &exited}, nil
+		},
+		MaxSessions: 1, MaxAttachments: 2, MaxInputDecisions: 8, HistoryBytes: 1024, AttachmentBytes: 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shutdownAtEnd(t, manager)
+	created, err := manager.Create(t.Context(), CreateRequest{Name: "busy", Command: pty.Command{Path: "/bin/sh", CWD: "/tmp", Dimensions: pty.Dimensions{Columns: 80, Rows: 24}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for person := range 30 {
+		id := fmt.Sprint("att-", person)
+		if _, err := manager.Attach(created.ID, id, 0); err != nil {
+			t.Fatal(err)
+		}
+		for sequence := range uint64(3) {
+			if decision, err := manager.Write(created.ID, InputKey{ClientID: id, AttachmentID: id, Generation: created.Generation, InputSequence: sequence + 1}, []byte("x")); err != nil || decision.Status != InputAccepted {
+				t.Fatalf("person %d, key %d: %#v, %v", person, sequence+1, decision, err)
+			}
+		}
+		if err := manager.Detach(created.ID, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

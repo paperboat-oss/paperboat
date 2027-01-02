@@ -75,6 +75,9 @@ type InputJournal struct {
 	max       int
 	decisions map[InputKey]InputDecision
 	last      map[inputCursor]*inputState
+	uses      uint64
+	// attached reports whether a link holds the attachment; nil: every one is taken for held.
+	attached func(attachmentID string) bool
 }
 
 // inputState is what the journal knows of one cursor's input.
@@ -83,7 +86,15 @@ type inputState struct {
 	writing bool // last is being written: nothing follows it yet
 	// blocked refuses input of links with a lower lease: they met a record of which only a part was written, and what
 	// they send after it must not follow that part. A newer link starts after it.
-	blocked uint64
+	blocked    uint64
+	attachment string // the latest it came through
+	used       uint64 // the journal's uses then
+	more       bool   // decisions before the last one are kept too
+}
+
+func (j *InputJournal) touchLocked(state *inputState, attachmentID string) {
+	j.uses++
+	state.attachment, state.used = attachmentID, j.uses
 }
 
 type inputCursor struct {
@@ -138,6 +149,38 @@ func (j *InputJournal) forgetBeforeWindowLocked(key InputKey) {
 	}
 }
 
+// makeRoomLocked cuts the input unused longest whose attachment nobody holds to its last decision, which a client that
+// did not hear it asks for again; where nothing more is kept, that goes too. own is not touched. j.mu is held.
+func (j *InputJournal) makeRoomLocked(own inputCursor) bool {
+	for len(j.decisions) >= j.max {
+		var oldest *inputState
+		var of inputCursor
+		for cursor, state := range j.last {
+			if cursor == own || j.attached == nil || j.attached(state.attachment) {
+				continue
+			}
+			if oldest == nil || state.more && !oldest.more || state.more == oldest.more && state.used < oldest.used {
+				oldest, of = state, cursor
+			}
+		}
+		if oldest == nil {
+			return false
+		}
+		key := InputKey{ClientID: of.clientID, AttachmentID: of.attachmentID, InputOwner: of.inputOwner, Generation: of.generation, InputSequence: oldest.last}
+		if !oldest.more {
+			delete(j.decisions, key)
+			delete(j.last, of)
+			continue
+		}
+		oldest.more = false
+		for range min(InputDecisionWindow, oldest.last) - 1 {
+			key.InputSequence--
+			delete(j.decisions, key)
+		}
+	}
+	return true
+}
+
 func (j *InputJournal) Write(key InputKey, data []byte, writer InputWriter) (InputDecision, error) {
 	return j.writeHeld(key, data, writer, func() error { return nil })
 }
@@ -148,7 +191,7 @@ func (j *InputJournal) writeHeld(key InputKey, data []byte, writer InputWriter, 
 	if key.ClientID == "" || key.AttachmentID == "" || key.Generation == 0 || (key.InputSequence == 0 && key.InputID == "") || writer == nil {
 		return InputDecision{}, ErrInvalidInput
 	}
-	lease := key.Lease
+	lease, attachmentID := key.Lease, key.AttachmentID
 	key, legacy := normalizeInputKey(key)
 	hash := sha256.Sum256(data)
 	cursor := key.cursor()
@@ -167,7 +210,7 @@ func (j *InputJournal) writeHeld(key InputKey, data []byte, writer InputWriter, 
 		}
 		return publicDecision(previous), nil
 	}
-	if len(j.decisions) >= j.max {
+	if !j.makeRoomLocked(cursor) {
 		j.mu.Unlock()
 		return InputDecision{}, ErrInputJournalFull
 	}
@@ -203,7 +246,8 @@ func (j *InputJournal) writeHeld(key InputKey, data []byte, writer InputWriter, 
 			state = &inputState{}
 			j.last[cursor] = state
 		}
-		state.last, state.writing = key.InputSequence, true
+		state.last, state.more, state.writing = key.InputSequence, before.last != 0, true
+		j.touchLocked(state, attachmentID)
 		j.forgetBeforeWindowLocked(key)
 	}
 	j.mu.Unlock()
@@ -278,14 +322,16 @@ func (j *InputJournal) Query(key InputKey) (InputDecision, error) {
 
 // LastSequence returns the highest durable sequence for one terminal input
 // identity. A reconnect uses it to resume at the next sequence without
-// replaying an input whose delivery result is unknown.
+// replaying an input whose delivery result is unknown. key names the attachment that goes on with it.
 func (j *InputJournal) LastSequence(key InputKey) uint64 {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if state := j.last[key.cursor()]; state != nil {
-		return state.last
+	state := j.last[key.cursor()]
+	if state == nil {
+		return 0
 	}
-	return 0
+	j.touchLocked(state, key.AttachmentID)
+	return state.last
 }
 
 // refuses reports whether key's link met a half-written record: nothing it sends is taken any more.

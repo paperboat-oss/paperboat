@@ -229,3 +229,48 @@ func TestHalfWrittenInputEndsOnlyTheLinksThatMetIt(t *testing.T) {
 		t.Fatalf("%d and %d writes, want 3 and 1", program.calls, half.calls)
 	}
 }
+
+// Links that are gone do not fill the journal: theirs are cut, the one unused longest first, to the last decision, which
+// is still answered. Who is attached keeps everything.
+func TestFullInputJournalForgetsWhatWasUnusedLongest(t *testing.T) {
+	const limit = 12
+	j, w := NewBoundedInputJournal(1, limit), &countingWriter{n: -1}
+	attached := map[string]bool{"stays": true}
+	j.attached = func(id string) bool { return attached[id] }
+	write := func(id string, sequence uint64) {
+		t.Helper()
+		if decision, err := j.Write(InputKey{ClientID: "cli", AttachmentID: id, Generation: 1, InputSequence: sequence}, []byte("k"), w); err != nil || decision.Status != InputAccepted {
+			t.Fatalf("%s %d: %#v, %v", id, sequence, decision, err)
+		}
+	}
+	known := func(id string, sequence uint64) bool {
+		_, err := j.Query(InputKey{ClientID: "cli", AttachmentID: id, Generation: 1, InputSequence: sequence})
+		return err == nil
+	}
+	for sequence := range uint64(3) {
+		write("stays", sequence+1)
+	}
+	for i := range 40 {
+		id := fmt.Sprint("gone-", i)
+		attached[id] = true
+		for sequence := range uint64(4) {
+			write(id, sequence+1)
+		}
+		attached[id] = false
+		if i == 2 { // the journal was full once: one was cut
+			for old, all := range map[string]bool{"gone-0": false, "gone-1": true, "gone-2": true} {
+				if !known(old, 4) || known(old, 1) != all {
+					t.Errorf("%s: last known %v, first known %v", old, known(old, 4), known(old, 1))
+				}
+			}
+			calls := w.calls
+			if write("gone-0", 4); w.calls != calls {
+				t.Error("a key sent again was written twice")
+			}
+		}
+	}
+	if !known("stays", 1) || !known("stays", 3) || known("gone-0", 4) || len(j.decisions) > limit {
+		t.Errorf("attached %v %v, oldest %v, %d decisions", known("stays", 1), known("stays", 3), known("gone-0", 4), len(j.decisions))
+	}
+	write("stays", 4)
+}

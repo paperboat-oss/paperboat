@@ -415,6 +415,7 @@ func (m *Manager) Create(ctx context.Context, request CreateRequest) (Snapshot, 
 	}
 	_, generation := session.lifecycle.Snapshot()
 	session.inputs = NewBoundedInputJournal(generation, m.config.MaxInputDecisions)
+	session.inputs.attached = session.fanout.IsAttached
 	session.process = process
 	session.identification = newIdentification(process)
 	session.liveProcess.Store(&liveProcess{process: process, generation: generation})
