@@ -449,31 +449,102 @@ func TestAnAnswerRevivesAGuessThatRanOut(t *testing.T) {
 func TestAnAnsweredPeerIsFoundOnAnotherRelay(t *testing.T) {
 	envknob.Setenv("TS_DEBUG_ALWAYS_USE_DERP", "true")
 	t.Cleanup(func() { envknob.Setenv("TS_DEBUG_ALWAYS_USE_DERP", "") })
-	for name, guess := range map[string]bool{"its home cannot be reached": false, "a guess is wrong": true} {
+	for _, name := range []string{"its home cannot be reached", "its home is silent", "a guess is wrong"} {
 		t.Run(name, func(t *testing.T) {
 			p := newUpdatedPair(t)
 			host := p.process(1, "host")
 			p.expect(host, 1)
 			p.answers("before", p.dial(), "host", 5*time.Second)
 			p.moves(host, 2)
-			if guess {
+			within := 2 * time.Second
+			switch name {
+			case "a guess is wrong":
 				p.expect(host, 2)
 				if err := p.client.SetProvisionalRelayRegion(p.hostKey.Public(), 1); err != nil {
 					t.Fatal(err)
 				}
-			} else {
+			case "its home is silent": // two connects run into their timeout first
+				p.leaves(time.Hour)
+				within = 4 * time.Second
+			default:
+				p.leaves(0)
 				p.relay.mu.Lock()
 				p.relay.down = 1
 				p.relay.mu.Unlock()
-				p.client.relayConnects.mu.Lock()
-				clear(p.client.relayConnects.until) // as relayConnectHold after the last flow
-				p.client.relayConnects.mu.Unlock()
 			}
 			p.onRelays(host, 1, 2)
-			p.answers("on the other relay", p.dial(), "host", 2*time.Second)
+			began := time.Now()
+			p.answers("on the other relay", p.dial(), "host", within)
+			took := time.Since(began)
+			if t.Logf("the machine answered after %s", took.Round(10*time.Millisecond)); took > within {
+				t.Fatalf("the machine answered after %s, want within %s", took, within)
+			}
 			p.onRelays(host, 2, 2)
 		})
 	}
+}
+
+// A machine is on two relays and healthy on its home, which is far: the computer is not connected there, and connecting takes longer than one
+// try may. The dial waits for it. The machine is not asked on the other relay: its answer would keep both ends there for minutes.
+func TestAFarHomeIsWaitedFor(t *testing.T) {
+	envknob.Setenv("TS_DEBUG_ALWAYS_USE_DERP", "true")
+	t.Cleanup(func() { envknob.Setenv("TS_DEBUG_ALWAYS_USE_DERP", "") })
+	for name, c := range map[string]struct {
+		connect time.Duration
+		second  time.Duration // when a second flow starts beside the first
+	}{"1.2 s": {connect: 1200 * time.Millisecond}, "2.4 s": {connect: 2400 * time.Millisecond}, "1.2 s, two flows": {connect: 1200 * time.Millisecond, second: 850 * time.Millisecond}} {
+		t.Run(name, func(t *testing.T) {
+			p := newUpdatedPair(t)
+			host := p.process(1, "host")
+			p.expect(host, 1)
+			p.answers("before", p.dial(), "host", 5*time.Second)
+			p.moves(host, 1, 2)
+			p.onRelays(host, 1, 1)
+			p.leaves(c.connect)
+			second := make(chan error, 1)
+			if c.second == 0 {
+				second <- nil
+			} else {
+				time.AfterFunc(c.second, func() {
+					flow, err := p.client.DialAuthorizedUDP(t.Context(), p.hostKey.Public(), discoPrivateForNode(p.hostKey).Public(), netip.AddrPortFrom(p.hostAddr, 443))
+					if err == nil {
+						_ = flow.Close()
+					}
+					second <- err
+				})
+			}
+			flow := p.dial()
+			if err := <-second; err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(200 * time.Millisecond) // the last answer is in
+			p.onRelays(host, 1, 1)
+			p.answers("through its home", flow, "host", 4*time.Second)
+			p.onRelays(host, 1, 1)
+		})
+	}
+}
+
+// A guess brought no answer and the machine is asked on every relay. Before its answer from another one arrives a sweep hears it on a
+// relay that is connected: the answer does not take the route away from there.
+func TestALateAnswerFromElsewhereDoesNotUndoTheChosenRelay(t *testing.T) {
+	peer := key.NewNode().Public()
+	s, one, two, three := startRoutesServer(t, time.Hour, peer)
+	if err := s.SetPeerContacts(map[key.NodePublic]PeerContact{peer: {Disco: key.NewDisco().Public(), Home: three.RegionID}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetProvisionalRelayRegion(peer, two.RegionID); err != nil {
+		t.Fatal(err)
+	}
+	s.peerReadyMu.Lock()
+	s.peerReady = map[key.NodePublic]*meowWait{peer: {ready: make(chan struct{}), claimed: true, probe: [meowNonceLen]byte{7}, elsewhere: true}}
+	s.peerReadyMu.Unlock()
+	if err := s.PrepareRelay(t.Context(), three.RegionID); err != nil {
+		t.Fatal(err)
+	}
+	s.SettleProvisionalRelay(peer, three.RegionID)
+	s.meowed(peer, one.RegionID, meowed{nonce: [meowNonceLen]byte{7}, start: testStart})
+	awaitRegion(t, s, peer, three.RegionID, time.Second)
 }
 
 // An answer that was under way while a sweep chose another relay does not take the route back.

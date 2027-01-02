@@ -38,6 +38,8 @@ type testRelay struct {
 	wait  []func()
 	slow  time.Duration        // how long every packet takes over relay 1
 	down  tailcfg.DERPRegionID // a relay that does not connect any more and delivers nothing
+	far   key.NodePublic       // this engine connects to relay 1 only at farAt: a connect before it waits
+	farAt time.Time
 }
 
 // deliver hands out in order what waited, and nothing waits any more.
@@ -72,7 +74,7 @@ func (c *testCarrier) Send(peer key.NodePublic, b []byte) error {
 	to := c.processes.Of(peer, b)
 	c.relay.mu.Lock()
 	defer c.relay.mu.Unlock()
-	if c.region == c.relay.down {
+	if !c.connectedLocked() {
 		return nil
 	}
 	var found []*testCarrier
@@ -127,16 +129,31 @@ func (c *testCarrier) Close() error {
 func (c *testCarrier) Connect(context.Context) error { return nil }
 func (c *testCarrier) NotePreferred(bool)            {}
 func (c *testCarrier) SendPong([8]byte) error        { return nil }
-func (c *testCarrier) Ping(context.Context) error {
-	if !c.Connected() {
-		return errors.New("the relay is down")
+func (c *testCarrier) Ping(ctx context.Context) error {
+	for !c.Connected() {
+		if c.relay.isDown(c.region) {
+			return errors.New("the relay is down")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Millisecond):
+		}
 	}
 	return nil
 }
 func (c *testCarrier) Connected() bool {
 	c.relay.mu.Lock()
 	defer c.relay.mu.Unlock()
-	return c.region != c.relay.down
+	return c.connectedLocked()
+}
+func (c *testCarrier) connectedLocked() bool {
+	return c.region != c.relay.down && (c.region != 1 || c.key != c.relay.far || !time.Now().Before(c.relay.farAt))
+}
+func (r *testRelay) isDown(region tailcfg.DERPRegionID) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return region == r.down
 }
 func (c *testCarrier) LocalAddr() (netip.AddrPort, error) {
 	return netip.MustParseAddrPort("127.0.0.1:1"), nil
@@ -289,6 +306,16 @@ func (p *updatedPair) moves(s *Server, relays ...tailcfg.DERPRegionID) {
 			p.t.Fatal(err)
 		}
 	}
+}
+
+// leaves ends the computer's connection to relay 1, as after a minute without a packet; the next one takes this long.
+func (p *updatedPair) leaves(connect time.Duration) {
+	p.relay.mu.Lock()
+	p.relay.far, p.relay.farAt = p.clientKey.Public(), time.Now().Add(connect)
+	p.relay.mu.Unlock()
+	p.client.relayConnects.mu.Lock()
+	clear(p.client.relayConnects.until)
+	p.client.relayConnects.mu.Unlock()
 }
 
 // onRelays checks the relay the computer reaches the machine on, and the other way round.
