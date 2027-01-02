@@ -65,3 +65,11 @@ func TestAnotherNetworkSendsTheAccountWaitAgain(t *testing.T) {
 	c.NetworkChanged("192.0.2.1", "", "rmnet0", 200)
 	s.next(t)
 }
+
+// A connection that died without a word is found out as on every other client (shared/httptransport tests how).
+func TestServerConnectionsAreHealthChecked(t *testing.T) {
+	health := testCore(t).connections.open().HTTP2
+	if health == nil || health.SendPingTimeout <= 0 || health.PingTimeout <= 0 {
+		t.Fatalf("HTTP/2 health check = %+v, want one", health)
+	}
+}

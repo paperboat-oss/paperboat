@@ -36,6 +36,7 @@ import (
 	"github.com/paperboat-oss/paperboat/cli/internal/splitdns"
 	"github.com/paperboat-oss/paperboat/cli/internal/tunnel"
 	"github.com/paperboat-oss/paperboat/shared/capver"
+	"github.com/paperboat-oss/paperboat/shared/httptransport"
 	"github.com/paperboat-oss/paperboat/shared/maintenance"
 	"github.com/paperboat-oss/paperboat/shared/sshnames"
 	"github.com/paperboat-oss/paperboat/shared/supportref"
@@ -171,8 +172,10 @@ func New(dataDir, serverURL, deviceName string, platform Platform) (*Core, error
 	}
 	lifetime, stop := context.WithCancel(context.Background())
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: rootsWith(androidUserCAs())}
+	health := httptransport.DevelopmentConfig()
 	connections := newServerConnections(func() *http.Transport {
-		return &http.Transport{TLSClientConfig: tlsConfig.Clone(), Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 15 * time.Second}
+		return &http.Transport{TLSClientConfig: tlsConfig.Clone(), Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 15 * time.Second,
+			HTTP2: &http.HTTP2Config{SendPingTimeout: health.HealthCheckInterval, PingTimeout: health.HealthCheckTimeout}} // one that died silently is replaced
 	})
 	c := &Core{
 		names:   new(sshnames.Checker),
