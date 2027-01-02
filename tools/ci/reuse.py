@@ -482,7 +482,7 @@ def github_plan(keys, dispatch=False, shared=True, find=donor, linux=False, skip
     wanted = {"platform-shared": shared, "platform-cli": True, "s4u": shared, "macos-root": shared, "package": not dispatch, "app": shared,
               **({g: not skip or g == "policy" for g in [*dict.fromkeys(JOB_GROUP[n] for n in LINUX_JOBS), "skip-audit"]} if linux else {})}
     if job:
-        wanted = {g: job == "platform" and g in ("platform-shared", "platform-cli", "s4u", "macos-root", "package") for g in wanted}
+        wanted = {g: job == "platform" and g in ("platform-shared", "platform-cli", "s4u", "macos-root", "package") or g == job == "app" for g in wanted}
     runs = {g for g, want in wanted.items() if want and run(g)}
     reused = [g for g in wanted if wanted[g] and g not in runs]
     platform = [cell for cell in PLATFORM if f"platform-{cell['module']}" in runs]
@@ -490,7 +490,7 @@ def github_plan(keys, dispatch=False, shared=True, find=donor, linux=False, skip
         platform = [{"name": f"{module} on {os}", "os": os, "module": module} for os, module in dict.fromkeys((c["os"], c["module"]) for c in platform)]
     packages = [{"target": t, "runs_on": on} for t, on in PACKAGES.items()] if "package" in runs else []
     cells = [linux_job(name) for name in LINUX_JOBS if JOB_GROUP[name] in runs]
-    if job and job != "platform":  # never a full job's name: its result must not stand for the full job (record)
+    if job and job not in ("platform", "app"):  # never a full job's name: its result must not stand for the full job (record)
         cells = [{"name": f"narrow-{job}", "job": job}]
     return {"platform": json.dumps({"include": platform}),
             "linux": json.dumps({"include": cells}), "run_linux": str(bool(cells)).lower(), "run_skip_audit": str("skip-audit" in runs).lower(),

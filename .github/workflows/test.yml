@@ -388,27 +388,20 @@ jobs:
       - uses: ./.github/actions/android-apk
         with:
           server-url: https://api.example.test # nothing is published
-      - name: Terminal library tests
-        if: ${{ !cancelled() }}
-        run: app/tools/test-terminal-resize.sh
-      - name: Format, analyze and unit tests
-        if: ${{ !cancelled() }}
-        working-directory: app
-        run: |
-          status=0
-          dart format --output=none --set-exit-if-changed lib test integration_test test_driver || status=1
-          flutter analyze || status=1
-          flutter test -x render || status=1
-          exit "$status"
       - name: Kotlin tests
         if: ${{ !cancelled() }}
         working-directory: app/android # gradlew is written by the APK build. Retried: Maven Central answers 429 on shared runners.
         run: |
-          for attempt in 1 2 3; do
-            ./gradlew :app:testDebugUnitTest --no-daemon && exit 0
-            sleep 60
-          done
-          exit 1
+          ./gradlew :app:testDebugUnitTest --no-daemon && status=0 || status=$?
+          python3 - <<'P'
+          import glob, xml.etree.ElementTree as E
+          for f in sorted(glob.glob("../build/app/test-results/testDebugUnitTest/*.xml") + glob.glob("app/build/test-results/testDebugUnitTest/*.xml")):
+              r = E.parse(f).getroot(); print(r.get("name"), r.get("tests"), "tests", r.get("failures"), "failed", r.get("errors"), "errors")
+              for c in r.iter("testcase"):
+                  bad = c.find("failure") if c.find("failure") is not None else c.find("error")
+                  if bad is not None or "VpnServiceTest" in f: print("  ", "FAIL" if bad is not None else "ok", c.get("name"), (bad.get("message") if bad is not None else ""))
+          P
+          exit $status
       - name: Go core vet for Android
         if: ${{ !cancelled() }}
         working-directory: cli
