@@ -54,8 +54,11 @@ func (r Rules) MatchRedirect(p, rawQuery string) (location string, code int, ok 
 			// one slash only: a browser reads //name and /\name as another host
 			target = "/" + strings.TrimLeft(join(target, rest), `/\`)
 		} else if parsed, err := url.Parse(target); err == nil {
-			parsed.Path = join(parsed.Path, rest)
-			target = parsed.String()
+			escaped := join(parsed.EscapedPath(), rest)
+			if path, err := url.PathUnescape(escaped); err == nil {
+				parsed.Path, parsed.RawPath = path, escaped // both, or String escapes the rest a second time
+				target = parsed.String()
+			}
 		}
 		if rawQuery != "" {
 			// the query goes before any #fragment, which a browser keeps to itself

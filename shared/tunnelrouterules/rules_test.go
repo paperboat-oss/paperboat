@@ -140,6 +140,7 @@ func TestRewritePathRedirectAndHeaders(t *testing.T) {
 		ok                    bool
 	}{
 		{"/old", "", "/new", 308, true}, {"/old/page", "a=1", "/new/page?a=1", 308, true}, {"/oldx", "", "", 0, false},
+		{"/docs/a%20b%2Fc", "q=%20", "https://example.test/help/a%20b%2Fc?q=%20", 301, true},
 		{"/docs/start", "", "https://example.test/help/start", 301, true}, {"/other", "", "", 0, false},
 	} {
 		location, code, ok := rules.MatchRedirect(test.path, test.query)
