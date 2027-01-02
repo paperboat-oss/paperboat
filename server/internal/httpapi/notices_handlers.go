@@ -55,6 +55,8 @@ func writeNoticeError(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, r, 409, "operator_conflict", announcementMessage(err, "The notice conflicts with another."))
 	case expectedHTTPErrorOnly(err, customernotices.ErrMailOff):
 		writeError(w, r, 503, "mail_unavailable", "This server has no mail server set, so no notice can be sent. Announce it in the console instead.")
+	case expectedHTTPErrorOnly(err, customernotices.ErrMailStopped):
+		writeError(w, r, 503, "mail_unavailable", "The mail server was removed while this notice was being sent. Some people may have it, the others do not get it. Set a mail server and send it again.")
 	default:
 		writeError(w, r, 503, "notices_unavailable", "Notices are unavailable. Try again later.", err)
 	}

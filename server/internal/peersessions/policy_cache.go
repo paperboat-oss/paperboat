@@ -283,6 +283,15 @@ type policyListenPool interface {
 func (s *NetworkService) ListenPolicy(ctx context.Context, direct policyListenPool, d time.Duration) error {
 	s.policyListen.Lock()
 	defer s.policyListen.Unlock()
+	if s.policyConn != nil {
+		// A connection that died without a word would stay silent for as long as TCP keepalive allows: ask once a session.
+		check, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := s.policyConn.Ping(check)
+		cancel()
+		if err != nil {
+			s.closePolicyConn()
+		}
+	}
 	if s.policyConn == nil {
 		pooled, err := direct.Acquire(ctx)
 		if err != nil {
@@ -313,12 +322,16 @@ func (s *NetworkService) ListenPolicy(ctx context.Context, direct policyListenPo
 		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) && !s.policyConn.IsClosed() {
 			return nil
 		}
-		s.cache.reset(false)
-		_ = s.policyConn.Close(context.Background())
-		s.policyConn = nil
+		s.closePolicyConn()
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		return err
 	}
+}
+
+func (s *NetworkService) closePolicyConn() {
+	s.cache.reset(false)
+	_ = s.policyConn.Close(context.Background())
+	s.policyConn = nil
 }

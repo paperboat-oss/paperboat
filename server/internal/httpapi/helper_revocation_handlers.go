@@ -84,10 +84,8 @@ func helperRevocations(edge *controlplane.EdgeService, identities *controlplane.
 				}
 			}
 			if input.SignedInSession != nil {
-				if err := inbox.ReportSignIn(r.Context(), identity.MachineID, *input.SignedInSession); err != nil {
+				if signInSaved, err = inbox.ReportSignIn(r.Context(), identity.MachineID, *input.SignedInSession, identity.IssuedAt); err != nil {
 					slog.WarnContext(r.Context(), "the machine's sign-in was not saved", "machine_id", identity.MachineID, "error", err.Error())
-				} else {
-					signInSaved = true
 				}
 			}
 		}

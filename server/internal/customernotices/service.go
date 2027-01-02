@@ -24,9 +24,11 @@ import (
 )
 
 var (
-	ErrInvalid     = errors.New("invalid notice")
-	ErrConflict    = errors.New("notice conflict")
-	ErrMailOff     = errors.New("transactional mail is not configured")
+	ErrInvalid  = errors.New("invalid notice")
+	ErrConflict = errors.New("notice conflict")
+	ErrMailOff  = errors.New("transactional mail is not configured")
+	// ErrMailStopped: the mail server was removed while a notice was being queued. Mail that had not gone out was dropped.
+	ErrMailStopped = errors.New("the mail server was removed while the notice was sent")
 	ErrTooManyMail = errors.New("too many recipients")
 )
 
@@ -166,7 +168,8 @@ func (s *Service) Send(ctx context.Context, actor, key string, in Input) (Notice
 	return out, nil
 }
 
-// queue writes one outbox mail per recipient in batches under a stable id, then records the count: a retry redoes it harmlessly.
+// queue writes one outbox mail per recipient in batches under a stable id, then records the count: a retry redoes it harmlessly,
+// and queues again what the removal of the mail server dropped. A notice is recorded as queued only when all its mail is.
 func (s *Service) queue(ctx context.Context, id string, in Input, subject string, content transactionalmail.Content) (int, error) {
 	total, cursor := 0, ""
 	for {
@@ -175,12 +178,18 @@ func (s *Service) queue(ctx context.Context, id string, in Input, subject string
 		err := s.store.InTx(ctx, func(ctx context.Context, tx *db.Tx) error {
 			// A replayed transaction (40001) starts from the state before the first attempt.
 			cursor, n = start, 0
+			if on, err := transactionalmail.OnTx(ctx, tx); err != nil {
+				return err
+			} else if !on {
+				return ErrMailStopped
+			}
 			rows, err := tx.Query(ctx, `SELECT u.id,u.primary_email FROM paperboat.users u WHERE `+recipients+` ORDER BY u.id LIMIT `+fmt.Sprint(batch), cursor, in.AudienceValue, in.AudienceKind)
 			if err != nil {
 				return err
 			}
 			type to struct{ id, address string }
 			var list []to
+			var ids []string
 			for rows.Next() {
 				var t to
 				if err := rows.Scan(&t.id, &t.address); err != nil {
@@ -188,13 +197,17 @@ func (s *Service) queue(ctx context.Context, id string, in Input, subject string
 					return err
 				}
 				list = append(list, t)
+				ids = append(ids, "notice:"+id+":"+t.id)
 			}
 			rows.Close()
 			if err := rows.Err(); err != nil {
 				return err
 			}
-			for _, t := range list {
-				if _, err := transactionalmail.EnqueueOnceTx(ctx, tx, "notice:"+id+":"+t.id, transactionalmail.Compose(s.mail, t.address, subject, content)); err != nil {
+			if _, err := tx.Exec(ctx, `DELETE FROM paperboat.transactional_mail_outbox WHERE mail_id=ANY($1) AND state='cancelled'`, ids); err != nil {
+				return err
+			}
+			for i, t := range list {
+				if _, err := transactionalmail.EnqueueOnceTx(ctx, tx, ids[i], transactionalmail.Compose(s.mail, t.address, subject, content)); err != nil {
 					return err
 				}
 				cursor = t.id
@@ -202,6 +215,9 @@ func (s *Service) queue(ctx context.Context, id string, in Input, subject string
 			n = len(list)
 			return nil
 		})
+		if errors.Is(err, ErrMailStopped) {
+			return 0, err
+		}
 		if err != nil {
 			return 0, fmt.Errorf("queue notice mail: %w", err)
 		}
@@ -210,7 +226,17 @@ func (s *Service) queue(ctx context.Context, id string, in Input, subject string
 			break
 		}
 	}
-	_, err := s.store.SQL().ExecContext(ctx, `UPDATE paperboat.customer_notices SET recipients=$2,queued_at=coalesce(queued_at,now()) WHERE id=$1`, id, total)
+	err := s.store.InTx(ctx, func(ctx context.Context, tx *db.Tx) error {
+		if _, err := transactionalmail.OnTx(ctx, tx); err != nil { // a removal at this moment waits
+			return err
+		}
+		result, err := tx.Exec(ctx, `UPDATE paperboat.customer_notices SET recipients=$2,queued_at=coalesce(queued_at,now()) WHERE id=$1
+ AND NOT EXISTS(SELECT 1 FROM paperboat.transactional_mail_outbox WHERE mail_id LIKE $3 AND state='cancelled')`, id, total, "notice:"+id+":%")
+		if err == nil && result.RowsAffected() == 0 {
+			return ErrMailStopped
+		}
+		return err
+	})
 	return total, err
 }
 

@@ -2159,8 +2159,9 @@ type MachineServiceSnapshot struct {
 }
 
 type MachineSignIn struct {
-	MachineID string
-	SessionID string
+	MachineID  string
+	SessionID  sql.NullString
+	ReportedAt time.Time
 }
 
 type MachineSshHostKey struct {
