@@ -326,6 +326,18 @@ func (s *Server) alone() bool {
 	})
 }
 
+// Replaced reports whether a later process of this machine serves its key.
+func (s *Server) Replaced() bool {
+	if s.ProcessDir == "" {
+		return false
+	}
+	entries, _ := os.ReadDir(s.ProcessDir)
+	return slices.ContainsFunc(entries, func(entry os.DirEntry) bool {
+		start, err := hex.DecodeString(entry.Name())
+		return err == nil && len(start) == meowNonceLen && binary.BigEndian.Uint32(start) > s.Process && lockHeld(filepath.Join(s.ProcessDir, entry.Name()))
+	})
+}
+
 // lockHeld reports whether another holder has the lock on path.
 func lockHeld(path string) bool {
 	now, cancel := context.WithCancel(context.Background())
