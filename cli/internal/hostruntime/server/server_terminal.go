@@ -92,13 +92,13 @@ func (s *Server) handleTerminalDataWithWriter(ctx context.Context, message []byt
 			} else {
 				return ErrCapabilityUnavailable
 			}
-			// Input of a link that lost its attachment was not decided: any answer would make the client drop it from
-			// what its next link sends.
+			// Input of a link that lost its attachment, or that the terminal's owner gave no answer to, was not decided:
+			// any answer would make the client drop it from what its next link sends.
 			switch {
 			case errors.Is(inputErr, session.ErrAttachmentReplaced):
 				state.remove(streamID) // the stream reports the handover; later input here is ignored
 				return nil
-			case errors.Is(inputErr, session.ErrAttachmentUnknown), errors.Is(inputErr, session.ErrAttachmentEvicted):
+			case inputErr != nil && !inputRefused(inputErr):
 				return inputErr
 			}
 			if inputErr != nil {
@@ -119,7 +119,7 @@ func (s *Server) handleTerminalDataWithWriter(ctx context.Context, message []byt
 					return err
 				}
 			}
-			if inputErr != nil && !errors.Is(inputErr, session.ErrInputConflict) && !errors.Is(inputErr, session.ErrInputSequence) && !errors.Is(inputErr, session.ErrInputUncertain) && !errors.Is(inputErr, session.ErrStaleGeneration) && !errors.Is(inputErr, session.ErrInvalidInput) {
+			if errors.Is(inputErr, session.ErrInputJournalFull) {
 				return inputErr
 			}
 			advanceInput = inputErr == nil
@@ -299,6 +299,16 @@ type terminalInputResult struct {
 	// InterruptThrough/InterruptDiscarded answer a lone Ctrl-C (session.InputDecision): the client's hold ends on them.
 	InterruptThrough   uint64 `json:"interrupt_through,omitempty"`
 	InterruptDiscarded bool   `json:"interrupt_discarded,omitempty"`
+}
+
+// inputRefused reports that the terminal's owner decided not to take the input.
+func inputRefused(err error) bool {
+	for _, refusal := range []error{session.ErrInputConflict, session.ErrInputSequence, session.ErrInputUncertain, session.ErrStaleGeneration, session.ErrInvalidInput, session.ErrInputJournalFull} {
+		if errors.Is(err, refusal) {
+			return true
+		}
+	}
+	return false
 }
 
 func inputDecisionForError(err error, sequence uint64) session.InputDecision {
