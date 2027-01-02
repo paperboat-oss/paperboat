@@ -16,6 +16,7 @@ import (
 	"github.com/paperboat-oss/paperboat/cli/internal/api"
 	"github.com/paperboat-oss/paperboat/cli/internal/atomicfile"
 	"github.com/paperboat-oss/paperboat/cli/internal/errorreport"
+	"github.com/paperboat-oss/paperboat/cli/internal/filelock"
 	"github.com/paperboat-oss/paperboat/shared/backoff"
 	"github.com/paperboat-oss/paperboat/shared/nativeflow"
 	"github.com/paperboat-oss/paperboat/shared/safego"
@@ -103,8 +104,8 @@ type counterIdentity struct {
 	accessSessionID, streamID, consumer, mode, nodeID, peerAccountID string
 }
 
-// Open recovers pending absolute counters. Only one recorder owns a host's
-// state file; listeners finish before their owning host drains this recorder.
+// Open recovers pending absolute counters. During an update the old and the new worker's recorders share the state
+// file (save); listeners finish before their owning host drains this recorder.
 func Open(path string, sink Sink, observeError func(error)) (*Recorder, error) {
 	if sink == nil || path == "" {
 		return nil, errors.New("invalid bandwidth recorder")
@@ -258,11 +259,7 @@ func (r *Recorder) addLocked(binding Binding, path Path, n int64, upload bool, n
 	if !exists && len(r.state.Counters) >= maxCounters {
 		// Evict only acknowledged, completed buckets. Pending bytes must not be
 		// silently replaced when the control plane is unavailable.
-		for k, c := range r.state.Counters {
-			if !c.Dirty && c.Report.IntervalStart.Before(start) {
-				delete(r.state.Counters, k)
-			}
-		}
+		r.evictLocked(start)
 		if len(r.state.Counters) >= maxCounters {
 			r.state.UnrecordedBytes += n
 			return
@@ -281,6 +278,74 @@ func (r *Recorder) addLocked(binding Binding, path Path, n int64, upload bool, n
 	}
 	value.Dirty = true
 	r.state.Counters[id] = value
+}
+
+// evictLocked drops the acknowledged buckets from before start.
+func (r *Recorder) evictLocked(start time.Time) {
+	for k, c := range r.state.Counters {
+		if !c.Dirty && c.Report.IntervalStart.Before(start) {
+			delete(r.state.Counters, k)
+		}
+	}
+}
+
+// save writes the state together with the counts another worker left in the file, and returns what it wrote and the
+// revision that covers. update, when set, changes the state first. The file is read and written outside mu.
+func (r *Recorder) save(update func()) (State, uint64, error) {
+	defer filelock.Briefly(r.path + ".lock")()
+	saved := readSaved(r.path)
+	r.mu.Lock()
+	r.adoptLocked(saved)
+	if update != nil {
+		update()
+	}
+	snapshot, revision := r.persistenceSnapshotLocked(), r.revision
+	r.mu.Unlock()
+	return snapshot, revision, r.persist(snapshot)
+}
+
+// readSaved is the state file as it is now; one that cannot be read has nothing to keep and is replaced.
+func readSaved(path string) State {
+	var saved State
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxStateBytes {
+		return State{}
+	}
+	body, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(body, &saved) != nil {
+		return State{}
+	}
+	return saved
+}
+
+// adoptLocked takes over the undelivered counts of another worker. Counters are absolute, so the larger value of one
+// holds the smaller: nothing is added up, and one that both workers report counts once.
+func (r *Recorder) adoptLocked(saved State) {
+	for id, c := range saved.Counters {
+		mine, exists := r.state.Counters[id]
+		if !c.Dirty || exists && c.Report.UploadBytes <= mine.Report.UploadBytes && c.Report.DownloadBytes <= mine.Report.DownloadBytes {
+			continue
+		}
+		if !exists && len(r.state.Counters) >= maxCounters {
+			r.evictLocked(serverclock.Now().UTC().Truncate(time.Minute))
+			if len(r.state.Counters) >= maxCounters {
+				r.state.Incomplete = true
+				break
+			}
+		}
+		if exists {
+			c.Report.UploadBytes = max(c.Report.UploadBytes, mine.Report.UploadBytes)
+			c.Report.DownloadBytes = max(c.Report.DownloadBytes, mine.Report.DownloadBytes)
+			if mine.Report.IntervalEnd.After(c.Report.IntervalEnd) {
+				c.Report.IntervalEnd = mine.Report.IntervalEnd
+			}
+		}
+		r.state.Counters[id] = c
+		r.revision++
+	}
+	r.state.UnrecordedBytes = max(r.state.UnrecordedBytes, saved.UnrecordedBytes)
+	r.state.ExpiredBytes = max(r.state.ExpiredBytes, saved.ExpiredBytes)
+	r.state.Incomplete = r.state.Incomplete || saved.Incomplete
 }
 
 // Copy counters under the packet-path lock, then marshal and fsync outside it.
@@ -320,23 +385,21 @@ func (r *Recorder) flush(ctx context.Context, cleanShutdown bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	r.mu.Lock()
-	if cleanShutdown {
-		r.state.CleanShutdown = true
-	}
-	now := serverclock.Now().UTC()
-	revision := r.revision
-	for id, c := range r.state.Counters {
-		if now.Sub(c.Report.IntervalStart) > retention {
-			if c.Dirty {
-				r.state.ExpiredBytes += c.Report.UploadBytes + c.Report.DownloadBytes
-			}
-			delete(r.state.Counters, id)
+	snapshot, revision, err := r.save(func() {
+		if cleanShutdown {
+			r.state.CleanShutdown = true
 		}
-	}
-	snapshot := r.persistenceSnapshotLocked()
-	r.mu.Unlock()
-	if err := r.persist(snapshot); err != nil {
+		now := serverclock.Now().UTC()
+		for id, c := range r.state.Counters {
+			if now.Sub(c.Report.IntervalStart) > retention {
+				if c.Dirty {
+					r.state.ExpiredBytes += c.Report.UploadBytes + c.Report.DownloadBytes
+				}
+				delete(r.state.Counters, id)
+			}
+		}
+	})
+	if err != nil {
 		return recorderFailure{"diagnostic_storage", err}
 	}
 	keys := make([]string, 0, len(snapshot.Counters))
@@ -362,18 +425,16 @@ func (r *Recorder) flush(ctx context.Context, cleanShutdown bool) error {
 		if err := r.sink.ReportNativeUsage(ctx, batch, snapshot.UnrecordedBytes, snapshot.ExpiredBytes, snapshot.Incomplete); err != nil {
 			return r.usageRefused(err)
 		}
-		r.mu.Lock()
-		for i, id := range keys[:count] {
-			value := r.state.Counters[id]
-			if value.Report == batch[i] {
-				value.Dirty = false
-				r.state.Counters[id] = value
+		if _, _, err := r.save(func() {
+			for i, id := range keys[:count] {
+				value := r.state.Counters[id]
+				if value.Report == batch[i] {
+					value.Dirty = false
+					r.state.Counters[id] = value
+				}
 			}
-		}
-		r.state.LastDelivered = time.Now().UTC()
-		acknowledged := r.persistenceSnapshotLocked()
-		r.mu.Unlock()
-		if err := r.persist(acknowledged); err != nil {
+			r.state.LastDelivered = time.Now().UTC()
+		}); err != nil {
 			return recorderFailure{"diagnostic_storage", err}
 		}
 		keys = keys[count:]
@@ -438,12 +499,8 @@ func (r *Recorder) CheckpointAndClose(ctx context.Context) error {
 		return ctx.Err()
 	}
 	r.settle(true)
-	r.mu.Lock()
-	r.state.CleanShutdown = true
-	snapshot := r.persistenceSnapshotLocked()
-	r.mu.Unlock()
 	r.closeFlows()
-	if err := r.persist(snapshot); err != nil {
+	if _, _, err := r.save(func() { r.state.CleanShutdown = true }); err != nil {
 		return recorderFailure{"diagnostic_storage", err}
 	}
 	return nil
