@@ -242,9 +242,13 @@ func (c *Core) NetworkChanged(dnsServers, privateDNS, defaultInterface string, n
 	}
 	networkmonitor.SetDefaultInterface(defaultInterface)
 	if moved {
-		// Kept-alive connections to the server are on the old network: the next call (a reattach's resolve) would wait out its
-		// timeout on one.
-		c.http.CloseIdleConnections()
+		// The connections to the server are on the old network: the next call (a reattach's resolve) would wait out its
+		// timeout on one, and so does the account wait in flight.
+		c.connections.renew()
+	}
+	if replaced && s != nil {
+		s.events.restart()
+		c.presenceChanged() // one that waits to try again tries now
 	}
 	go func() {
 		if s != nil {
