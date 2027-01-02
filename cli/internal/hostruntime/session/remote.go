@@ -254,14 +254,15 @@ func (m *RemoteManager) Interrupt(sessionID string, key InputKey, data byte) boo
 	}{sessionID, key, data}, &out)
 	return err == nil && out.V0
 }
-func (m *RemoteManager) InputSequence(sessionID, clientID, attachmentID string, generation uint64) (uint64, error) {
+func (m *RemoteManager) InputSequence(sessionID string, key InputKey) (uint64, error) {
 	var out struct{ V0 uint64 }
 	err := m.invoke(context.Background(), "InputSequence", struct {
 		Sessionid    string
 		Clientid     string
 		Attachmentid string
 		Generation   uint64
-	}{sessionID, clientID, attachmentID, generation}, &out)
+		Inputowner   string
+	}{sessionID, key.ClientID, key.AttachmentID, key.Generation, key.InputOwner}, &out)
 	return out.V0, err
 }
 func (m *RemoteManager) WriteStream(sessionID, attachmentID string, generation uint64, data []byte) error {

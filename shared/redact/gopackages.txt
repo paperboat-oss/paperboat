@@ -123,6 +123,7 @@ github.com/paperboat-oss/paperboat/cli/internal/hostruntime/workloadbridge
 github.com/paperboat-oss/paperboat/cli/internal/hostruntimecmd
 github.com/paperboat-oss/paperboat/cli/internal/hostruntimeentry
 github.com/paperboat-oss/paperboat/cli/internal/inbox
+github.com/paperboat-oss/paperboat/cli/internal/inputqueue
 github.com/paperboat-oss/paperboat/cli/internal/inspector
 github.com/paperboat-oss/paperboat/cli/internal/lanroute
 github.com/paperboat-oss/paperboat/cli/internal/lanscan

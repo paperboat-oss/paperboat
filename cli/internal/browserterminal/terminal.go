@@ -20,6 +20,7 @@ import (
 
 	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/browserbroadcast"
 	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/protocol"
+	"github.com/paperboat-oss/paperboat/cli/internal/inputqueue"
 	"github.com/paperboat-oss/paperboat/shared/machinechannel"
 	wire "github.com/paperboat-oss/paperboat/shared/recording"
 )
@@ -30,7 +31,6 @@ const (
 	// 16 KiB, sent with no output window: a recording-mode connection reads one segment per request. It also holds
 	// callMaxInFlight Inbox ranges of a machine-mode connection.
 	recordingQueueDepth = 1280
-	terminalInputLimit  = protocol.MaxBinaryFrame - 13
 )
 
 type terminalConfig struct {
@@ -109,7 +109,6 @@ type client struct {
 	streamID        uint32
 	attachmentID    string
 	attachmentLease uint64
-	inputSequence   uint64
 	resizeSequence  uint64
 	cursorRequestID string
 	inspectorReady  bool
@@ -120,8 +119,13 @@ type client struct {
 	attached        bool
 	stopping        atomic.Bool
 	ended           atomic.Bool
-	heard           atomic.Int64  // unix nanos of the last frame from the machine (watchSilence)
-	sent, answered  atomic.Uint64 // the last input sequence queued, and the last the machine answered
+	heard           atomic.Int64 // unix nanos of the last frame from the machine (watchSilence)
+	typing          *typing      // a terminal's; the fields below are this connection's part in it (startTyping)
+	inputOwner      string
+	queue           *inputqueue.Queue
+	typed           chan struct{} // typing waits for writeLoop
+	sentInput       uint64        // writeLoop's: the last record sent
+	answeredInput   atomic.Uint64
 	stalled         atomic.Bool
 	stopOnce        sync.Once
 	keyEvents       chan browserbroadcast.Epoch
@@ -229,6 +233,9 @@ func (connection *client) connectAndServe() error {
 		var requestID string
 		if connection.config.Mode == connectionModeTerminal {
 			var err error
+			if connection.inputOwner, err = connection.typing.open(connection.config.Role == "viewer"); err != nil {
+				return err
+			}
 			if requestID, err = connection.sendAttach(clientTLS, fromSequence, atLiveBoundary); err != nil {
 				return err
 			}
@@ -293,7 +300,6 @@ func (connection *client) connectAndServe() error {
 		connection.streamID = attachState.StreamID
 		connection.attachmentID = attachState.AttachmentID
 		connection.attachmentLease = attachState.AttachmentLease
-		connection.inputSequence = attachState.InputSequence
 		connection.resizeSequence = 0
 		connection.attached = true
 		connection.mu.Unlock()
@@ -327,10 +333,16 @@ func (connection *client) connectAndServe() error {
 	connection.attachState = attachState
 	connection.resynced = make(chan uint64, 1)
 	connection.mu.Unlock()
+	if connection.config.Role != "viewer" {
+		connection.startTyping(attachState)
+	}
 	go connection.writeLoop(clientTLS, ws)
 	first := attachState // a resync later on this connection is a plain screen
 	first.Resumed, first.Gap = attached.resumed, attached.gap
-	connection.emitAttached(first, attachState.InputSequence, attached.screen, attached.sequence)
+	connection.emitAttached(first, attached.screen, attached.sequence)
+	if lost := connection.typing.takeLost(); lost != "" {
+		connection.emit("typing", map[string]any{"lost": lost})
+	}
 	// A resumed page gets the output it missed before the shared feed starts at the boundary, so it arrives in order.
 	for _, frame := range attached.replay {
 		connection.emitOutput(frame)
@@ -341,12 +353,11 @@ func (connection *client) connectAndServe() error {
 
 // emitAttached tells the page its terminal is attached at a coherent screen. A resync on the same connection sends
 // the same event again with a fresh screen; the page resets to it in one paint.
-func (connection *client) emitAttached(attachState terminalAttachState, inputSequence uint64, checkpoint []byte, checkpointSequence uint64) {
+func (connection *client) emitAttached(attachState terminalAttachState, checkpoint []byte, checkpointSequence uint64) {
 	columns, rows := screenSize(checkpoint, attachState)
 	connection.emit("attached", map[string]any{
 		"role":              connection.config.Role,
 		"stream_id":         attachState.StreamID,
-		"input_sequence":    strconv.FormatUint(inputSequence, 10),
 		"from_sequence":     strconv.FormatUint(attachState.ReplayFrom, 10),
 		"to_sequence":       strconv.FormatUint(attachState.ReplayTo, 10),
 		"earliest_sequence": strconv.FormatUint(attachState.EarliestSequence, 10),
@@ -392,7 +403,7 @@ func (connection *client) sendAttach(writer io.Writer, fromSequence uint64, atLi
 	if err != nil {
 		return "", err
 	}
-	payload, err := json.Marshal(map[string]any{"action": "attach", "session_id": connection.config.TerminalSessionID, "name": connection.config.TerminalName, "from_sequence": fromSequence, "at_live_boundary": atLiveBoundary})
+	payload, err := json.Marshal(map[string]any{"action": "attach", "session_id": connection.config.TerminalSessionID, "name": connection.config.TerminalName, "from_sequence": fromSequence, "at_live_boundary": atLiveBoundary, "input_owner": connection.inputOwner})
 	if err != nil {
 		return "", err
 	}
@@ -559,7 +570,7 @@ func (connection *client) readTerminalStream(stream io.Reader) error {
 			}
 			_ = json.Unmarshal(frame.Payload, &event)
 			if event.Event == "terminal_input_result" {
-				connection.answered.Store(event.Input)
+				connection.takeAnswer(event.Input)
 			}
 			if event.Event == wire.EventStreamEnd && connection.config.Mode == connectionModeRecording && connection.page.replayContinues() {
 				continue
@@ -743,34 +754,12 @@ func (connection *client) readBroadcast(ws *wsConn, machinePublic ed25519.Public
 	}
 }
 
-func (connection *client) sendInput(data []byte) error {
-	connection.mu.Lock()
-	defer connection.mu.Unlock()
-	if !connection.attached || connection.tls == nil || connection.stopping.Load() {
-		return net.ErrClosed
-	}
+// sendInput takes typing in; it reaches the program once, over this connection or a later one.
+func (connection *client) sendInput(done <-chan struct{}, data []byte) (int, error) {
 	if connection.config.Role == "viewer" {
-		return errors.New("viewer input is disabled")
+		return 0, errors.New("viewer input is disabled")
 	}
-	sequence := connection.inputSequence
-	item := terminalWrite{kind: appKindBinary, input: true}
-	for len(data) > 0 {
-		count := min(len(data), terminalInputLimit)
-		sequence++
-		encoded, err := protocol.EncodeTerminalInput(protocol.TerminalInputFrame{StreamID: connection.streamID, Sequence: sequence, Data: data[:count]}, nil)
-		if err != nil {
-			return err
-		}
-		item.payloads = append(item.payloads, encoded)
-		item.bytes += len(encoded) + 5
-		data = data[count:]
-	}
-	if err := connection.writes.enqueue(item); err != nil {
-		return err
-	}
-	connection.inputSequence = sequence
-	connection.sent.Store(sequence)
-	return nil
+	return connection.typing.add(done, data)
 }
 
 func (connection *client) sendResize(columns, rows uint16) error {
@@ -834,7 +823,13 @@ func (connection *client) writeLoop(writer io.Writer, ws *wsConn) {
 			ws.fileRecords.Store(false)
 		}
 		if err != nil {
-			connection.writes.dropped(item)
+			fail(err)
+		}
+		return err == nil
+	}
+	typed := func() bool {
+		err := connection.writeTyped(func(payload []byte) error { return writeApplicationFrame(writer, appKindBinary, payload) })
+		if err != nil {
 			fail(err)
 		}
 		return err == nil
@@ -843,7 +838,12 @@ func (connection *client) writeLoop(writer io.Writer, ws *wsConn) {
 		select {
 		case <-ws.done:
 			return
-		case item := <-connection.writes.items: // typing goes ahead of a file
+		case <-connection.typed: // typing goes ahead of a file
+			if !typed() {
+				return
+			}
+			continue
+		case item := <-connection.writes.items:
 			ok := write(item)
 			connection.writes.release(item)
 			if !ok {
@@ -859,6 +859,11 @@ func (connection *client) writeLoop(writer io.Writer, ws *wsConn) {
 			ok := write(item)
 			connection.writes.release(item)
 			if !ok {
+				return
+			}
+			continue
+		case <-connection.typed:
+			if !typed() {
 				return
 			}
 			continue
@@ -933,11 +938,11 @@ func (connection *client) requestScreen() error {
 // finishResync paints the fresh screen and moves the shared-output cursor to its boundary.
 func (connection *client) finishResync(checkpoint []byte, boundary uint64) {
 	connection.mu.Lock()
-	state, inputSequence := connection.attachState, connection.inputSequence
+	state := connection.attachState
 	connection.screenRequestID = ""
 	resynced := connection.resynced
 	connection.mu.Unlock()
-	connection.emitAttached(state, inputSequence, checkpoint, boundary)
+	connection.emitAttached(state, checkpoint, boundary)
 	select {
 	case <-resynced:
 	default:

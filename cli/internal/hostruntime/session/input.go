@@ -47,6 +47,9 @@ type InputKey struct {
 	// InputSequence.
 	InputSequence uint64
 	InputID       string
+	// InputOwner names typing that goes on over several attachments, each with an id of its own (a browser's): its
+	// sequence and its decisions belong to this name, not to the client and the attachment.
+	InputOwner string `json:",omitempty"`
 	// Lease is the attach the input came through (0: not checked). It is no part of the input's identity.
 	Lease uint64
 }
@@ -77,7 +80,16 @@ type InputJournal struct {
 type inputCursor struct {
 	clientID     string
 	attachmentID string
+	inputOwner   string
 	generation   uint64
+}
+
+// cursor is whose sequence key counts in.
+func (key InputKey) cursor() inputCursor {
+	if key.InputOwner != "" {
+		return inputCursor{inputOwner: key.InputOwner, generation: key.Generation}
+	}
+	return inputCursor{clientID: key.ClientID, attachmentID: key.AttachmentID, generation: key.Generation}
 }
 
 func NewBoundedInputJournal(generation uint64, max int) *InputJournal {
@@ -124,10 +136,10 @@ func (j *InputJournal) Write(key InputKey, data []byte, writer InputWriter) (Inp
 // writeHeld is Write for input whose link must still hold its attachment when the input is recorded, so that nothing is
 // added behind the LastSequence a newer link was given.
 func (j *InputJournal) writeHeld(key InputKey, data []byte, writer InputWriter, held func() error) (InputDecision, error) {
-	key, legacy := normalizeInputKey(key)
 	if key.ClientID == "" || key.AttachmentID == "" || key.Generation == 0 || (key.InputSequence == 0 && key.InputID == "") || writer == nil {
 		return InputDecision{}, ErrInvalidInput
 	}
+	key, legacy := normalizeInputKey(key)
 	hash := sha256.Sum256(data)
 	j.mu.Lock()
 	if previous, ok := j.decisions[key]; ok {
@@ -149,11 +161,13 @@ func (j *InputJournal) writeHeld(key InputKey, data []byte, writer InputWriter, 
 		j.mu.Unlock()
 		return InputDecision{}, &StaleGenerationError{CurrentGeneration: current}
 	}
-	cursor := inputCursor{clientID: key.ClientID, attachmentID: key.AttachmentID, generation: key.Generation}
+	cursor := key.cursor()
 	last := j.last[cursor]
 	if key.InputSequence != 0 {
 		if last != 0 {
-			if previous, ok := j.decisions[InputKey{ClientID: key.ClientID, AttachmentID: key.AttachmentID, Generation: key.Generation, InputSequence: last}]; ok && previous.Status == InputUncertain {
+			before := key
+			before.InputSequence = last
+			if previous, ok := j.decisions[before]; ok && previous.Status == InputUncertain {
 				j.mu.Unlock()
 				return InputDecision{}, ErrInputUncertain
 			}
@@ -243,14 +257,17 @@ func (j *InputJournal) Query(key InputKey) (InputDecision, error) {
 // LastSequence returns the highest durable sequence for one terminal input
 // identity. A reconnect uses it to resume at the next sequence without
 // replaying an input whose delivery result is unknown.
-func (j *InputJournal) LastSequence(clientID, attachmentID string, generation uint64) uint64 {
+func (j *InputJournal) LastSequence(key InputKey) uint64 {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	return j.last[inputCursor{clientID: clientID, attachmentID: attachmentID, generation: generation}]
+	return j.last[key.cursor()]
 }
 
 func normalizeInputKey(key InputKey) (InputKey, bool) {
 	key.Lease = 0
+	if key.InputOwner != "" {
+		key.ClientID, key.AttachmentID = "", ""
+	}
 	if key.InputSequence != 0 {
 		key.InputID = ""
 		return key, false

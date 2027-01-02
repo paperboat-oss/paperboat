@@ -24,7 +24,6 @@ import (
 const (
 	// pbOutputLimit is how much received output waits for the local terminal before the connection stops taking more.
 	pbOutputLimit = 1 << 20
-	pbWriteChunk  = 32 << 10
 	// pbLastOutputWait bounds the wait for output that is still on its way when the shell has exited.
 	pbLastOutputWait = 2 * time.Second
 	pbLeaveWait      = time.Second
@@ -41,9 +40,8 @@ const (
 	errOtherMachine   = Refusal("This is not the machine the terminal runs on: its identity did not verify, so nothing was sent.")
 )
 
-// What a person is told about their typing once the terminal is back.
+// What a person is told about typing that did not reach the program.
 const (
-	inputNotSent   = "What you typed while disconnected was not sent."
 	inputUncertain = "What you typed while disconnected may not have arrived."
 )
 
@@ -61,6 +59,8 @@ type Joiner struct {
 	size atomic.Uint32 // of the local window, rows<<16 | columns; 0: not known
 	mu   sync.Mutex
 	last *Terminal // the latest that was attached
+
+	typing typing // over every connection of this join
 }
 
 // attached makes t the latest attachment and returns what its person is told below the screen.
@@ -75,11 +75,6 @@ func (j *Joiner) attached(t *Terminal) string {
 	notice := ""
 	if last.ViewOnly() != t.ViewOnly() && j.RoleNotice != nil {
 		notice += "\r\n[" + j.RoleNotice(t.ViewOnly()) + "]"
-	}
-	if last.client.writes.lostInput.Load() {
-		notice += "\r\n[" + inputNotSent + "]"
-	} else if last.client.sent.Load() > last.client.answered.Load() {
-		notice += "\r\n[" + inputUncertain + "]"
 	}
 	if notice != "" {
 		notice += "\r\n"
@@ -133,7 +128,7 @@ func (j *Joiner) Dial(ctx context.Context) (*Terminal, error) {
 	}
 	t := &Terminal{joiner: j, again: j.joined(), attached: make(chan struct{}), done: make(chan struct{}), stopped: make(chan struct{})}
 	t.changed = sync.NewCond(&t.mu)
-	t.client = &client{identity: identity, config: config, writes: newTerminalWriterQueue(), page: noPage{}, event: t.event,
+	t.client = &client{identity: identity, config: config, writes: newTerminalWriterQueue(), typing: &j.typing, page: noPage{}, event: t.event,
 		dial: func(depth int) (*wsConn, error) { return openPBSocket(ctx, config, j.Origin, j.Transport, depth) }}
 	go func() {
 		defer close(t.stopped)
@@ -195,6 +190,11 @@ func (t *Terminal) event(kind string, values map[string]any) {
 		t.output = append(t.output, data...)
 		t.next = next
 		t.changed.Broadcast()
+	case "typing":
+		t.mu.Lock()
+		t.output = append(t.output, "\r\n["+inputUncertain+"]\r\n"...)
+		t.changed.Broadcast()
+		t.mu.Unlock()
 	case "state":
 		t.ended(values)
 	}
@@ -290,27 +290,15 @@ func (t *Terminal) Write(p []byte) (int, error) {
 	if t.ViewOnly() {
 		return len(p), nil // typed just as the role changed: it stays here
 	}
-	sent := 0
-	for sent < len(p) {
-		chunk := p[sent:min(len(p), sent+pbWriteChunk)]
-		err := t.client.sendInput(chunk)
-		if err == nil {
-			sent += len(chunk)
-			continue
-		}
-		if errors.Is(err, errWriteQueueFull) {
-			select {
-			case <-t.client.writes.room:
-				continue
-			case <-t.done:
-			}
-		}
-		if sent == 0 {
-			return 0, tunnel.ErrInputNotSent
-		}
+	sent, err := t.client.sendInput(t.done, p)
+	switch {
+	case err == nil:
+		return sent, nil
+	case sent == 0:
+		return 0, tunnel.ErrInputNotSent
+	default:
 		return sent, tunnel.ErrTransportLost
 	}
-	return sent, nil
 }
 
 func (t *Terminal) Resize(rows, cols uint16) error {

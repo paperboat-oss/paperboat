@@ -44,6 +44,7 @@ export const connectConfig = (
     | {
         terminal_session_id: string
         terminal_name?: string
+        typing?: string
         role: string
         from_sequence: string
         at_live_boundary: boolean

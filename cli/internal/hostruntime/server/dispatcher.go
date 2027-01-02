@@ -256,11 +256,24 @@ func (d *Dispatcher) mayType(authorization Authorization, sessionID, attachmentI
 	return !(authorization.ClientID == "" || sessionID == "" || attachmentID == "" || generation == 0 || isGenerationBoundTerminal(authorization) && generation != authorization.TerminalGeneration || (authorization.SessionID != "" && authorization.SessionID != sessionID) || authorization.TerminalRole == TerminalRoleViewer || isGenerationBoundTerminal(authorization) && (!browserAttachmentMatches(authorization, attachmentID) || !d.config.Sessions.AttachmentOwnedBy(sessionID, attachmentID, authorization.AccountID, authorization.ClientID)))
 }
 
+// inputKey is the identity of one input. A browser gets a new attachment id with every ticket, so what it sends again
+// on its next connection is known by the name its page gave its typing, which counts only within the signed account.
+func inputKey(authorization Authorization, attachmentID string, lease, generation, sequence uint64) session.InputKey {
+	key := session.InputKey{ClientID: authorization.ClientID, AttachmentID: attachmentID, Lease: lease, Generation: generation, InputSequence: sequence}
+	if authorization.InputOwner != "" {
+		key.InputOwner = authorization.AccountID + "/" + authorization.InputOwner
+	}
+	return key
+}
+
+// maxInputOwner bounds the name a page gives its typing.
+const maxInputOwner = 128
+
 func (d *Dispatcher) HandleTerminalInput(_ context.Context, authorization Authorization, sessionID, attachmentID string, lease, generation, inputSequence uint64, data []byte) (session.InputDecision, error) {
 	if !d.mayType(authorization, sessionID, attachmentID, generation) {
 		return session.InputDecision{InputSequence: inputSequence}, session.ErrInvalidInput
 	}
-	decision, err := d.config.Sessions.Write(sessionID, session.InputKey{ClientID: authorization.ClientID, AttachmentID: attachmentID, Lease: lease, Generation: generation, InputSequence: inputSequence}, data)
+	decision, err := d.config.Sessions.Write(sessionID, inputKey(authorization, attachmentID, lease, generation, inputSequence), data)
 	if decision.InputSequence == 0 {
 		decision.InputSequence = inputSequence
 	}
@@ -270,7 +283,7 @@ func (d *Dispatcher) HandleTerminalInput(_ context.Context, authorization Author
 // InterruptTerminalInput delivers a lone interrupt key ahead of input still queued for the stream; the key's own
 // input frame follows in order and is answered from the journal.
 func (d *Dispatcher) InterruptTerminalInput(_ context.Context, authorization Authorization, sessionID, attachmentID string, lease, generation, inputSequence uint64, data byte) bool {
-	return d.mayType(authorization, sessionID, attachmentID, generation) && d.config.Sessions.Interrupt(sessionID, session.InputKey{ClientID: authorization.ClientID, AttachmentID: attachmentID, Lease: lease, Generation: generation, InputSequence: inputSequence}, data)
+	return d.mayType(authorization, sessionID, attachmentID, generation) && d.config.Sessions.Interrupt(sessionID, inputKey(authorization, attachmentID, lease, generation, inputSequence), data)
 }
 
 func (d *Dispatcher) HandleTerminalACK(_ context.Context, authorization Authorization, sessionID, attachmentID string, nextSequence uint64) error {
@@ -744,6 +757,10 @@ func (d *Dispatcher) terminal(ctx context.Context, authorization Authorization, 
 				return failure("not_found_or_forbidden")
 			}
 			attachmentID = authorization.BrowserAttachmentID
+			if len(request.InputOwner) > maxInputOwner {
+				return failure("invalid_request")
+			}
+			authorization.InputOwner = request.InputOwner
 		}
 		if attachmentID == "" {
 			attachmentID = d.randomID()
@@ -759,7 +776,7 @@ func (d *Dispatcher) terminal(ctx context.Context, authorization Authorization, 
 		attachResponse := newTerminalAttachResponse(attachmentID, value)
 		attachResponse.Session.Snapshot = seen(value.Snapshot)
 		d.attachedRecording(authorization, request.SessionID, request.Name, &attachResponse)
-		if attachResponse.InputSequence, err = d.config.Sessions.InputSequence(request.SessionID, authorization.ClientID, attachmentID, value.Snapshot.Generation); err != nil {
+		if attachResponse.InputSequence, err = d.config.Sessions.InputSequence(request.SessionID, inputKey(authorization, attachmentID, 0, value.Snapshot.Generation, 0)); err != nil {
 			errorreport.Current().ObserveFailure(ctx, "paperboat-daemon", "sessions", "input_sequence", "terminal_session_failed", err)
 			if participantBound {
 				_ = d.config.Sessions.DetachAttachment(request.SessionID, attachmentID, value.AttachmentLease)

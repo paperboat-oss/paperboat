@@ -75,6 +75,7 @@ type wireEdge struct {
 	machine    string // the machine's own listener
 	cutShakes  atomic.Int32
 	deaf       atomic.Bool // what pb sends is lost, as on a network that died
+	mute       atomic.Bool // and what the machine sends to it alone
 	mu         sync.Mutex
 	admissions map[string]drainTicket // by ticket subprotocol
 	browsers   map[*websocket.Conn]string
@@ -161,7 +162,10 @@ func (e *wireEdge) bridge(w http.ResponseWriter, r *http.Request) {
 		defer browser.CloseNow()
 		for {
 			_, record, err := machine.Read(ctx)
-			if err != nil || browser.Write(ctx, websocket.MessageBinary, append([]byte{0}, record...)) != nil {
+			if err != nil {
+				return
+			}
+			if !e.mute.Load() && browser.Write(ctx, websocket.MessageBinary, append([]byte{0}, record...)) != nil {
 				return
 			}
 		}
@@ -186,6 +190,28 @@ func (e *wireEdge) hangUp() {
 	}
 }
 
+// issuedTickets numbers the tickets: each has an attachment of its own, as the server's do.
+var issuedTickets atomic.Int64
+
+// joiner is a person's pb at this edge. The ticket says role, and the machine is told scope.
+func (e *wireEdge) joiner(t *testing.T, m *drainMachine, role *string, scope func() string) *Joiner {
+	return &Joiner{SessionID: m.created.ID, Origin: "https://console.example.test", Transport: e.server.Client().Transport,
+		RoleNotice: func(viewOnly bool) string {
+			return map[bool]string{true: "now watching", false: "now typing"}[viewOnly]
+		},
+		Ticket: func(_ context.Context, key string) (api.TerminalTicket, error) {
+			secret := make([]byte, 32)
+			_, _ = rand.Read(secret)
+			ticket := terminalprotocol.BrowserTicketPrefix + base64.RawURLEncoding.EncodeToString(secret)
+			e.mu.Lock()
+			e.admissions[ticket] = m.scopedTicket(t, int(issuedTickets.Add(1)), key, scope())
+			e.mu.Unlock()
+			root := accountRootKeyID(m.rootPublic)
+			return api.TerminalTicket{StreamURL: "wss://" + e.server.Listener.Addr().String() + "/v1/browser-terminal", Subprotocols: []string{websocketSubprotocol, ticket},
+				Role: *role, OwnerAccountID: drainAccount, MachineID: drainMachineID, RootKeyID: root, RootPublicKey: base64.RawURLEncoding.EncodeToString(m.rootPublic), RootFingerprint: root[4:]}, nil
+		}}
+}
+
 // TestPBJoinsASharedTerminal is pb's side with a real machine, on every system pb runs on: what a person sees when the
 // connection is lost, at each point it can be.
 func TestPBJoinsASharedTerminal(t *testing.T) {
@@ -208,28 +234,10 @@ func TestPBJoinsASharedTerminal(t *testing.T) {
 	open("joined")
 	edge := newWireEdge(t, ctx, m, m.terminalID)
 
-	issued := 0
-	joiner := func(e *wireEdge, role *string) *Joiner {
-		return &Joiner{SessionID: m.created.ID, Origin: "https://console.example.test", Transport: e.server.Client().Transport,
-			RoleNotice: func(viewOnly bool) string {
-				return map[bool]string{true: "now watching", false: "now typing"}[viewOnly]
-			},
-			Ticket: func(_ context.Context, key string) (api.TerminalTicket, error) {
-				secret := make([]byte, 32)
-				_, _ = rand.Read(secret)
-				ticket := terminalprotocol.BrowserTicketPrefix + base64.RawURLEncoding.EncodeToString(secret)
-				issued++
-				scope := map[string]string{"viewer": "terminal:view", "interactive": "terminal:control"}[*role]
-				e.mu.Lock()
-				e.admissions[ticket] = m.scopedTicket(t, issued, key, scope)
-				e.mu.Unlock()
-				root := accountRootKeyID(m.rootPublic)
-				return api.TerminalTicket{StreamURL: "wss://" + e.server.Listener.Addr().String() + "/v1/browser-terminal", Subprotocols: []string{websocketSubprotocol, ticket},
-					Role: *role, OwnerAccountID: drainAccount, MachineID: drainMachineID, RootKeyID: root, RootPublicKey: base64.RawURLEncoding.EncodeToString(m.rootPublic), RootFingerprint: root[4:]}, nil
-			}}
-	}
 	role := "interactive"
-	person := joiner(edge, &role)
+	scopes := map[string]string{"viewer": "terminal:view", "interactive": "terminal:control"}
+	scope := func() string { return scopes[role] }
+	person := edge.joiner(t, m, &role, scope)
 	dial := func() (*Terminal, *pbReader) {
 		t.Helper()
 		terminal, err := person.Dial(ctx)
@@ -271,7 +279,7 @@ func TestPBJoinsASharedTerminal(t *testing.T) {
 	say(terminal, "hello")
 	seen.wait(t, ctx, "said-hello")
 	// The output can arrive before the answer to the typing itself.
-	for terminal.client.sent.Load() > terminal.client.answered.Load() {
+	for len(terminal.client.queue.After(0)) > 0 {
 		if ctx.Err() != nil {
 			t.Fatal("the typing was never answered")
 		}
@@ -303,18 +311,17 @@ func TestPBJoinsASharedTerminal(t *testing.T) {
 	lose(terminal)
 	edge.deaf.Store(false)
 	terminal, seen = dial()
-	shows(seen, inputUncertain)
 	say(terminal, "after")
 	seen.wait(t, ctx, "said-after")
-	if strings.Contains(seen.all.String(), "said-lost") {
-		t.Fatal("typing was sent again")
+	if all := seen.all.String(); strings.Count(all, "said-lost") != 1 || strings.Contains(all, "What you typed") {
+		t.Fatalf("typing of a lost connection did not arrive once: %q", all)
 	}
 
 	// Somebody between who shows the machine's identity but has not its key.
 	_, other := mustKey(t)
 	impostor := m.terminalID
 	impostor.TLSCertificate = tls.Certificate{Certificate: m.terminalID.TLSCertificate.Certificate, PrivateKey: other}
-	if _, err := joiner(newWireEdge(t, ctx, m, impostor), &role).Dial(ctx); !errors.Is(err, errOtherMachine) || errors.Is(err, tunnel.ErrTransportLost) {
+	if _, err := newWireEdge(t, ctx, m, impostor).joiner(t, m, &role, scope).Dial(ctx); !errors.Is(err, errOtherMachine) || errors.Is(err, tunnel.ErrTransportLost) {
 		t.Fatalf("a machine without its key: %v", err)
 	}
 
@@ -323,24 +330,5 @@ func TestPBJoinsASharedTerminal(t *testing.T) {
 	}
 	if code, err := terminal.Wait(); code != 7 || err != nil {
 		t.Fatalf("the shell's end = %d, %v", code, err)
-	}
-}
-
-func TestTypingDroppedWithItsConnectionIsKnown(t *testing.T) {
-	q := newTerminalWriterQueue()
-	if err := q.enqueue(terminalWrite{bytes: 1}); err != nil {
-		t.Fatal(err)
-	}
-	q.close()
-	if q.lostInput.Load() {
-		t.Fatal("a resize is not typing")
-	}
-	q = newTerminalWriterQueue()
-	if err := q.enqueue(terminalWrite{bytes: 1, input: true}); err != nil {
-		t.Fatal(err)
-	}
-	q.close()
-	if !q.lostInput.Load() {
-		t.Fatal("dropped typing is not known")
 	}
 }

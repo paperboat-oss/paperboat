@@ -90,6 +90,8 @@ type Authorization struct {
 	// ControlPlane is a connection on the plain route the server reaches through an edge: it is told nothing private.
 	ControlPlane        bool
 	BrowserAttachmentID string
+	// InputOwner is the name a browser's page gave its typing in its attach; see inputKey.
+	InputOwner string
 	// BrowserCarrier is the runtime carrier a browser connection arrived on: its shared output goes out there.
 	BrowserCarrier   string
 	PolicyGeneration uint64

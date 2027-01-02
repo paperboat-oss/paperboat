@@ -35,6 +35,8 @@ export type BrowserTerminalEvent = {
   payload?: unknown
   /** `attached` events: the session's live recording (shared/recording State), or null. */
   recording?: unknown
+  /** `typing` events: what became of typing that did not reach the program for sure. */
+  lost?: "unconfirmed"
   /** `probe` events: the request id `probe()` returned. */
   request_id?: string
 }

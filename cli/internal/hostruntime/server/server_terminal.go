@@ -377,6 +377,9 @@ func (s *terminalConnectionState) bind(authorization Authorization, frame protoc
 	binding := &terminalStreamBinding{authorization: authorization}
 	if frame.Capability == "terminal.v1" && decodeStrict(frame.Payload, &request) == nil && request.Action == "attach" && json.Unmarshal(outcome.Result, &response) == nil && request.SessionID != "" && response.AttachmentID != "" && response.Session.Snapshot.Generation != 0 {
 		binding.kind, binding.sessionID, binding.attachmentID, binding.generation, binding.inputSequence = "terminal", request.SessionID, response.AttachmentID, response.Session.Snapshot.Generation, response.InputSequence
+		if authorization.BrowserTerminal {
+			binding.authorization.InputOwner = request.InputOwner
+		}
 	} else if frame.Capability == "config.compare.v1" {
 		binding.kind = "config_compare"
 	} else if frame.Capability == recording.Capability {

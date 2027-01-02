@@ -16,7 +16,8 @@ var browserRuntime = struct {
 	sync.Mutex
 	identities  map[string]*browserIdentity
 	connections map[string]*browserTerminal
-}{identities: make(map[string]*browserIdentity), connections: make(map[string]*browserTerminal)}
+	typings     map[string]*typing // by the page's key for it and the terminal
+}{identities: make(map[string]*browserIdentity), connections: make(map[string]*browserTerminal), typings: make(map[string]*typing)}
 
 // Serve gives the page its terminal API and never returns.
 func Serve() {
@@ -67,6 +68,45 @@ func getConnection(id string) *browserTerminal {
 	browserRuntime.Lock()
 	defer browserRuntime.Unlock()
 	return browserRuntime.connections[id]
+}
+
+// typingLimit is how many terminals' typing is kept; past it, those without a connection and with nothing waiting go.
+const typingLimit = 64
+
+// pageTyping is the typing that goes on over each connection with this key; connectionID is the newest.
+func pageTyping(key, connectionID string) *typing {
+	browserRuntime.Lock()
+	defer browserRuntime.Unlock()
+	kept := browserRuntime.typings[key]
+	if kept == nil {
+		if len(browserRuntime.typings) >= typingLimit {
+			for other, t := range browserRuntime.typings {
+				t.mu.Lock()
+				waiting := t.waitingLocked()
+				t.mu.Unlock()
+				if browserRuntime.connections[t.connection] == nil && !waiting {
+					delete(browserRuntime.typings, other)
+				}
+			}
+		}
+		kept = &typing{}
+		browserRuntime.typings[key] = kept
+	}
+	kept.connection = connectionID
+	return kept
+}
+
+// endedTyping is the typing of a connection that is over and was the newest of its terminal: a key the page sent before
+// it heard of the end waits for the next one.
+func endedTyping(connectionID string) *typing {
+	browserRuntime.Lock()
+	defer browserRuntime.Unlock()
+	for _, t := range browserRuntime.typings {
+		if t.connection == connectionID {
+			return t
+		}
+	}
+	return nil
 }
 
 func stringProperty(value js.Value, name string) string {

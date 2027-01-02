@@ -3421,6 +3421,7 @@ input_deadline
 input_failed
 input_id_conflict
 input_limit
+input_owner
 input_rejected
 input_schema
 input_sequence
@@ -3428,6 +3429,7 @@ input_to_next_output
 input_uncertain
 input_unconfirmed
 input_unknown
+inputqueue
 inputs
 insecure
 insert

@@ -346,11 +346,12 @@ func ServeRemoteCall(ctx context.Context, m Service, op string, body json.RawMes
 			Clientid     string
 			Attachmentid string
 			Generation   uint64
+			Inputowner   string
 		}
 		if err := decodeRemoteRequest(body, &args); err != nil {
 			return nil, ErrInvalidSession
 		}
-		v0, err := m.InputSequence(args.Sessionid, args.Clientid, args.Attachmentid, args.Generation)
+		v0, err := m.InputSequence(args.Sessionid, InputKey{ClientID: args.Clientid, AttachmentID: args.Attachmentid, Generation: args.Generation, InputOwner: args.Inputowner})
 		if err != nil {
 			return nil, err
 		}

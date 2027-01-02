@@ -257,7 +257,7 @@ func (d *Dispatcher) resumeTerminal(authorization Authorization, request termina
 	}
 	authorization.Resume.resumed.Store(true)
 	response := newTerminalAttachResponse(request.AttachmentID, value)
-	if response.InputSequence, err = d.config.Sessions.InputSequence(request.SessionID, authorization.ClientID, request.AttachmentID, value.Snapshot.Generation); err != nil {
+	if response.InputSequence, err = d.config.Sessions.InputSequence(request.SessionID, inputKey(authorization, request.AttachmentID, 0, value.Snapshot.Generation, 0)); err != nil {
 		errorreport.Current().ObserveFailure(context.Background(), "paperboat-daemon", "sessions", "input_sequence", "terminal_resume_failed", err)
 		return domainResult(nil, err)
 	}

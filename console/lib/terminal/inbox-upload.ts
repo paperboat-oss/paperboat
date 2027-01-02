@@ -40,8 +40,11 @@ export type Ticket<Role extends string = TerminalRole> = {
   root_fingerprint: string
 }
 
-/** name: what the person calls the terminal; the machine seals it into a recording made of it. */
-export type ConnectionSession = { id: string; machineId: string; name?: string }
+/**
+ * name: what the person calls the terminal; the machine seals it into a recording made of it. typing: the page's key for
+ * what is typed here: connections with the same key go on with it, so a key that was under way is sent again, once.
+ */
+export type ConnectionSession = { id: string; machineId: string; name?: string; typing?: string }
 
 /**
  * Checks a ticket against what it was asked for and the machine's pinned key; builds the worker's connect config. A
@@ -85,6 +88,7 @@ async function ticketConnectConfig(
         ? {
             terminal_session_id: session.id,
             terminal_name: session.name,
+            typing: session.typing,
             role: ticket.role,
             from_sequence: fromSequence,
             // A first attach joins at the live boundary; a reattach from the page's sequence asks the host to resume.

@@ -998,7 +998,7 @@ func TestKeysAreTypedOnceAcrossAWorkerRestart(t *testing.T) {
 		want += fmt.Sprintf("%d\n", sequence)
 	}
 	after := worker()
-	last, err := after.InputSequence(created.ID, "cli", "att", created.Generation)
+	last, err := after.InputSequence(created.ID, session.InputKey{ClientID: "cli", AttachmentID: "att", Generation: created.Generation})
 	if err != nil || last != 20 {
 		t.Fatalf("last sequence after the restart = %d, %v", last, err)
 	}

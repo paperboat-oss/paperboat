@@ -53,7 +53,7 @@ test("a ticket for this terminal opens the connection with the pinned key, and e
   const { browser, calls, emit } = fakeBrowser()
   const seen: string[] = []
   const opened = await openBrowserConnection(browser, {
-    session,
+    session: { ...session, typing: "typing_1" },
     fromSequence: "7",
     fetchTicket: async (key) => (expect(key).toBe("sha"), ticket()),
     onEvent: (id, pin) => seen.push(`${id}:${pin.rootKeyID}`),
@@ -62,6 +62,7 @@ test("a ticket for this terminal opens the connection with the pinned key, and e
   // A reattach from the page's sequence asks to resume (not the live boundary); a first attach joins at the boundary.
   expect(calls.config).toMatchObject({
     terminal_session_id: "term_1",
+    typing: "typing_1", // the key goes on with what was typed over the connection before
     from_sequence: "7",
     at_live_boundary: false,
     root_key_id: "root_1",

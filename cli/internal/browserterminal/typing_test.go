@@ -1,0 +1,134 @@
+package browserterminal
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/protocol"
+)
+
+// typingLink is one connection of kept to a machine that runs generation and had its input up to last.
+type typingLink struct {
+	*client
+	t    *testing.T
+	told []string
+}
+
+func linkTyping(t *testing.T, kept *typing, generation, last uint64) *typingLink {
+	t.Helper()
+	if name, err := kept.open(false); err != nil || name == "" {
+		t.Fatalf("name %q, %v", name, err)
+	}
+	link := &typingLink{t: t}
+	link.client = &client{typing: kept, event: func(_ string, values map[string]any) { link.told = append(link.told, values["lost"].(string)) }}
+	link.startTyping(terminalAttachState{Generation: generation, InputSequence: last})
+	return link
+}
+
+func (l *typingLink) say(text string) {
+	l.t.Helper()
+	over := make(chan struct{})
+	close(over) // as the page: never waits
+	if n, err := l.sendInput(over, []byte(text)); n != len(text) || err != nil {
+		l.t.Fatalf("typed %q: %d, %v", text, n, err)
+	}
+}
+
+// sends is what leaves now, each with its number.
+func (l *typingLink) sends(want ...string) {
+	l.t.Helper()
+	var sent []string
+	if err := l.writeTyped(func(payload []byte) error {
+		frame, err := protocol.DecodeTerminalInput(payload)
+		sent = append(sent, fmt.Sprintf("%d:%s", frame.Sequence, frame.Data))
+		return err
+	}); err != nil {
+		l.t.Fatal(err)
+	}
+	if !slices.Equal(sent, want) {
+		l.t.Fatalf("sent %q, want %q", sent, want)
+	}
+}
+
+func TestTypingGoesAgainUntilItIsAnswered(t *testing.T) {
+	kept := &typing{}
+	first := linkTyping(t, kept, 1, 0)
+	first.say("a")
+	first.sends("1:a")
+	second := linkTyping(t, kept, 1, 0) // nothing had arrived
+	first.say("b")                      // typed before the page heard of the new connection
+	first.sends()
+	second.sends("1:a", "2:b")
+	third := linkTyping(t, kept, 1, 1) // lost again before an answer; the first had arrived
+	third.sends("1:a", "2:b")
+	third.takeAnswer(1)
+	third.takeAnswer(2)
+	linkTyping(t, kept, 1, 2).sends()
+	if told := slices.Concat(first.told, second.told, third.told); len(told) != 0 || kept.takeLost() != "" {
+		t.Fatalf("typing that arrived is called lost: %q", told)
+	}
+}
+
+// A machine that answers nothing for long costs no key, and a Ctrl-C does not wait for its answers.
+func TestTypingIntoASilentMachineIsKept(t *testing.T) {
+	kept := &typing{}
+	link := linkTyping(t, kept, 1, 0)
+	var all strings.Builder
+	sent := func(want int) {
+		t.Helper()
+		count := 0
+		if err := link.writeTyped(func([]byte) error { count++; return nil }); err != nil || count != want {
+			t.Fatalf("%d records left, want %d (%v)", count, want, err)
+		}
+	}
+	for i := range 2000 {
+		key := string(rune('a' + i%26))
+		all.WriteString(key)
+		link.say(key)
+		sent(map[bool]int{true: 1}[i < typingInFlight])
+	}
+	link.say("\x03")
+	sent(2)
+	again := linkTyping(t, kept, 1, 0)
+	var got strings.Builder
+	if err := again.writeTyped(func(payload []byte) error {
+		frame, err := protocol.DecodeTerminalInput(payload)
+		got.Write(frame.Data)
+		return err
+	}); err != nil || got.String() != all.String()+"\x03" {
+		t.Fatalf("%d of %d keys went again (%v)", got.Len(), all.Len()+1, err)
+	}
+}
+
+// What was typed for a program that has ended, perhaps a password, is never typed into the next one, and is told.
+func TestTypingForAnEndedProgramIsNotGivenToTheNext(t *testing.T) {
+	kept := &typing{}
+	linkTyping(t, kept, 1, 0).say("secret")
+	next := linkTyping(t, kept, 2, 0)
+	next.sends()
+	if lost := kept.takeLost(); lost != typingUnconfirmed {
+		t.Fatalf("told %q", lost)
+	}
+	next.say("x")
+	next.sends("1:x")
+}
+
+// Who may only watch sends nothing, also not once they may type again; that typing has a name of its own, so a key still
+// on its way over an old connection takes no number of it.
+func TestTypingOfAViewerIsGivenUp(t *testing.T) {
+	kept := &typing{}
+	before, _ := kept.open(false)
+	linkTyping(t, kept, 1, 0).say("a")
+	if name, err := kept.open(true); name != "" || err != nil {
+		t.Fatalf("a viewer's typing has the name %q, %v", name, err)
+	}
+	if lost := kept.takeLost(); lost != typingUnconfirmed {
+		t.Fatalf("told %q", lost)
+	}
+	linkTyping(t, kept, 1, 0).sends()
+	if after, _ := kept.open(false); after == before {
+		t.Fatal("the name is the old one")
+	}
+}

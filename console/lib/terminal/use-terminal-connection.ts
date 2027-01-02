@@ -200,6 +200,7 @@ export function useTerminalConnection({
         : "This terminal is closing or failed.",
   )
   const [notice, setNotice] = useState("")
+  const [typing] = useState(() => crypto.randomUUID())
   const [role, setRole] = useState<TerminalRole>(session.role)
   const [mobileModifiers, setMobileModifiers] = useState<MobileModifiers>(noMobileModifiers)
   const [ready, setReady] = useState(false)
@@ -931,6 +932,10 @@ export function useTerminalConnection({
       }
       if (event.type === "probe") probeRef.current?.answered(event.request_id)
       if (event.type === "output") probeRef.current?.answered()
+      if (event.type === "typing") {
+        setNotice("What you typed while disconnected may not have arrived.")
+        return
+      }
       if (event.type === "identity-verified") {
         if (!identityMatchesPin(event, sessionRef.current.target.machine_id, pin)) {
           setPhaseValue("denied")
@@ -1149,7 +1154,7 @@ export function useTerminalConnection({
         apiRef.current = browser
         const ticketPath = `terminal-sessions/${encodeURIComponent(current.id)}/${accessMethod === "code" ? "guest-browser-ticket" : "browser-ticket"}`
         const opened = await openBrowserConnection(browser, {
-          session: { id: current.id, name: current.name, machineId: current.target.machine_id },
+          session: { id: current.id, name: current.name, machineId: current.target.machine_id, typing },
           // Resume from what is painted: an ACK still in flight must not make the host replay bytes already shown.
           fromSequence: displaySequenceRef.current ?? ackSequenceRef.current,
           canceled: () => disposedRef.current,
@@ -1202,7 +1207,7 @@ export function useTerminalConnection({
         busyRef.current = false
       }
     },
-    [accessMethod, handleEvent, scheduleReconnect, setPhaseValue],
+    [accessMethod, handleEvent, scheduleReconnect, setPhaseValue, typing],
   )
 
   useEffect(() => {

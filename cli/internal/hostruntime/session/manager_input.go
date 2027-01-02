@@ -105,6 +105,13 @@ func (m *Manager) Interrupt(sessionID string, key InputKey, data byte) bool {
 	if !ok {
 		return false
 	}
+	// Sent again on a newer link, it is answered by its own write, not delivered a second time.
+	if _, err := session.inputs.Query(key); err == nil {
+		return false
+	}
+	if last := session.interrupt.Load(); last != nil && sameInputCursor(*last, key) && last.InputSequence == key.InputSequence {
+		return true
+	}
 	through := session.fanout.PublishedEnd() // what is queued now predates the interrupt; the prompt after it does not
 	handled, err := process.Interrupt(data, func() { session.interrupt.Store(&key) })
 	if err != nil {
@@ -158,7 +165,7 @@ func (s *managedSession) answerInterrupt(key InputKey, decision *InputDecision) 
 }
 
 func sameInputCursor(a, b InputKey) bool {
-	return a.ClientID == b.ClientID && a.AttachmentID == b.AttachmentID && a.Generation == b.Generation
+	return a.cursor() == b.cursor()
 }
 
 // interruptKilledGeneration reports that key is the Ctrl-C Interrupt delivered and the program it stopped is gone
@@ -177,15 +184,15 @@ type discardedInput struct{}
 
 func (discardedInput) Write([]byte) (int, error) { return 0, pty.ErrInterrupted }
 
-// InputSequence returns the highest sequence recorded for an attachment. The
+// InputSequence returns the highest sequence recorded for key's input. The
 // stream server uses it when rebinding a persistent attachment after a
 // transport reconnect so a duplicate delivery is answered from the journal.
-func (m *Manager) InputSequence(sessionID, clientID, attachmentID string, generation uint64) (uint64, error) {
+func (m *Manager) InputSequence(sessionID string, key InputKey) (uint64, error) {
 	session, err := m.get(sessionID)
 	if err != nil {
 		return 0, err
 	}
-	return session.inputs.LastSequence(clientID, attachmentID, generation), nil
+	return session.inputs.LastSequence(key), nil
 }
 
 // WriteStream writes ordered live terminal input without creating an

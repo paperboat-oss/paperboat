@@ -131,6 +131,8 @@ type terminalRequest struct {
 	// Record (create, restart) is pb connect --record: the shell starts recorded or not at all, and one that already
 	// runs is recorded from here.
 	Record bool `json:"record,omitempty"`
+	// InputOwner (a browser's attach) names the page's typing, the same on each of its connections; see inputKey.
+	InputOwner string `json:"input_owner,omitempty"`
 	// ResumeSecret proves a resume attach; see TerminalResume.
 	ResumeSecret []byte `json:"resume_secret,omitempty"`
 	// BeforeSequence and MaxBytes ask for a page of older output ("history", owner only): 0 is the newest page,
