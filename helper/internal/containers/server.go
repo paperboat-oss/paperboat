@@ -577,5 +577,5 @@ func caddyfile(c ServerConfig, route serverRoute, sites ...Site) string {
 		%s
 	}
 }
-`, c.Hosts()[1], strings.ReplaceAll(installerRoutes(), "\n", "\n\t"), releasesInContainer, strings.ReplaceAll(upstream, "\n", "\n\t"))
+`, c.Hosts()[1], strings.ReplaceAll("", installerRoutes(), ""), releasesInContainer, strings.ReplaceAll(upstream, "\n", "\n\t"))
 }
