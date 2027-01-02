@@ -4791,6 +4791,7 @@ nobody
 node
 node_capacity
 node_capacity_daily
+node_doubled
 node_down
 node_generation
 node_heartbeat
@@ -4803,6 +4804,7 @@ node_not_edge
 node_not_verified
 node_observation_stale
 node_prefix
+node_replaced
 nodeauth
 nodedrain
 nodelifecycle

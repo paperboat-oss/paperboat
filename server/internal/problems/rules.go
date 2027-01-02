@@ -38,6 +38,7 @@ var Rules = map[string]Rule{
 	"database_disk_full": {Now, 3 * time.Minute},
 	"backup":             {Now, 3 * time.Minute},
 	"node_down":          {Today, 0},
+	"node_doubled":       {Today, 3 * time.Minute}, // a process that only ends its work after a restart asks once or twice
 	"report_stopped":     {Today, 0},
 	"disk_high":          {Today, 3 * time.Minute},
 	"files_high":         {Today, 3 * time.Minute},
@@ -135,6 +136,7 @@ type Node struct {
 	ID, Name, Role, Region, RegionName string
 	Down                               bool
 	Since                              time.Time // the last thing heard
+	Doubled                            bool      // a second computer with its identity asks for its place
 }
 
 // Update is an update of a node that did not go through.
@@ -403,6 +405,9 @@ func nodeFindings(w World) []Finding {
 			out = append(out, finding("region_down", "region:"+region, "nodes", what+" in "+nodes[0].RegionName+" are down", "Machine. They send the server nothing.", since))
 		}
 		for _, n := range nodes {
+			if n.Doubled {
+				out = append(out, finding("node_doubled", "doubled:"+n.ID, "nodes", roleNames[n.Role][0]+" "+n.Name+" runs on two computers", "Machine. Both have the same identity, and only the one that started last serves. Stop the other, or set it up as a server of its own.", time.Time{}))
+			}
 			if n.Down && !slices.Contains(dead, n.Role) {
 				out = append(out, finding("node_down", "node:"+n.ID, "nodes", roleNames[n.Role][0]+" "+n.Name+" is not answering", "Machine. It sends the server nothing.", n.Since))
 			}

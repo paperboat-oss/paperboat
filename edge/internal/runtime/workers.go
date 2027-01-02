@@ -391,20 +391,25 @@ func (w *NodeWorker) recordError(ctx context.Context, err error) {
 // runtime, a region enabled again) is picked up without a restart.
 const maxRefusedWait = time.Hour
 
+// maxReplacedWait is the cap for a node another process with its identity has: it serves again soon after that one is gone.
+const maxReplacedWait = 30 * time.Second
+
 // maxCredentialWait is the cap for a refused credential: every other background request waits for the heartbeat then
 // (control.HTTPClient.heldRequest), so a credential the server accepts again must be noticed soon.
 const maxCredentialWait = 30 * time.Second
 
 // refused holds heartbeats back after a refusal, for a wait that doubles per refusal, from one interval up to
-// maxRefusedWait, or maxCredentialWait when it is the credential. The caller records the error.
+// maxRefusedWait, or less when it is the credential or another process. The caller records the error.
 func (w *NodeWorker) refused(ctx context.Context, err error, at time.Time) {
-	longest := maxRefusedWait
+	longest, reason := maxRefusedWait, control.ErrNodeRefused
 	if errors.Is(err, control.ErrCredentialRefused) {
-		longest = maxCredentialWait
+		longest, reason = maxCredentialWait, control.ErrCredentialRefused
+	} else if errors.Is(err, control.ErrNodeReplaced) {
+		longest, reason = maxReplacedWait, control.ErrNodeReplaced
 	}
 	w.refusedWait = min(max(2*w.refusedWait, w.Interval, time.Second), longest)
 	w.refusedUntil = at.Add(w.refusedWait)
-	slog.ErrorContext(ctx, "edge node refused; asking again later", "node_id", w.Registration.NodeID, "retry_in", w.refusedWait.String(), "error", err.Error())
+	slog.ErrorContext(ctx, "edge node refused; asking again later", "node_id", w.Registration.NodeID, "retry_in", w.refusedWait.String(), "reason", reason.Error(), "error", err.Error())
 }
 
 func (w *NodeWorker) LastError() error {
