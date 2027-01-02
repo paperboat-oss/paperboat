@@ -679,9 +679,10 @@ try {
     // Once at full speed, so that the lists know their length.
     await open("/analytics")
     await has("/pricing")
-    for (const [held, other] of [
-      ["site", "297"],
-      ["console", "/pricing"],
+    // With one answer held, how many placeholders its counts and the shares made from them keep.
+    for (const [held, other, kept] of [
+      ["site", "297", 2],
+      ["console", "/pricing", 6],
     ]) {
       const [first, answer] = [Promise.withResolvers(), Promise.withResolvers()]
       const address = "**/api/v1/admin/analytics/*"
@@ -704,12 +705,30 @@ try {
         `${held} held: ${JSON.stringify({ early, loaded })}`,
       )
       expect(
-        early.waits.every((place) => none.waits.includes(place)) &&
+        early.waits.length === kept &&
+          early.waits.every((place) => none.waits.includes(place)) &&
           early.lost.every((share) => loaded.lost.includes(share)),
         `${held} held, the funnel: ${JSON.stringify({ none, early, loaded })}`,
       )
     }
   })
+  await step(
+    "analytics: without the console's numbers the way to first use says so, and is there after Retry",
+    async () => {
+      fixture.failing.add("/v1/admin/analytics/console")
+      try {
+        await p.goto(`${ORIGIN}/analytics`)
+        await has("/pricing")
+        const part = main().locator("section").filter({ hasText: "From visit to first use" })
+        await part.locator("[data-error-block]").waitFor({ timeout: 20000 })
+        fixture.failing.clear()
+        await part.getByRole("button", { name: "Retry" }).click()
+        await part.getByText("297").waitFor()
+      } finally {
+        fixture.failing.clear()
+      }
+    },
+  )
   await step("a failed read says what failed, its reference, and works again on Retry", async () => {
     fixture.failing.add("/v1/admin/accounts")
     await p.goto(`${ORIGIN}/users`)
