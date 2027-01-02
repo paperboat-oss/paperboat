@@ -36,7 +36,6 @@ import (
 	"github.com/paperboat-oss/paperboat/cli/internal/splitdns"
 	"github.com/paperboat-oss/paperboat/cli/internal/tunnel"
 	"github.com/paperboat-oss/paperboat/shared/capver"
-	"github.com/paperboat-oss/paperboat/shared/httptransport"
 	"github.com/paperboat-oss/paperboat/shared/maintenance"
 	"github.com/paperboat-oss/paperboat/shared/sshnames"
 	"github.com/paperboat-oss/paperboat/shared/supportref"
@@ -172,18 +171,12 @@ func New(dataDir, serverURL, deviceName string, platform Platform) (*Core, error
 	}
 	lifetime, stop := context.WithCancel(context.Background())
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: rootsWith(androidUserCAs())}
-	health := httptransport.DevelopmentConfig()
-	connections := newServerConnections(func() *http.Transport {
-		return &http.Transport{TLSClientConfig: tlsConfig.Clone(), Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 15 * time.Second,
-			HTTP2: &http.HTTP2Config{SendPingTimeout: health.HealthCheckInterval, PingTimeout: health.HealthCheckTimeout}} // one that died silently is replaced
-	})
 	c := &Core{
 		names:   new(sshnames.Checker),
 		proofs:  map[string]*privatedomain.Proof{},
 		dataDir: dataDir, slot: slot, issuer: issuer, buildIssuer: build, customServer: issuer != build, deviceName: strings.TrimSpace(deviceName),
 		platform: platform, store: slotStore(dataDir, platform, slot),
-		tls: tlsConfig, connections: connections,
-		http:       &http.Client{Timeout: 60 * time.Second, Transport: capver.Transport(connections)}, // capver: signed peer configs then carry the home relay (shared/peernetwork/capver.go:26)
+		tls:        tlsConfig,
 		reportsVia: &http.Transport{TLSClientConfig: tlsConfig.Clone(), Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true, IdleConnTimeout: 30 * time.Second},
 		lifetime:   lifetime, stop: stop,
 		terminals: map[string]*terminal{}, transfers: map[string]*transfer{}, downloads: make(chan struct{}, maxDownloads),
@@ -192,6 +185,8 @@ func New(dataDir, serverURL, deviceName string, platform Platform) (*Core, error
 	if c.deviceName == "" {
 		c.deviceName = "Android phone"
 	}
+	c.connections = newServerConnections(c.openConnections)
+	c.http = &http.Client{Timeout: 60 * time.Second, Transport: capver.Transport(c.connections)} // capver: signed peer configs then carry the home relay (shared/peernetwork/capver.go:26)
 	if server, err := url.Parse(issuer); err == nil {
 		c.http.Transport = c.serverTransport(c.http.Transport, server.Host)
 	}

@@ -4,8 +4,10 @@ package appcore
 
 import (
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -66,10 +68,69 @@ func TestAnotherNetworkSendsTheAccountWaitAgain(t *testing.T) {
 	s.next(t)
 }
 
-// A connection that died without a word is found out as on every other client (shared/httptransport tests how).
-func TestServerConnectionsAreHealthChecked(t *testing.T) {
-	health := testCore(t).connections.open().HTTP2
-	if health == nil || health.SendPingTimeout <= 0 || health.PingTimeout <= 0 {
-		t.Fatalf("HTTP/2 health check = %+v, want one", health)
+// On screen a connection that died without a word is found by a ping. Off screen, where the VPN holds the account wait for
+// hours, nothing is sent only to test the connection: it would keep the phone's mobile radio on.
+func TestServerConnectionsAreCheckedOnlyOnScreen(t *testing.T) {
+	c := testCore(t)
+	checked := func() bool {
+		health := c.connections.current.Load().HTTP2
+		return health != nil && health.SendPingTimeout > 0 && health.PingTimeout > 0
+	}
+	if !checked() {
+		t.Error("no health check on screen")
+	}
+	call(t, c, "app.foreground", `{"foreground":false}`)
+	if checked() {
+		t.Error("the connection is pinged off screen")
+	}
+	c.NetworkChanged("192.0.2.1", "", "rmnet0", 200)
+	if checked() {
+		t.Error("the connection is pinged off screen after a network change")
+	}
+	call(t, c, "app.foreground", `{"foreground":true}`)
+	if !checked() {
+		t.Error("no health check back on screen")
+	}
+}
+
+func TestServerConnectionsSendNoTCPKeepalive(t *testing.T) {
+	c := testCore(t)
+	server := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(server.Close)
+	dial := c.connections.current.Load().DialContext
+	if dial == nil {
+		t.Fatal("Go's own dialer is used, which sends a keepalive every 15 s")
+	}
+	conn, err := dial(t.Context(), "tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	raw, err := conn.(*net.TCPConn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var on int
+	if controlErr := raw.Control(func(fd uintptr) { on, err = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_KEEPALIVE) }); controlErr != nil || err != nil {
+		t.Fatal(controlErr, err)
+	}
+	if on != 0 {
+		t.Error("the connection sends TCP keepalives")
+	}
+}
+
+// The server answers every wait in time, so one without an answer says that its connection is dead.
+func TestAnUnansweredWaitLeavesItsConnection(t *testing.T) {
+	before := waitRequestTimeout
+	waitRequestTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { waitRequestTimeout = before })
+	c, _, s, _ := eventsCore(t)
+	old := c.connections.current.Load()
+	events := startEvents(c)
+	t.Cleanup(events.stop) // before the timeout is put back
+	s.next(t)
+	s.next(t)
+	if c.connections.current.Load() == old {
+		t.Error("the next wait goes into the connection that did not answer")
 	}
 }

@@ -22,15 +22,17 @@ import (
 // VPN is on or a file is arriving: then for the inventory alone, which moves when a file waits for this phone. Off
 // screen with neither, nothing is held, and the phone says goodbye.
 const (
-	// waitRequestTimeout is above the 55 s the server holds a wait (machineevents.MaxWait), with room for the round trip.
-	waitRequestTimeout = 70 * time.Second
-	eventsMinBackoff   = time.Second
-	eventsMaxBackoff   = time.Minute
+	eventsMinBackoff = time.Second
+	eventsMaxBackoff = time.Minute
 	// eventsEmptyGap follows an answer with nothing in it: whatever the server does, the loop is never a hot one.
 	eventsEmptyGap = time.Second
 	// goodbyeTimeout bounds the one try to say goodbye; without it the server notices the missing wait by itself.
 	goodbyeTimeout = 5 * time.Second
 )
+
+// waitRequestTimeout is above the 55 s the server holds a wait (machineevents.MaxWait), with room for the round trip (a
+// var only so tests need not wait for it).
+var waitRequestTimeout = 70 * time.Second
 
 // topicKinds is what the app reads again when an account topic moves. stored_files is not waited on: the app's Inbox
 // screens read it when opened. The server has no terminals topic; the terminal list changes with a machine's state and
@@ -222,6 +224,9 @@ func (e *accountEvents) run(ctx context.Context) {
 		}
 		moved, err := e.core.waitAccount(api.WithPhoneVisit(request, visit), e.s, ask)
 		interrupted := errors.Is(context.Cause(request), errInterrupted)
+		if errors.Is(context.Cause(request), context.DeadlineExceeded) { // the server always answers before: the connection is dead
+			e.core.connections.renew()
+		}
 		end()
 		if ctx.Err() != nil {
 			return
@@ -329,7 +334,9 @@ func (c *Core) appForeground(a arguments) (any, error) {
 	if !ok {
 		return nil, failure("invalid_request", "The app sent a request Paperboat could not read. Update the app.", nil)
 	}
-	c.background.Store(!foreground)
+	if c.background.Swap(!foreground) == foreground {
+		c.connections.renew() // on screen they are checked, off screen they are silent
+	}
 	c.presenceChanged()
 	if foreground { // opening the app asks at once
 		c.emitMaintenance()
