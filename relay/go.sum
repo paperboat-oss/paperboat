@@ -40,8 +40,8 @@ github.com/mdlayher/socket v0.7.0 h1:qVREPVwtUMg17pwvveQxpurq0PVisMxi3FGgpsorMYQ
 github.com/mdlayher/socket v0.7.0/go.mod h1:f7iKql2EK/rfsWYDKofKjk2Ig7I+6HQWdMIdn1tO4A4=
 github.com/mitchellh/go-ps v1.0.0 h1:i6ampVEEF4wQFF+bkYfwYgY+F/uYJDktmvLPf7qIgjc=
 github.com/mitchellh/go-ps v1.0.0/go.mod h1:J4lOc8z8yJs6vUwklHw2XEIiT4z4C40KtWVN3nvg8Pg=
-github.com/paperboat-oss/quic-go v0.67.0-paperboat.1 h1:5eQBNEbGwfv9lI4qQjpcXeH5rgIKJu7WrsK1OWVRtrY=
-github.com/paperboat-oss/quic-go v0.67.0-paperboat.1/go.mod h1:EsGfq90HtWYx4/Spn8YTmFdqUXf0XeyR9nsm+Yz4/LU=
+github.com/paperboat-oss/quic-go v0.67.0-paperboat.2 h1:c1mTIZGNEtvvzVPvJhP1bvYLHjMv77Hej4xLF4Ihuh8=
+github.com/paperboat-oss/quic-go v0.67.0-paperboat.2/go.mod h1:EsGfq90HtWYx4/Spn8YTmFdqUXf0XeyR9nsm+Yz4/LU=
 github.com/paperboat-oss/tailscale v1.103.0-pre.0.20270101204740-e87c482c0cff h1:7U7oPVAEuoUa1WEvKS35c0qVrbKb1AyXGJV1ryo+SEQ=
 github.com/paperboat-oss/tailscale v1.103.0-pre.0.20270101204740-e87c482c0cff/go.mod h1:kbwGX4RbjCtUo5O6zWRcPXN7JQFIkaQgTKUM3aotB8Q=
 github.com/pingcap/errors v0.11.4 h1:lFuQV/oaUMGcD2tqt+01ROSmJs75VG1ToEOkZIZ4nE4=

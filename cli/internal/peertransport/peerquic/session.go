@@ -348,7 +348,7 @@ func (t *ptoTrace) hear(now time.Time, data bool) {
 
 // HeldBack reports that the peer of a dialed connection is heard again after a long silence and no data came since. With
 // data under way when the network went, its QUIC sends acknowledgements but no data until its own next try, which it puts
-// off up to as long again as the silence (a minute at most); nothing sent to it makes that sooner.
+// off up to as long again as the silence (10 s at most); nothing sent to it makes that sooner.
 func (s *Session) HeldBack() bool { return s.pto != nil && s.pto.heldBack.Load() }
 
 func newPTOTrace() *ptoTrace {
