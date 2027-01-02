@@ -89,6 +89,7 @@ type regionalRecovery struct {
 	authority *Authority
 	wake      chan struct{} // the engine's network monitor reports a change; nil never wakes
 	grantWake chan struct{} // new relay grants landed: sweep now without lifting a refusal fence; nil never wakes
+	moved     chan struct{} // the new grants name another relay process or address: a sweep under way asks the old ones
 	control   *regionalControl
 	mu        sync.Mutex
 	engine    relayEngine
@@ -115,7 +116,7 @@ type regionalRecovery struct {
 // newRegionalRecoveryLocked returns recovery state bound to the current node
 // private key. Callers hold both Authority.mu and relay.mu.
 func (a *Authority) newRegionalRecoveryLocked() *regionalRecovery {
-	return &regionalRecovery{authority: a, wake: make(chan struct{}, 1), grantWake: make(chan struct{}, 1), control: newRegionalControl(a.private, time.Now), done: make(chan struct{}), ready: make(chan struct{}), inbox: make(chan regionalInbound, 64)}
+	return &regionalRecovery{authority: a, wake: make(chan struct{}, 1), grantWake: make(chan struct{}, 1), moved: make(chan struct{}, 1), control: newRegionalControl(a.private, time.Now), done: make(chan struct{}), ready: make(chan struct{}), inbox: make(chan regionalInbound, 64)}
 }
 
 func (a *Authority) regionalRecoveryLocked() (*regionalRecovery, bool) {
@@ -465,10 +466,13 @@ func (a *Authority) BindRegionalPeer(peerID string) {
 	r.mu.Unlock()
 }
 
-// relaysMoved makes a running listener with no pair publish and connect a relay set that gained a relay process:
-// it parks while idle and would keep advertising only the relays it reached at start. A bound pair's sweep already
-// sees it.
+// relaysMoved ends a sweep under way, and makes a running listener with no pair publish and connect a relay set that gained a relay
+// process: it parks while idle and would keep advertising only the relays it reached at start. A bound pair's next sweep sees it.
 func (r *regionalRecovery) relaysMoved() {
+	select {
+	case r.moved <- struct{}{}:
+	default:
+	}
 	r.mu.Lock()
 	listener := r.engine != nil && r.peerID == ""
 	r.mu.Unlock()
@@ -715,6 +719,7 @@ func (r *regionalRecovery) run(ctx context.Context) {
 	stale := false                       // the last look found no usable relay
 	var answered []string                // the relays that answered the last sweep
 	var usual answerTime                 // of the selected relay
+	outdated := false                    // the last sweep was ended for a newer relay list
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
@@ -747,6 +752,10 @@ func (r *regionalRecovery) run(ctx context.Context) {
 				continue
 			}
 			r.repair.Store(true) // the standing relay connection is gone: look again below
+		}
+		select {
+		case <-r.moved: // the snapshot has it
+		default:
 		}
 		nodes, peers, generation, err := r.snapshot()
 		if err != nil || len(nodes) == 0 {
@@ -941,10 +950,18 @@ func (r *regionalRecovery) run(ctx context.Context) {
 		}
 		finished := make(chan struct{})
 		go func() { defer safego.Report(); defer close(finished); workers.Wait() }()
+		moved := r.moved
+		if outdated { // one change after another must not keep every sweep from its result
+			moved = nil
+		}
+		outdated = false
 		for over, tick := false, time.Tick(limit); !over; {
 			select {
 			case <-finished:
 				over = true
+			case <-moved:
+				outdated = true
+				stopSweep()
 			case <-tick:
 				if selected != "" && !peer.IsZero() && len(results) > 0 &&
 					(!selectedAnswered.Load() || r.isLost(selected) || time.Since(swept) >= regionalAnswerMax) {
@@ -953,6 +970,11 @@ func (r *regionalRecovery) run(ctx context.Context) {
 			}
 		}
 		stopSweep()
+		if outdated { // it says nothing about a relay that had no time to answer
+			clear(retries)
+			timer.Reset(0)
+			continue
+		}
 		close(results)
 		var scores []regionalScore
 		answered = nil
