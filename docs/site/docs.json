@@ -11,7 +11,6 @@
   "navbar": {
     "links": [
       { "label": "Website", "href": "https://paperboat.cloud" },
-      { "label": "Pricing", "href": "https://paperboat.cloud/pricing/" },
       { "label": "GitHub", "icon": "github", "href": "https://github.com/paperboat-oss/paperboat" }
     ],
     "primary": { "type": "button", "label": "Console", "href": "https://app.paperboat.cloud" }

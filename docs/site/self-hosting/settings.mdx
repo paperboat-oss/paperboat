@@ -145,22 +145,22 @@ The server makes these itself and keeps them on its machine. Set them only if yo
 
 The server takes these from your domain and DNS provider. Leave them unset.
 
-| Name | Meaning | Default | File |
-|---|---|---|---|
-| `PAPERBOAT_CERTIFICATES_ENABLED` | Whether the server obtains certificates. | on | |
-| `PAPERBOAT_CERTIFICATES_CHALLENGE` | `dns-01`, or `http-01`. | `dns-01` | |
-| `PAPERBOAT_CERTIFICATES_DIRECTORY_URL` | Certificate authority's ACME directory. | Let's Encrypt | |
-| `PAPERBOAT_CERTIFICATES_ACCOUNT_EMAIL` | Email for the certificate account. | none | |
-| `PAPERBOAT_CERTIFICATES_ACCOUNT_KID` | Account ID at the authority. | none | |
-| `PAPERBOAT_CERTIFICATES_ACCOUNT_KEY_REFERENCE` | Where the account key is kept. | made by the server | |
-| `PAPERBOAT_CERTIFICATES_MASTER_KEY_REFERENCE` | Where the key that seals certificate keys is kept. | made by the server | |
-| `PAPERBOAT_CERTIFICATES_DISTRIBUTION_CREDENTIAL_REFERENCE` | Where the credential for handing certificates to edges is kept. | made by the server | |
-| `PAPERBOAT_CERTIFICATES_OWNER_ID` | Name of this server in certificate work. | made by the server | |
-| `PAPERBOAT_CERTIFICATES_ISSUER` | Name of the certificate authority. | `letsencrypt` | |
-| `PAPERBOAT_CERTIFICATES_CAA_RESOLVER` | DNS resolver (`host:port`) for CAA checks. | `1.1.1.1:53` | |
-| `PAPERBOAT_CERTIFICATES_MANAGE_EDGE_WILDCARDS` | The server makes the address records of your nodes. | on with a DNS provider | |
-| `PAPERBOAT_CERTIFICATES_DNS_PROVIDER` | `PAPERBOAT_DNS_PROVIDER` takes its place. | from `PAPERBOAT_DNS_PROVIDER` | |
-| `PAPERBOAT_CERTIFICATES_DNS_SETTINGS` | The `PAPERBOAT_DNS_<FIELD>` lines take its place. | from those lines | file |
+| Name | Meaning | File |
+|---|---|---|
+| `PAPERBOAT_CERTIFICATES_ENABLED` | Whether the server obtains certificates. Default: on. | |
+| `PAPERBOAT_CERTIFICATES_CHALLENGE` | `dns-01`, or `http-01`. Default: `dns-01`. | |
+| `PAPERBOAT_CERTIFICATES_DIRECTORY_URL` | Certificate authority's ACME directory. Default: Let's Encrypt. | |
+| `PAPERBOAT_CERTIFICATES_ACCOUNT_EMAIL` | Email for the certificate account. Default: none. | |
+| `PAPERBOAT_CERTIFICATES_ACCOUNT_KID` | Account ID at the authority. Default: none. | |
+| `PAPERBOAT_CERTIFICATES_ACCOUNT_KEY_REFERENCE` | Where the account key is kept. Default: made by the server. | |
+| `PAPERBOAT_CERTIFICATES_MASTER_KEY_REFERENCE` | Where the key that seals certificate keys is kept. Default: made by the server. | |
+| `PAPERBOAT_CERTIFICATES_DISTRIBUTION_CREDENTIAL_REFERENCE` | Where the credential for handing certificates to edges is kept. Default: made by the server. | |
+| `PAPERBOAT_CERTIFICATES_OWNER_ID` | Name of this server in certificate work. Default: made by the server. | |
+| `PAPERBOAT_CERTIFICATES_ISSUER` | Name of the certificate authority. Default: `letsencrypt`. | |
+| `PAPERBOAT_CERTIFICATES_CAA_RESOLVER` | DNS resolver (`host:port`) for CAA checks. Default: `1.1.1.1:53`. | |
+| `PAPERBOAT_CERTIFICATES_MANAGE_EDGE_WILDCARDS` | The server makes the address records of your nodes. Default: on with a DNS provider. | |
+| `PAPERBOAT_CERTIFICATES_DNS_PROVIDER` | `PAPERBOAT_DNS_PROVIDER` takes its place. Default: from `PAPERBOAT_DNS_PROVIDER`. | |
+| `PAPERBOAT_CERTIFICATES_DNS_SETTINGS` | The `PAPERBOAT_DNS_<FIELD>` lines take its place. Default: from those lines. | file |
 
 ## Used by Paperboat's hosted service
 

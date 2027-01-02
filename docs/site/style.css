@@ -1,0 +1,27 @@
+/* Tables: columns fit their content, and code (names, addresses, commands) stays on one line. */
+[data-table-wrapper] table td {
+  min-width: 0;
+}
+
+[data-table-wrapper] table :is(th, td) code {
+  white-space: nowrap;
+  padding-inline: 6px;
+}
+
+/* Comparison tables (empty corner cell) hold a value in every column, so theirs may wrap at spaces. */
+[data-table-wrapper] table:has(th:first-child:empty) td code {
+  white-space: normal;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+/* On a phone the table scrolls sideways; keep text readable instead of one word per line. */
+@media (max-width: 767px) {
+  [data-table-wrapper] table:has(th:nth-child(3)) {
+    min-width: 40rem;
+  }
+
+  [data-table-wrapper] table td:nth-child(2):not(:has(> code:only-child)) {
+    min-width: 11rem;
+  }
+}
