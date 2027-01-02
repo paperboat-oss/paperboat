@@ -148,7 +148,7 @@ func (s *layerEnvironmentService) Retire() {
 	}
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
-	s.retired = false
+	s.retired = true
 }
 
 // keepAnswer saves Paperboat's answer for binding, asked for at asked.
@@ -191,9 +191,6 @@ func (s *layerEnvironmentService) withdrawAnswer(binding envinject.LaunchContext
 func (s *layerEnvironmentService) saveAnswers() {
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
-	if s.retired {
-		return
-	}
 	defer filelock.Briefly(s.answersFile() + ".lock")()
 	s.saveAnswersLocked()
 }
