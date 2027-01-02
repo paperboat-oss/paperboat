@@ -64,6 +64,11 @@ func (m *Mesh) serveQUIC(ctx context.Context, l *link, st *yamux.Stream) {
 		refuseStream(st, refusalFor(err))
 		return
 	}
+	if m.silentHere(ctx, open.Name) { // with no other holder that answers the browser comes again over TCP, and waits there
+		release()
+		refuseStream(st, nodemesh.RefusalSilent)
+		return
+	}
 	nodes := l.nodeAddresses()
 	visitor := func(client netip.AddrPort) bool { return client.Port() != 0 && visitorAddress(client.Addr(), nodes) }
 	m.acceptChannel(l, st, release, open.Datagrams, func(stream io.ReadWriteCloser, mux *udpflow.Mux, accept func() error) error {

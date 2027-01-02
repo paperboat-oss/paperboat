@@ -70,16 +70,24 @@ func (r *DataCarrierRouteRegistry) ForwardPublicTCP(ctx context.Context, connect
 		return err
 	}
 	defer lease.Release()
-	identity := datacarrier.Identity{AccountID: open.AccountID, HostID: authority.Binding.HostID, TunnelID: open.TunnelID, ConnectorID: open.ConnectorID, SessionID: open.SessionID, ProcessGeneration: open.ProcessGeneration, Generation: open.Generation}
-	r.mu.RLock()
-	entry := r.byKey[carrierRouteIdentityKey(identity)]
-	if r.closed || entry == nil || entry.server == nil {
-		r.mu.RUnlock()
-		return ErrDataCarrierRouteUnavailable
+	entry, err := r.answering(ctx, datacarrier.Identity{AccountID: open.AccountID, HostID: authority.Binding.HostID, TunnelID: open.TunnelID, ConnectorID: open.ConnectorID, SessionID: open.SessionID, ProcessGeneration: open.ProcessGeneration, Generation: open.Generation})
+	if err != nil {
+		return err
 	}
-	server, engine := entry.server, entry.state.Engine
+	if authority.Validate(time.Now().UTC()) != nil { // it ran out while the visitor waited for the machine
+		renewed, err := currentAuthority(ctx, authority)
+		if err != nil {
+			return err
+		}
+		if authority.Revalidate(renewed, open, authority.EdgeNodeID, authority.EdgeProcessEpoch, time.Now().UTC()) != nil {
+			return connectorprotocol.ErrIngressDenied
+		}
+		authority = renewed
+	}
+	r.mu.RLock()
+	engine := entry.state.Engine
 	r.mu.RUnlock()
-	stream, err := server.OpenStreamWithLifetime(ctx, ctx, open)
+	stream, err := entry.server.OpenStreamWithLifetime(ctx, ctx, open)
 	if err != nil {
 		return errors.Join(ErrDataCarrierRouteTransport, err)
 	}

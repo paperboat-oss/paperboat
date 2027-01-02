@@ -23,7 +23,8 @@ func (m *Mesh) Holders(key string) []string {
 
 // Forward passes the visitor on conn, which replays the bytes already read (its ClientHello), to a node
 // that serves key. ctx bounds only the opening; holders are tried by not draining, same region, id, then
-// once more after a forced refresh of the holder snapshot. On a *Failure no holder took the visitor and no
+// once more after a forced refresh of the holder snapshot. When the machine answers at none of them, the visitor
+// waits for it at the first. On a *Failure no holder took the visitor and no
 // byte has reached it, so the caller may still answer. Otherwise Forward copies until either side ends,
 // whatever ctx does (only Stop cuts forwarded visitors), and returns nil. The caller closes conn.
 func (m *Mesh) Forward(ctx context.Context, conn net.Conn, key string) error {
@@ -45,25 +46,29 @@ func (m *Mesh) Forward(ctx context.Context, conn net.Conn, key string) error {
 		return &Failure{Stage: StageLookup, Err: ErrNoHolder}
 	}
 	tried := map[Source]bool{}
+	silent := map[Source]bool{} // refused because the machine does not answer there
 	var last *Failure
-	for round := range 2 {
+	for round := range 3 {
 		if round == 1 {
 			m.again(ctx)
 		}
+		wait := round == 2
 		for _, h := range m.dir.Holders(key) {
 			src := Source{Node: h.NodeID, Instance: h.Instance}
-			if tried[src] || ctx.Err() != nil {
+			if tried[src] && !(wait && silent[src]) || ctx.Err() != nil {
 				continue
 			}
 			tried[src] = true
-			stream, used, sent, failure := m.openStream(ctx, h, key, visitor, hello)
+			open := nodemesh.Open{V: 1, Name: key, Visitor: visitor, From: m.cfg.NodeID, Hop: nodemesh.ForwardHop, Hello: hello, Wait: wait}
+			stream, used, sent, failure := m.openStream(ctx, h, open)
 			if failure != nil && !sent && m.replacedLink(src, used) {
 				// The stream never opened on a losing duplicate closed under it: once more on the kept link. Nothing
 				// reached the holder, so the visitor cannot arrive twice.
-				stream, _, _, failure = m.openStream(ctx, h, key, visitor, hello)
+				stream, _, _, failure = m.openStream(ctx, h, open)
 			}
 			if failure != nil {
 				last = failure
+				silent[src] = failure.Err == errSilent
 				continue
 			}
 			if stream == nil {
@@ -87,9 +92,9 @@ func (m *Mesh) Forward(ctx context.Context, conn net.Conn, key string) error {
 
 // openStream opens a forward stream to node id and waits for its ack. It returns the stream when the holder took
 // the visitor, a nil stream and nil failure when the holder refused (the refusal is counted), and a failure when
-// the node could not be reached or did not answer. sent is false when no stream opened, so nothing reached the
-// holder. A stream counts in its link's outbound from the moment it opens, so a draining duplicate is not closed under it.
-func (m *Mesh) openStream(ctx context.Context, h Holder, key, visitor string, hello []byte) (_ *streamConn, _ *link, sent bool, _ *Failure) {
+// the node could not be reached or did not answer, or its machine did not (errSilent). sent is false when no stream
+// opened, so nothing reached the holder. A stream counts in its link's outbound from the moment it opens, so a draining duplicate is not closed under it.
+func (m *Mesh) openStream(ctx context.Context, h Holder, open nodemesh.Open) (_ *streamConn, _ *link, sent bool, _ *Failure) {
 	l, err := m.linkTo(ctx, h)
 	if err != nil {
 		m.unreachable.Add(1)
@@ -104,7 +109,7 @@ func (m *Mesh) openStream(ctx context.Context, h Holder, key, visitor string, he
 		m.outcome(OutcomeUnreachable)
 		return nil, l, false, &Failure{Stage: StageOpen, Err: err}
 	}
-	unshare, ok := m.share(h.NodeID, key, func() { _ = st.Reset() })
+	unshare, ok := m.share(h.NodeID, open.Name, func() { _ = st.Reset() })
 	if !ok {
 		_ = st.Reset()
 		return nil, l, false, &Failure{Stage: StageLookup, Err: ErrNoHolder}
@@ -116,7 +121,7 @@ func (m *Mesh) openStream(ctx context.Context, h Holder, key, visitor string, he
 	var ack nodemesh.OpenAck
 	err = writeStreamKind(st, streamForward)
 	if err == nil {
-		err = nodemesh.WriteMessage(st, nodemesh.Open{V: 1, Name: key, Visitor: visitor, From: m.cfg.NodeID, Hop: nodemesh.ForwardHop, Hello: hello})
+		err = nodemesh.WriteMessage(st, open)
 	}
 	if err == nil {
 		err = nodemesh.ReadMessage(st, &ack)
@@ -138,10 +143,13 @@ func (m *Mesh) openStream(ctx context.Context, h Holder, key, visitor string, he
 	case nodemesh.RefusalNotHolder:
 		m.holderMiss.Add(1)
 		m.outcome(OutcomeHolderMiss)
-		m.dir.Refused(key, h)
+		m.dir.Refused(open.Name, h)
 	case nodemesh.RefusalLoop:
 		m.loopRefused.Add(1)
 		m.outcome(OutcomeLoopRefused)
+	case nodemesh.RefusalSilent:
+		m.outcome(OutcomeRefused)
+		return nil, l, true, &Failure{Stage: StageOpen, Err: errSilent}
 	default: // draining, busy, not_ready, bad_request: the holder is kept for later visitors
 		m.outcome(OutcomeRefused)
 	}

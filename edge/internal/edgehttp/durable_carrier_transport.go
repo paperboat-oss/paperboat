@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -31,6 +32,8 @@ var (
 	ErrDataCarrierRouteInvalid     = errors.New("invalid durable data-carrier route")
 	ErrDataCarrierRouteUnavailable = datacarrier.PeerLabel("durable data-carrier route is unavailable")
 	ErrDataCarrierRouteTransport   = datacarrier.PeerLabel("durable data-carrier route transport failed")
+	// errCarrierSilent: the route's connections are open, but their machines do not answer (now, or not yet).
+	errCarrierSilent = fmt.Errorf("%w: its machine does not answer", ErrDataCarrierRouteUnavailable)
 )
 
 // DataCarrierRouteRegistry owns the edge's authenticated connector sessions.
@@ -66,8 +69,7 @@ type dataCarrierRouteEntry struct {
 	state                     ReplicaState
 	// confirmed is the assignment generation of each route this carrier's machine said it serves (ProbeRoutes).
 	confirmed map[string]uint64
-	// asked is set while serveOnceItAnswers runs for this connection.
-	asked bool
+	asked     atomic.Bool // serveOnceItAnswers runs for it
 }
 
 // ReplicaState is the edge-local, secret-free selection observation for one
@@ -211,43 +213,56 @@ func (r *DataCarrierRouteRegistry) removeLocked(entry *dataCarrierRouteEntry, ke
 	if serverDone(entry.server) || len(others) != 0 {
 		r.lost.mark(tunnelLossKey(entry.identity.AccountID, entry.identity.TunnelID))
 	}
-	for _, other := range others {
-		if !other.asked {
-			other.asked = true
-			go r.serveOnceItAnswers(other, key)
+	r.askLocked(key)
+}
+
+// askLocked asks the machine on every connection of the session: the newest that answers serves.
+func (r *DataCarrierRouteRegistry) askLocked(key string) {
+	for _, entry := range r.carriers[key] {
+		if entry.asked.CompareAndSwap(false, true) {
+			go r.serveOnceItAnswers(entry, key)
 		}
 	}
 }
 
-// carrierPing bounds one ping of serveOnceItAnswers.
-const carrierPing = 5 * time.Second
+// answers reports whether a visitor may be sent to the serving entry now; r.mu is held, for reading at least. While it is
+// silent the session's other connections are asked too.
+func (r *DataCarrierRouteRegistry) answers(entry *dataCarrierRouteEntry) bool {
+	if entry.server.Answers() {
+		return true
+	}
+	r.askLocked(carrierRouteIdentityKey(entry.identity))
+	return false
+}
 
-// serveOnceItAnswers pings a connection left over after the serving one ended, until it answers or ends: one whose machine
-// is gone looks alive until its idle limit, and requests sent there would hang. It is not closed for being silent, because
-// a stalled machine may still finish its open streams on it.
+// serveOnceItAnswers lets a connection serve when its machine has answered, unless a newer one answers in time too.
 func (r *DataCarrierRouteRegistry) serveOnceItAnswers(entry *dataCarrierRouteEntry, key string) {
 	defer safego.Report()
-	for {
-		ctx, cancel := context.WithTimeout(context.Background(), carrierPing)
-		err := entry.server.Ping(ctx)
-		cancel()
-		r.mu.Lock()
-		attached := r.carrierLocked(key, entry.server) == entry
-		if err == nil || !attached {
-			entry.asked = false
-			if attached {
-				r.serveLocked(entry, key)
-			}
-			r.mu.Unlock()
-			r.wake()
-			return
+	select {
+	case <-entry.server.Ask():
+	case <-entry.done:
+		return
+	}
+	r.mu.RLock()
+	serving := r.byKey[key]
+	r.mu.RUnlock()
+	if serving != nil && serving != entry {
+		serving.server.Unresponsive(context.Background()) // it was asked at the same time, and may only be a moment slower
+	}
+	r.mu.Lock()
+	entry.asked.Store(false)
+	before := r.byKey[key]
+	if r.carrierLocked(key, entry.server) == entry {
+		if before != nil && before.server.Overdue() {
+			r.byKey[key] = entry
+		} else {
+			r.serveLocked(entry, key)
 		}
-		r.mu.Unlock()
-		select {
-		case <-entry.done:
-			return
-		case <-time.After(time.Second):
-		}
+	}
+	changed := r.byKey[key] != before
+	r.mu.Unlock()
+	if changed {
+		r.wake()
 	}
 }
 
@@ -577,9 +592,60 @@ func replicaTieScore(requestID, failureDomain string) uint64 {
 	return binary.BigEndian.Uint64(digest[:8])
 }
 
-// routeEntries lists the carriers for one request, best first. A browser or native decision names the
-// rule's own connector session (IngressDecision.Authorize), so such a request opens only on that session.
+// routeEntries lists the carriers for one request, best first, without those whose machine is silent; the others are asked
+// only while the best does not answer. It is errCarrierSilent when none answers.
 func (r *DataCarrierRouteRegistry) routeEntries(ctx context.Context, rule route.RouteRule, requestID string) ([]*dataCarrierRouteEntry, error) {
+	entries, err := r.attachedEntries(ctx, rule, requestID)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	answering := entries[:0]
+	for _, entry := range entries {
+		if len(answering) == 0 && r.answers(entry) || len(answering) != 0 && !entry.server.Silent() {
+			answering = append(answering, entry)
+		}
+	}
+	if len(answering) == 0 {
+		return nil, errCarrierSilent
+	}
+	return answering, nil
+}
+
+// awaitAnswer runs find until it has a connection of the tunnel that answers. It waits only while one is silent or when the
+// tunnel just lost one: for the answer, or for the machine to dial anew.
+func (r *DataCarrierRouteRegistry) awaitAnswer(ctx context.Context, accountID, tunnelID string, find func() error) error {
+	err := find()
+	if errors.Is(err, errCarrierSilent) || errors.Is(err, ErrDataCarrierRouteUnavailable) && r.lost.recent(tunnelLossKey(accountID, tunnelID)) {
+		awaitCarrier(ctx, carrierReattachWait, func() bool {
+			err = find()
+			return err == nil
+		})
+	}
+	return err
+}
+
+// answering is the connection that serves identity's session, once its machine answers.
+func (r *DataCarrierRouteRegistry) answering(ctx context.Context, identity datacarrier.Identity) (entry *dataCarrierRouteEntry, err error) {
+	err = r.awaitAnswer(ctx, identity.AccountID, identity.TunnelID, func() error {
+		r.mu.RLock()
+		defer r.mu.RUnlock()
+		entry = r.byKey[carrierRouteIdentityKey(identity)]
+		if r.closed || entry == nil || entry.server == nil {
+			return ErrDataCarrierRouteUnavailable
+		}
+		if !r.answers(entry) {
+			return errCarrierSilent
+		}
+		return nil
+	})
+	return entry, err
+}
+
+// attachedEntries lists the attached carriers for one request, best first. A browser or native decision names the
+// rule's own connector session (IngressDecision.Authorize), so such a request opens only on that session.
+func (r *DataCarrierRouteRegistry) attachedEntries(ctx context.Context, rule route.RouteRule, requestID string) ([]*dataCarrierRouteEntry, error) {
 	if _, native := ctx.Value(privateIngressDecisionKey{}).(connectorprotocol.IngressDecision); native || rule.AccessMode != "public" {
 		entry, err := r.entryForExactAssignment(rule)
 		if err != nil {
@@ -853,14 +919,11 @@ func (r *DataCarrierRouteRegistry) openWithTimeout(openCtx, lifetimeCtx context.
 	if openCtx == nil || lifetimeCtx == nil {
 		return nil, nil, ErrDataCarrierRouteInvalid
 	}
-	entries, err := r.routeEntries(openCtx, rule, requestID)
-	if errors.Is(err, ErrDataCarrierRouteUnavailable) && r.lost.recent(tunnelLossKey(rule.AccountID, rule.TunnelID)) {
-		// The tunnel's carrier just ended; hold for the machine's re-attach instead of an instant 503.
-		awaitCarrier(openCtx, carrierReattachWait, func() bool {
-			entries, err = r.routeEntries(openCtx, rule, requestID)
-			return err == nil
-		})
-	}
+	var entries []*dataCarrierRouteEntry
+	err := r.awaitAnswer(openCtx, rule.AccountID, rule.TunnelID, func() (err error) {
+		entries, err = r.routeEntries(openCtx, rule, requestID)
+		return err
+	})
 	if err != nil {
 		return nil, nil, err
 	}

@@ -18,6 +18,8 @@ const (
 	// tunnel open timeout (10 s) bounds it anyway.
 	carrierReattachWait = 10 * time.Second
 	carrierReattachPoll = 50 * time.Millisecond
+	// carrierAnswerPoll is the first check: a live machine that is only asked answers within one round trip.
+	carrierAnswerPoll = 2 * time.Millisecond
 	// lostCarriersMax caps the remembered losses (about 100 bytes each); large enough that a worker
 	// handover closing every carrier at once still records them all.
 	lostCarriersMax = 1 << 17
@@ -93,11 +95,12 @@ func serverDone(server *datacarrier.Server) bool {
 	}
 }
 
-// awaitCarrier polls ready until it reports true, ctx ends or wait passes.
+// awaitCarrier polls ready, soon at first, until it reports true, ctx ends or wait passes.
 func awaitCarrier(ctx context.Context, wait time.Duration, ready func() bool) bool {
 	deadline := time.NewTimer(wait)
 	defer deadline.Stop()
-	tick := time.NewTicker(carrierReattachPoll)
+	pause := carrierAnswerPoll
+	tick := time.NewTimer(pause)
 	defer tick.Stop()
 	for {
 		select {
@@ -109,6 +112,8 @@ func awaitCarrier(ctx context.Context, wait time.Duration, ready func() bool) bo
 			if ready() {
 				return true
 			}
+			pause = min(2*pause, carrierReattachPoll)
+			tick.Reset(pause)
 		}
 	}
 }

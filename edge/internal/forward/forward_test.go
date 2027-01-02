@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/libp2p/go-yamux/v5"
+	"github.com/paperboat-oss/paperboat/edge/internal/edgehttp"
 	"github.com/paperboat-oss/paperboat/edge/internal/forward"
 	"github.com/paperboat-oss/paperboat/shared/nodemesh"
 )
@@ -131,6 +132,43 @@ func TestForwardHolderNotReadyYetIsRetried(t *testing.T) {
 	status, body, _, err := visit(t, f, appName, c.holder.pool)
 	if err != nil || status != 200 || !strings.Contains(body, "holder=edge-a") {
 		t.Fatalf("visit once the holder serves the name: %d %q %v", status, body, err)
+	}
+}
+
+// silentMachine is a node's listener whose machine does not answer while silent is set.
+type silentMachine struct {
+	*edgehttp.PublicTCPListeners
+	silent *atomic.Bool
+}
+
+func (s silentMachine) Silent(context.Context, string) bool { return s.silent.Load() }
+
+// Two nodes hold a name and the machine answers only at the second: a visitor forwarded from a third goes there. When it
+// answers at neither, the visitor waits for it at a holder and is not refused.
+func TestForwardSkipsTheHolderWhoseMachineDoesNotAnswer(t *testing.T) {
+	c := newTrio(t)
+	a, b, f := c.node(t, "edge-a"), c.node(t, "edge-b"), c.node(t, "edge-c")
+	silent := map[*node]*atomic.Bool{a: {}, b: {}}
+	for n, flag := range silent {
+		n.held.put(appName)
+		n.cfg = func(cfg *forward.Config) { cfg.Injector = silentMachine{n.public, flag} }
+	}
+	cluster(a, b, f)
+	eventually(t, "f to learn both holders", func() bool { return holdersOf(f, appName) == "edge-a,edge-b" })
+	eventually(t, "a to learn of b", func() bool { return holdersOf(a, appName) == "edge-b" && holdersOf(b, appName) == "edge-a" })
+	for _, test := range []struct {
+		a, b bool
+		want string
+	}{{false, false, "edge-a"}, {true, false, "edge-b"}, {true, true, "edge-a"}} {
+		silent[a].Store(test.a)
+		silent[b].Store(test.b)
+		status, body, _, err := visit(t, f, appName, c.holder.pool)
+		if err != nil || status != 200 || !strings.Contains(body, "holder="+test.want) {
+			t.Errorf("silent at a=%t b=%t: %d %q %v, want %s", test.a, test.b, status, body, err, test.want)
+		}
+	}
+	if got := holdersOf(f, appName); got != "edge-a,edge-b" {
+		t.Fatalf("a silent holder was forgotten: %q", got)
 	}
 }
 

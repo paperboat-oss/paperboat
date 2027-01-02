@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/paperboat-oss/paperboat/edge/internal/control"
+	"github.com/paperboat-oss/paperboat/edge/internal/datacarrier"
 	"github.com/paperboat-oss/paperboat/edge/internal/forward"
 	"github.com/paperboat-oss/paperboat/edge/internal/route"
 	edgetelemetry "github.com/paperboat-oss/paperboat/edge/internal/telemetry"
@@ -44,6 +45,8 @@ type PublicTCPListenerConfig struct {
 	HoldableName func(string) bool
 	// Moved says whether a name's carrier here only finishes what it serves, its machine having moved to other edges.
 	Moved func(string) bool
+	// Silent says whether a name's machine, asked now, does not answer on its carrier here (datacarrier.AnswerWait at most).
+	Silent func(context.Context, string) bool
 	// Entries are this edge's regions (one, or one of each workspace a customer's edge serves), as the control plane last said: it listens
 	// on the ports of the tunnels that come in there. A tunnel of another region is served here only to visitors that region's edges
 	// forward. Nil listens for every region.
@@ -489,9 +492,10 @@ func (p *PublicTCPListeners) accept(ctx context.Context, live *publicTCPListener
 				p.forwardTCP(ctx, connection, forwardPort, hooks)
 				return
 			}
-			current := p.currentDecision(ctx, decision)
-			// The machine moved: a new visitor goes to the edge it is on now, or stays here when that one does not take them.
-			if key := nodemesh.TCPKey(nodemesh.EntryPort{Entry: current.Binding.Entry, Port: current.Binding.PublicPort}); hooks != nil && hooks.Forwarder != nil && p.cfg.Routes.serverFor(current).Moved() && len(hooks.Forwarder.Holders(key)) != 0 {
+			current := p.visitorDecision(ctx, decision)
+			// The machine moved, or does not answer here: a new visitor goes to the edge it is on now, or stays here when that one
+			// does not take them.
+			if key := nodemesh.TCPKey(nodemesh.EntryPort{Entry: current.Binding.Entry, Port: current.Binding.PublicPort}); hooks != nil && hooks.Forwarder != nil && leavesEdge(p.cfg.Routes.serverFor(current)) && len(hooks.Forwarder.Holders(key)) != 0 {
 				keepPublicTCPAlive(connection)
 				if hooks.Forwarder.Forward(ctx, connection, key) == nil {
 					_ = connection.Close()
@@ -503,17 +507,35 @@ func (p *PublicTCPListeners) accept(ctx context.Context, live *publicTCPListener
 	}
 }
 
+// leavesEdge reports whether new visitors of carrier belong on another edge that holds their name.
+func leavesEdge(carrier *datacarrier.Server) bool { return carrier.Moved() || carrier.Overdue() }
+
+// visitorDecision is currentDecision for a visitor who is here: a machine that does not answer them gives way to another one of
+// the tunnel. With no other it is kept: the visitor waits for it or its redial.
+func (p *PublicTCPListeners) visitorDecision(ctx context.Context, held connectorprotocol.IngressDecision) connectorprotocol.IngressDecision {
+	current := p.currentDecision(ctx, held)
+	for p.cfg.Routes.serverFor(current).Unresponsive(ctx) {
+		next := p.currentDecision(ctx, held)
+		if next.ConnectorID == current.ConnectorID && next.SessionID == current.SessionID {
+			break
+		}
+		current = next
+	}
+	return current
+}
+
 // currentDecision is what the authority holds now for the listener's reconciled copy, which can be expired
 // or outdated by the time a visitor arrives. Only a valid decision for the same account, tunnel, listener
-// and port counts: one whose carrier is attached here first, then the newest assignment, then held's
-// session. With none, held is returned and ForwardPublicTCP refuses it against the same authority.
+// and port counts: one whose carrier is attached here first, those whose machine does not answer after the others, then
+// the newest assignment, then held's session. With none, held is returned and ForwardPublicTCP refuses it against the
+// same authority.
 // It runs for every connection, so it looks up held's hostname only, in memory.
 func (p *PublicTCPListeners) currentDecision(ctx context.Context, held connectorprotocol.IngressDecision) connectorprotocol.IngressDecision {
 	decisions, err := p.cfg.Authority.SnapshotForHost(ctx, held.Binding.Hostname)
 	if err != nil {
 		return held
 	}
-	best, found, attached := held, false, false
+	best, found, attached := held, false, 0
 	now := time.Now().UTC()
 	sameSession := func(d connectorprotocol.IngressDecision) bool {
 		return d.ConnectorID == held.ConnectorID && d.SessionID == held.SessionID
@@ -523,9 +545,14 @@ func (p *PublicTCPListeners) currentDecision(ctx context.Context, held connector
 		if b.Protocol != h.Protocol || b.Audience != h.Audience || b.ListenerID != h.ListenerID || b.PublicPort != h.PublicPort || b.AccountID != h.AccountID || b.TunnelID != h.TunnelID || d.Validate(now) != nil {
 			continue
 		}
-		here := p.cfg.Routes.carrierFor(d)
+		here := 0
+		if carrier := p.cfg.Routes.serverFor(d); carrier != nil && !carrier.Overdue() {
+			here = 2
+		} else if carrier != nil {
+			here = 1
+		}
 		better := d.AssignmentGeneration > best.AssignmentGeneration || d.AssignmentGeneration == best.AssignmentGeneration && sameSession(d) && !sameSession(best)
-		if !found || here && !attached || here == attached && better {
+		if !found || here > attached || here == attached && better {
 			best, found, attached = d, true, here
 		}
 	}
@@ -667,6 +694,7 @@ func (p *PublicTCPListeners) WrapTLSListener(listener net.Listener, httpsHostnam
 	shared.routeGrace = p.cfg.RouteGrace
 	shared.holdableName = p.cfg.HoldableName
 	shared.moved = p.cfg.Moved
+	shared.silent = p.cfg.Silent
 	shared.maintenance = p.cfg.Maintenance
 	shared.carrierTunnelHostname = p.cfg.CarrierTunnelHostname
 	shared.local = p.cfg.Local

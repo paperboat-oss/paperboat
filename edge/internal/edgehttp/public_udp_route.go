@@ -32,6 +32,7 @@ type udpRoute struct {
 	held    connectorprotocol.IngressDecision // what the route started with; run owns it
 	live    atomic.Pointer[udpLive]
 	allowed addressVerdicts
+	wanted  atomic.Bool // a client sent something since the last watch
 
 	in, out atomic.Uint64 // bytes not reported yet
 	stuck   atomic.Bool   // the last report failed: nothing passes uncounted
@@ -69,6 +70,9 @@ func (r *udpRoute) inbound(client netip.AddrPort, payload []byte) {
 	if !live.lease.AllowPacket(len(payload)) {
 		r.slowed.Add(1)
 		return
+	}
+	if !r.wanted.Load() {
+		r.wanted.Store(true)
 	}
 	live.channel.Send(client, payload)
 }
@@ -152,7 +156,7 @@ func (r *udpRoute) run(ctx context.Context) {
 
 // dial opens a channel under the authority's present decision.
 func (r *udpRoute) dial(ctx context.Context) (*udpLive, error) {
-	decision := r.owner.currentDecision(ctx, r.held)
+	decision := r.owner.visitorDecision(ctx, r.held)
 	open := connectorprotocol.StreamOpen{Protocol: connectorprotocol.ProtocolName, Version: connectorprotocol.ProtocolVersion, AccountID: decision.Binding.AccountID, TunnelID: decision.Binding.TunnelID, ConnectorID: decision.ConnectorID, SessionID: decision.SessionID, ProcessGeneration: decision.ProcessGeneration, Generation: decision.ConfigGeneration, RouteID: decision.Binding.RouteID, RequestID: "request_" + uuid.NewString(), Kind: connectorprotocol.UDPPublic}
 	if decision.Validate(time.Now().UTC()) != nil {
 		return nil, connectorprotocol.ErrIngressDenied
@@ -163,7 +167,7 @@ func (r *udpRoute) dial(ctx context.Context) (*udpLive, error) {
 	}
 	routes := r.owner.cfg.Routes
 	server := routes.serverFor(authority)
-	if server == nil {
+	if server == nil || server.Overdue() {
 		return nil, ErrDataCarrierRouteUnavailable
 	}
 	openCtx, cancel := context.WithTimeout(ctx, defaultDataCarrierRouteOpenTimeout)
@@ -196,13 +200,25 @@ func (r *DataCarrierRouteRegistry) serverFor(d connectorprotocol.IngressDecision
 	if r == nil {
 		return nil
 	}
-	identity := datacarrier.Identity{AccountID: d.Binding.AccountID, HostID: d.Binding.HostID, TunnelID: d.Binding.TunnelID, ConnectorID: d.ConnectorID, SessionID: d.SessionID, ProcessGeneration: d.ProcessGeneration, Generation: d.ConfigGeneration}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if entry := r.byKey[carrierRouteIdentityKey(identity)]; !r.closed && entry != nil {
+	if entry := r.byKey[carrierRouteIdentityKey(decidedCarrier(d))]; !r.closed && entry != nil {
 		return entry.server
 	}
 	return nil
+}
+
+// ask has the machine a decision names asked when it is quiet.
+func (r *DataCarrierRouteRegistry) ask(d connectorprotocol.IngressDecision) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if entry := r.byKey[carrierRouteIdentityKey(decidedCarrier(d))]; entry != nil {
+		r.answers(entry)
+	}
+}
+
+func decidedCarrier(d connectorprotocol.IngressDecision) datacarrier.Identity {
+	return datacarrier.Identity{AccountID: d.Binding.AccountID, HostID: d.Binding.HostID, TunnelID: d.Binding.TunnelID, ConnectorID: d.ConnectorID, SessionID: d.SessionID, ProcessGeneration: d.ProcessGeneration, Generation: d.ConfigGeneration}
 }
 
 // replace swaps the channel in use; the old one stays a moment for replies on their way, unless the route ends.
@@ -254,7 +270,11 @@ func (r *udpRoute) watch(ctx context.Context, live *udpLive) time.Duration {
 		default: // control is unavailable: what runs keeps running, as an open TCP stream does
 			failures++
 		}
-		// The machine has another carrier (it reconnected, or got UDP through where only TCP did).
+		if r.wanted.Swap(false) {
+			r.owner.cfg.Routes.ask(live.decision)
+		}
+		// The machine has another carrier (it reconnected, or got UDP through where only TCP did), or it does not answer and
+		// another machine of the tunnel does.
 		next := r.owner.currentDecision(ctx, live.decision)
 		if server := r.owner.cfg.Routes.serverFor(next); failures == 0 && server != nil && server != live.server {
 			r.held = next
