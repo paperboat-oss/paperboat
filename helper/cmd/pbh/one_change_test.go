@@ -68,19 +68,6 @@ func TestOnlyOneCommandChangesTheMachine(t *testing.T) {
 			}
 			return uninstall(t.Context(), false, true, out)
 		}},
-		"the files an update keeps": {"pbh update", func(t *testing.T, dir string, out io.Writer) error {
-			err := func() error {
-				steps, err := updateStepsFor(t.Context(), releaseFeed{}, dir, unfinishedUpdate{To: "2026.12.02.1"}, func(string, string, string) {}, out)
-				if err == nil {
-					_, err = steps.backup()
-				}
-				return err
-			}()
-			if u, _ := readUnfinished(dir); u != nil {
-				t.Error("the update kept files that another command was changing")
-			}
-			return err
-		}},
 		"an update that stopped halfway": {"pbh update", func(t *testing.T, dir string, out io.Writer) error {
 			file := filepath.Join(dir, "file")
 			if err := os.WriteFile(file, []byte("old"), 0o600); err != nil {

@@ -76,14 +76,14 @@ func restoreCommand(ctx context.Context, o restoreOptions, out io.Writer) error 
 	if !isRoot() {
 		return elevatedHere(ctx, out)
 	}
-	if err := servicePackageReady(filepath.Join(defaultBinaries, "pbh")); err != nil {
-		return err
-	}
-	unlock, err := lockMachine(ctx, defaultState, "pbh restore", out)
+	unlock, err := lockMachineAndUpdates(ctx, defaultState, "pbh restore", out)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	if err := servicePackageReady(filepath.Join(defaultBinaries, "pbh")); err != nil {
+		return err
+	}
 	if o.undo {
 		return undoRestore(ctx, defaultState, out)
 	}

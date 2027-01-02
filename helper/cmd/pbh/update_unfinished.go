@@ -89,13 +89,12 @@ func lockUpdate(dir string) (unlock func(), err error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	lock, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	lock, err := tryLock(path, updateCommandName)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return nil, errUpdateRuns
+	}
 	if err != nil {
 		return nil, err
-	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		lock.Close()
-		return nil, errUpdateRuns
 	}
 	return func() { lock.Close() }, nil
 }
@@ -249,7 +248,7 @@ func updateSettle(ctx context.Context, dir string, out io.Writer) error {
 		return err
 	}
 	defer unlock()
-	free, err := lockMachine(ctx, dir, "pbh update", out)
+	free, err := lockMachine(ctx, dir, updateCommandName, out)
 	if err != nil {
 		return err
 	}

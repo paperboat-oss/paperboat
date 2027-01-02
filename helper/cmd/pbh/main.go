@@ -126,7 +126,7 @@ func execute(ctx context.Context, reporter *reporting.Reporter, args []string, o
 		}
 		// A refusal carries no underlying error: its message is everything there is to say, to us too.
 		switch err.(type) {
-		case commandError, skewRefusal:
+		case commandError, skewRefusal, machineBusy:
 			fmt.Fprintf(diagnostic, "pbh: %s\n", err.Error())
 			return code
 		}

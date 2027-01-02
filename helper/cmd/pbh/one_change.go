@@ -38,45 +38,107 @@ var machineLock *os.File
 // passedLockFD is where a child finds the lock: the first of exec.Cmd.ExtraFiles.
 const passedLockFD = 3
 
+// machineBusy is a command that changed nothing, because another one still changes the machine or because it was stopped while it waited.
+type machineBusy struct{ commandError }
+
+func (e machineBusy) Unwrap() error { return e.commandError }
+
 // lockMachine has command, such as "pbh apply", wait until no other one changes this machine. Inside a command that holds the lock
-// already it does nothing.
+// already it does nothing. Whoever needs the update's lock too takes that one first.
 func lockMachine(ctx context.Context, dir, command string, out io.Writer) (unlock func(), err error) {
 	path := machineLockPath(dir)
 	if path == "" || machineLock != nil {
 		return func() {}, nil
 	}
+	lock, err := waitForLock(ctx, path, command, out)
+	if err != nil {
+		return nil, err
+	}
+	machineLock = lock
+	return func() { machineLock = nil; lock.Close() }, nil
+}
+
+// lockMachineAndUpdates is lockMachine for a command that takes the service or its database away: an update starts the service again.
+// The pbh apply that a restore runs takes only the machine's lock, which it is handed.
+func lockMachineAndUpdates(ctx context.Context, dir, command string, out io.Writer) (unlock func(), err error) {
+	if machineLockPath(dir) == "" {
+		return func() {}, nil
+	}
+	updates, err := waitForLock(ctx, updateLockPath(dir), command, out)
+	if err != nil && !errors.Is(err, os.ErrNotExist) { // on a new machine nothing was ever updated
+		return nil, err
+	}
+	free, err := lockMachine(ctx, dir, command, out)
+	if err != nil {
+		updates.Close()
+		return nil, err
+	}
+	return func() { free(); updates.Close() }, nil
+}
+
+// lockForUpdate is beginUpdate that waits for a command other than an update.
+func lockForUpdate(ctx context.Context, dir string, out io.Writer) (unlock func(), err error) {
+	path := updateLockPath(dir)
+	for {
+		unlock, err = beginUpdate(dir)
+		if !errors.Is(err, errUpdateRuns) || lockedBy(path) == updateCommandName {
+			return unlock, err
+		}
+		lock, err := waitForLock(ctx, path, updateCommandName, out)
+		if err != nil {
+			return nil, err
+		}
+		lock.Close()
+	}
+}
+
+const updateCommandName = "pbh update"
+
+// tryLock takes the lock at path and writes there who has it; syscall.EWOULDBLOCK while another command does.
+func tryLock(path, command string) (*os.File, error) {
 	lock, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
-		return nil, withMessage("could not see whether another pbh command changes this machine", err)
+		return nil, err
 	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		lock.Close()
+		return nil, err
+	}
+	// Only for the message of whoever waits: the lock holds without it.
+	_ = lock.Truncate(0)
+	_, _ = lock.WriteAt([]byte(command+"\n"), 0)
+	return lock, nil
+}
+
+func waitForLock(ctx context.Context, path, command string, out io.Writer) (*os.File, error) {
 	deadline, said := time.Now().Add(machineLockWait), false
 	for {
-		err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		lock, err := tryLock(path, command)
 		if err == nil {
-			break
+			return lock, nil
 		}
 		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
-			lock.Close()
 			return nil, withMessage("could not see whether another pbh command changes this machine", err)
 		}
 		if time.Now().After(deadline) {
-			lock.Close()
-			return nil, commandError(fmt.Sprintf("%s is still changing this machine, so nothing was changed. Wait until it is done, then run %s again", lockedBy(path), command))
+			return nil, machineBusy{commandError(fmt.Sprintf("%s is still changing this machine, so nothing was changed. Wait until it is done, then run %s again", lockedBy(path), command))}
 		}
 		if !said {
 			said = true
 			steps.Say(out, fmt.Sprintf("Waiting for %s, which is changing this machine, for up to %d minutes", lockedBy(path), int(machineLockWait/time.Minute)))
 		}
 		if pause(ctx, machineLockPoll); ctx.Err() != nil {
-			lock.Close()
-			return nil, commandError("Stopped. Nothing was changed.")
+			return nil, machineBusy{commandError("Stopped. Nothing was changed.")}
 		}
 	}
-	// Only for the message of whoever waits: the lock holds without it.
-	_ = lock.Truncate(0)
-	_, _ = lock.WriteAt([]byte(command+"\n"), 0)
-	machineLock = lock
-	return func() { machineLock = nil; lock.Close() }, nil
+}
+
+// saidBy hands each line that is written to it to a report.
+type saidBy func(line string)
+
+func (say saidBy) Write(p []byte) (int, error) {
+	say(strings.TrimSpace(string(p)))
+	return len(p), nil
 }
 
 // lockedBy is the command that holds the lock, as it wrote it there.

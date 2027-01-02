@@ -82,7 +82,7 @@ func uninstall(ctx context.Context, removeData, yes bool, out io.Writer) error {
 		fmt.Fprintln(out, "Nothing changed.")
 		return nil
 	}
-	unlock, err := lockMachine(ctx, defaultState, "pbh uninstall", out)
+	unlock, err := lockMachineAndUpdates(ctx, defaultState, "pbh uninstall", out)
 	if err != nil {
 		return err
 	}

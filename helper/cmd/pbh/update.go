@@ -147,12 +147,19 @@ func updateApply(ctx context.Context, o updateApplyOptions, out io.Writer) error
 		return err
 	}
 	report := requestReport(node, request, target, out)
-	unlock, err := beginUpdate(dir)
+	waiting := saidBy(func(line string) { report("downloading", line, "") }) // the server waits longer for an update that began
+	unlock, err := lockForUpdate(ctx, dir, waiting)
 	if err != nil {
 		report("failed", err.Error(), supportref.New())
 		return err
 	}
 	defer unlock()
+	free, err := lockMachine(ctx, dir, updateCommandName, waiting)
+	if err != nil {
+		report("failed", err.Error(), supportref.New())
+		return err
+	}
+	defer free()
 	if target == version { // a try before this one got that far
 		report("succeeded", "", "")
 		return nil
@@ -165,7 +172,7 @@ func updateApply(ctx context.Context, o updateApplyOptions, out io.Writer) error
 	if err != nil {
 		return err
 	}
-	steps, err := updateStepsFor(ctx, feed, dir, unfinishedUpdate{To: target, Request: request, WayBack: o.wayBack, Args: installArgs(dir), Limit: installReleaseTimeout}, report, out)
+	steps, err := updateStepsFor(feed, dir, unfinishedUpdate{To: target, Request: request, WayBack: o.wayBack, Args: installArgs(dir), Limit: installReleaseTimeout}, report)
 	if err != nil {
 		return err
 	}
@@ -288,31 +295,20 @@ func releaseWanted(version string) (string, error) {
 }
 
 // updateStepsFor is the one update path: update-apply (the console's Update button), update-task and `pbh update` run it. report
-// receives each step; the caller decides where it goes. From backup until settled or restored no other command changes this machine:
-// going back would undo what that one did.
-func updateStepsFor(ctx context.Context, feed releaseFeed, dir string, u unfinishedUpdate, report func(state, detail, reference string), out io.Writer) (updateSteps, error) {
+// receives each step; the caller decides where it goes, and holds the machine's lock: going back would undo what another command did.
+func updateStepsFor(feed releaseFeed, dir string, u unfinishedUpdate, report func(state, detail, reference string)) (updateSteps, error) {
 	steps, err := updateStepsIn(feed, filepath.Join(dir, "update"), u.To)
 	u.From = version
 	steps.report = report
-	var unlock func()
 	steps.backup = func() (func() error, error) {
-		var err error
-		if unlock, err = lockMachine(ctx, dir, "pbh update", out); err != nil {
-			return nil, err
-		}
 		files, err := installedFiles(dir)
-		if err == nil {
-			err = keepInstallation(dir, u, files)
-		}
 		if err != nil {
-			unlock()
 			return nil, err
 		}
-		return func() error { defer unlock(); return restorePrevious(dir) }, nil
+		return func() error { return restorePrevious(dir) }, keepInstallation(dir, u, files)
 	}
 	steps.install = func(ctx context.Context, binary string) error { return installRelease(ctx, binary, u) }
 	steps.settled = func(succeeded bool) error {
-		defer unlock()
 		if succeeded {
 			return u.succeeded(dir)
 		}

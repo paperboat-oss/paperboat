@@ -14,7 +14,7 @@ pbh maintenance off
 
 `pbh status` only shows that the service runs. `pbh doctor` checks that it works. Every failed check names the fix.
 
-One command at a time changes a machine. If you run `pbh apply` during an update, it says what it waits for and starts when that is done. After 15 minutes it stops without changing anything: run it again later.
+One command at a time changes a machine. If you run `pbh apply` during an update, it says what it waits for and starts when that is done. After 15 minutes it stops without changing anything: run it again later. An update of the whole installation that meets another command waits too, and starts again by itself.
 
 ## Health and metrics
 
