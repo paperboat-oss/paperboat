@@ -55,6 +55,7 @@ type Decision struct {
 	Role                  string
 	PolicyGeneration      int64
 	TeamGeneration        int64
+	SuspendedGeneration   int64 // the team's number when it was last suspended
 	MembershipGeneration  int64
 	BindingGeneration     int64
 	TeamID                string // the team whose browser link lets a member in; empty for the owner, a guest and an email share
@@ -228,12 +229,12 @@ func sameDecision(a, b Decision) bool {
 
 // sameAccess reports whether b grants the access a did: who, which terminal, role and every generation that
 // fences it. The team's own number is not one: it moves with an invitation, and b was decided from the rows as they
-// are. An attached terminal is checked with it, not sameDecision: its route moving to another edge (a pb
+// are. Access from before the team's last suspension stays ended, also when the suspension is over by now. An attached terminal is checked with it, not sameDecision: its route moving to another edge (a pb
 // update's new worker activates its own carrier) is routing, and the edge holding the terminal keeps serving it,
 // as Teleport's connection monitor ends a session for a lock or an expired certificate, never a proxy change
 // (lib/srv/monitor.go).
 func sameAccess(a, b Decision) bool {
-	return validDecision(b, a.UserID, a.TerminalSessionID) && a.GuestSessionID == b.GuestSessionID && a.Role == b.Role && a.PolicyGeneration == b.PolicyGeneration && a.MembershipGeneration == b.MembershipGeneration && a.BindingGeneration == b.BindingGeneration && a.MachineID == b.MachineID && a.Inbox == b.Inbox && a.InspectorCredentialID == b.InspectorCredentialID && a.RecordingID == b.RecordingID && a.EnvironmentID == b.EnvironmentID && a.OwnerAccountID == b.OwnerAccountID && a.WorkspaceID == b.WorkspaceID
+	return validDecision(b, a.UserID, a.TerminalSessionID) && a.GuestSessionID == b.GuestSessionID && a.Role == b.Role && a.PolicyGeneration == b.PolicyGeneration && b.SuspendedGeneration <= a.TeamGeneration && a.MembershipGeneration == b.MembershipGeneration && a.BindingGeneration == b.BindingGeneration && a.MachineID == b.MachineID && a.Inbox == b.Inbox && a.InspectorCredentialID == b.InspectorCredentialID && a.RecordingID == b.RecordingID && a.EnvironmentID == b.EnvironmentID && a.OwnerAccountID == b.OwnerAccountID && a.WorkspaceID == b.WorkspaceID
 }
 
 func scopeForRole(role string) string {

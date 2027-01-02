@@ -163,25 +163,27 @@ func TestInspectorRemoteAccessPostgres(t *testing.T) {
 		t.Fatalf("revoked network admission count=%d err=%v", count, err)
 	}
 
-	// What was opened before a suspension stays ended when it is lifted.
+	// What was opened before a suspension stays ended when it is lifted, the second time too; what is opened after it works.
 	teamstest.SetResourceAccess(t, database, "team_ih_"+suffix, mate, "tunnel", lease, "inspect", true)
-	if grant, err = service.Issue(ctx, inspectaccess.IssueRequest{AccountID: mate, ResourceKind: "tunnel", ResourceID: lease, RouteID: input.RouteID, Action: "inspect", TTL: time.Minute}); err != nil {
-		t.Fatal(err)
-	}
-	input.Token = grant.Token
-	if _, err = service.ResolveAccess(ctx, input); err != nil {
-		t.Fatal(err)
-	}
-	exec(`UPDATE paperboat.teams SET suspended=true,suspended_at=now(),suspended_by=owner_account,generation=generation+1 WHERE team_id=$1`, "team_ih_"+suffix)
-	exec(`UPDATE paperboat.teams SET suspended=false,suspended_at=NULL,suspended_by=NULL,generation=generation+1 WHERE team_id=$1`, "team_ih_"+suffix)
-	if err = database.SQL().QueryRowContext(ctx, `SELECT count(*) FROM paperboat.inspector_native_admissions WHERE credential_id=$1`, grant.CredentialID).Scan(&count); err != nil || count != 0 {
-		t.Errorf("network admissions from before the suspension: %d, %v", count, err)
-	}
-	if _, err = service.ResolveAccess(ctx, input); !errors.Is(err, inspectaccess.ErrNotAuthorized) {
-		t.Errorf("machine's check of a credential from before the suspension: %v", err)
-	}
-	if _, err = service.ResolveBrowserCredential(ctx, mate, grant.CredentialID); !errors.Is(err, inspectaccess.ErrNotAuthorized) {
-		t.Errorf("console's check of a credential from before the suspension: %v", err)
+	for range 2 {
+		if grant, err = service.Issue(ctx, inspectaccess.IssueRequest{AccountID: mate, ResourceKind: "tunnel", ResourceID: lease, RouteID: input.RouteID, Action: "inspect", TTL: time.Minute}); err != nil {
+			t.Fatal(err)
+		}
+		input.Token = grant.Token
+		if _, err = service.ResolveAccess(ctx, input); err != nil {
+			t.Fatal(err)
+		}
+		exec(`UPDATE paperboat.teams SET suspended=true,suspended_at=now(),suspended_by=owner_account,generation=generation+1 WHERE team_id=$1`, "team_ih_"+suffix)
+		exec(`UPDATE paperboat.teams SET suspended=false,suspended_at=NULL,suspended_by=NULL,generation=generation+1 WHERE team_id=$1`, "team_ih_"+suffix)
+		if err = database.SQL().QueryRowContext(ctx, `SELECT count(*) FROM paperboat.inspector_native_admissions WHERE credential_id=$1`, grant.CredentialID).Scan(&count); err != nil || count != 0 {
+			t.Errorf("network admissions from before the suspension: %d, %v", count, err)
+		}
+		if _, err = service.ResolveAccess(ctx, input); !errors.Is(err, inspectaccess.ErrNotAuthorized) {
+			t.Errorf("machine's check of a credential from before the suspension: %v", err)
+		}
+		if _, err = service.ResolveBrowserCredential(ctx, mate, grant.CredentialID); !errors.Is(err, inspectaccess.ErrNotAuthorized) {
+			t.Errorf("console's check of a credential from before the suspension: %v", err)
+		}
 	}
 }
 

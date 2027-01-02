@@ -48,7 +48,22 @@ func TestHeldBrowserTerminalSurvivesItsRouteMovingEdgesPostgres(t *testing.T) {
 // A member's shell on a team machine stayed open and operating after they were removed from the team: the 2 s recheck
 // asked only whether the terminal was theirs.
 func TestHeldBrowserTerminalEndsWhenItsOwnerLeavesTheTeamPostgres(t *testing.T) {
-	testHeldBrowserTerminal(t, func(database *db.DB, exec func(string, ...any), account, machine string) {
+	testHeldBrowserTerminal(t, onATeamMachine(t), func(exec func(string, ...any), account, machine string) {
+		exec(`UPDATE team_members SET active=false,membership_generation=membership_generation+1 WHERE account_id=$1`, account)
+	})
+}
+
+// Suspended and back between two rechecks: no recheck saw the team suspended, and the terminal ends all the same.
+func TestHeldBrowserTerminalEndsWhenItsTeamWasSuspendedMeanwhilePostgres(t *testing.T) {
+	testHeldBrowserTerminal(t, onATeamMachine(t), func(exec func(string, ...any), account, machine string) {
+		exec(`UPDATE teams SET suspended=true,suspended_at=now(),suspended_by=owner_account,generation=generation+1 WHERE owner_account=$1`, account)
+		exec(`UPDATE teams SET suspended=false,suspended_at=NULL,suspended_by=NULL,generation=generation+1 WHERE owner_account=$1`, account)
+	})
+}
+
+// onATeamMachine makes the held terminal's machine one of a paid team, and opens the terminal to that team.
+func onATeamMachine(t *testing.T) func(*db.DB, func(string, ...any), string, string) {
+	return func(database *db.DB, exec func(string, ...any), account, machine string) {
 		team := account + "-team"
 		exec(`INSERT INTO teams(team_id,owner_account,generation) VALUES($1,$2,1)`, team, account)
 		exec(`INSERT INTO team_members(team_id,account_id,membership_generation,role,active) VALUES($1,$2,1,'member',true)`, team, account)
@@ -62,9 +77,7 @@ func TestHeldBrowserTerminalEndsWhenItsOwnerLeavesTheTeamPostgres(t *testing.T) 
 				_, _ = database.SQL().ExecContext(context.Background(), query, team)
 			}
 		})
-	}, func(exec func(string, ...any), account, machine string) {
-		exec(`UPDATE team_members SET active=false,membership_generation=membership_generation+1 WHERE account_id=$1`, account)
-	})
+	}
 }
 
 // testHeldBrowserTerminal holds a browser terminal over a move of its route; setup prepares the machine before it is

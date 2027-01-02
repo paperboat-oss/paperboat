@@ -53,7 +53,7 @@ func machineBrowserDecision(current usermachines.TerminalBrowserDecision, err er
 	if err != nil {
 		return Decision{}, err
 	}
-	if current.PolicyGeneration > math.MaxInt64 || current.TeamGeneration > math.MaxInt64 || current.MembershipGeneration > math.MaxInt64 || current.BindingGeneration > math.MaxInt64 {
+	if current.PolicyGeneration > math.MaxInt64 || current.TeamGeneration > math.MaxInt64 || current.SuspendedGeneration > math.MaxInt64 || current.MembershipGeneration > math.MaxInt64 || current.BindingGeneration > math.MaxInt64 {
 		return Decision{}, ErrHostUnavailable
 	}
 	subjectID := current.AccountID
@@ -64,7 +64,7 @@ func machineBrowserDecision(current usermachines.TerminalBrowserDecision, err er
 	if current.Role == usermachines.TerminalBrowserRoleOwner {
 		team = ""
 	}
-	return Decision{GuestSessionID: current.GuestSessionID, UserID: subjectID, OwnerAccountID: current.MachineAccountID, WorkspaceID: current.WorkspaceID, TerminalSessionID: current.SessionID, MachineID: current.MachineID, EnvironmentID: current.EnvironmentID, HostWSSURL: current.HostWSSURL, EdgeNodeID: current.EdgeNodeID, EdgeProcessEpoch: current.EdgeProcessEpoch, Role: string(current.Role), PolicyGeneration: int64(current.PolicyGeneration), TeamGeneration: int64(current.TeamGeneration), MembershipGeneration: int64(current.MembershipGeneration), BindingGeneration: int64(current.BindingGeneration), TeamID: team}, nil
+	return Decision{GuestSessionID: current.GuestSessionID, UserID: subjectID, OwnerAccountID: current.MachineAccountID, WorkspaceID: current.WorkspaceID, TerminalSessionID: current.SessionID, MachineID: current.MachineID, EnvironmentID: current.EnvironmentID, HostWSSURL: current.HostWSSURL, EdgeNodeID: current.EdgeNodeID, EdgeProcessEpoch: current.EdgeProcessEpoch, Role: string(current.Role), PolicyGeneration: int64(current.PolicyGeneration), TeamGeneration: int64(current.TeamGeneration), SuspendedGeneration: int64(current.SuspendedGeneration), MembershipGeneration: int64(current.MembershipGeneration), BindingGeneration: int64(current.BindingGeneration), TeamID: team}, nil
 }
 
 func (a MachineAuthorizer) SnapshotProcess(ctx context.Context, admission Decision) (int64, error) {

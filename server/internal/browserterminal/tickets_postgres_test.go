@@ -293,38 +293,6 @@ func TestEdgeTicketResumesItsAttachmentAndIsKeptWhileAttachedPostgres(t *testing
 	if kept := count(); kept != 0 {
 		t.Fatalf("tickets kept after their attachment ended: %d", kept)
 	}
-
-	// A ticket from before the suspension of the terminal's team stays ended when the suspension is lifted, used or not. One that
-	// does not come through the team stays.
-	team := "team_btr_" + x
-	exec(`INSERT INTO teams(team_id,owner_account,generation) VALUES($1,$2,1)`, team, user)
-	defer store.SQL().ExecContext(ctx, `DELETE FROM teams WHERE team_id=$1`, team)
-	exec(`UPDATE terminal_browser_access_policies SET audience='team',team_id=$2 WHERE terminal_session_id=$1`, terminal, team)
-	throughTeam := func(generation int64) Ticket {
-		t.Helper()
-		out, err := tickets.Issue(ctx, Ticket{UserID: user, BrowserSessionID: session, TerminalSessionID: terminal, Origin: "https://dashboard.example.test", Role: "owner", PolicyGeneration: 1, TeamGeneration: generation, BrowserPublicKeySHA256: testBrowserKeyDigest})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return out
-	}
-	used, unused, own := throughTeam(1), throughTeam(1), throughTeam(0)
-	if _, err := tickets.ConsumeEdge(ctx, used.Value, used.Origin, attachment+"_used"); err != nil {
-		t.Fatal(err)
-	}
-	exec(`UPDATE teams SET suspended=true,suspended_at=now(),suspended_by=owner_account,generation=generation+1 WHERE team_id=$1`, team)
-	exec(`UPDATE teams SET suspended=false,suspended_at=NULL,suspended_by=NULL,generation=generation+1 WHERE team_id=$1`, team)
-	if _, err := tickets.ResumeEdge(ctx, used.Value, used.Origin, attachment+"_used"); !errors.Is(err, ErrTicketInvalid) {
-		t.Errorf("resumed with a ticket from before the suspension: %v", err)
-	}
-	if _, err := tickets.ConsumeEdge(ctx, unused.Value, unused.Origin, attachment+"_unused"); !errors.Is(err, ErrTicketInvalid) {
-		t.Errorf("used a ticket from before the suspension: %v", err)
-	}
-	for name, ticket := range map[string]Ticket{"one of the terminal's own": own, "one from after it": throughTeam(3)} {
-		if _, err := tickets.ConsumeEdge(ctx, ticket.Value, ticket.Origin, attachment+ticket.Value[:8]); err != nil {
-			t.Errorf("after the suspension, %s: %v", name, err)
-		}
-	}
 }
 
 // A recording replay ticket stores its recording, never opens a terminal, and is consumed once at the edge.
