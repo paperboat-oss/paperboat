@@ -135,6 +135,11 @@ func (r *RuntimeRouteRegistry) Attach(route RuntimeRoute) error {
 		return ErrRuntimeRouteRegistryClosed
 	}
 	old := r.byRoute[validated.RouteID]
+	if old != nil && old.route.Server != validated.Server && serverDone(old.route.Server) {
+		// Its watcher is about to do the same: what is left of the route decides, not a closed connection.
+		r.detachLocked(old)
+		old = r.byRoute[validated.RouteID]
+	}
 	for _, standby := range r.standby[validated.RouteID] {
 		// A standby's carrier re-reads its held admission, whose hold sets its own expiry.
 		previous := standby.route
@@ -164,13 +169,19 @@ func (r *RuntimeRouteRegistry) Attach(route RuntimeRoute) error {
 		r.mu.Unlock()
 		return ErrRuntimeRouteRegistryConflict
 	}
-	if old != nil && old.route.Server.NewerThan(validated.Server) && !serverDone(old.route.Server) && redialedRuntimeRoute(old.route, validated) {
+	if old != nil && old.route.Server.NewerThan(validated.Server) && redialedRuntimeRoute(old.route, validated) {
 		r.retireLocked(entry, old.route) // the older connection of the session stands by, whichever attached last
+		if old.route.Server.Silent() {
+			r.askLocked(entry)
+		}
 		r.mu.Unlock()
 		go r.watchEntry(entry)
 		return nil
 	}
 	if old != nil {
+		if old.route.Server.NewerThan(validated.Server) {
+			validated.Server.Ask() // a changed admission that reached the older connection first: it may be dead
+		}
 		r.retireLocked(old, validated)
 		delete(r.byHost, old.host)
 	}
@@ -247,6 +258,10 @@ func (r *RuntimeRouteRegistry) watchEntry(entry *runtimeRouteEntry) {
 func (r *RuntimeRouteRegistry) detachEntry(entry *runtimeRouteEntry) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.detachLocked(entry)
+}
+
+func (r *RuntimeRouteRegistry) detachLocked(entry *runtimeRouteEntry) {
 	r.removeStandbyLocked(entry.route.RouteID, func(standby *runtimeRouteEntry) bool { return standby == entry })
 	if current := r.byRoute[entry.route.RouteID]; current == entry {
 		delete(r.byRoute, entry.route.RouteID)
@@ -310,7 +325,7 @@ func (r *RuntimeRouteRegistry) DetachAdmission(admission datacarrier.ExpectedAdm
 		}
 		return ErrRuntimeRouteRegistryStale
 	}
-	// Another connection with the same admission (a redial) serves on at once; its own handler ends it on a withdrawal.
+	// Another connection with the same admission (a redial) takes the route at once; its own handler ends it on a withdrawal.
 	r.removeStandbyLocked(admission.RouteID, func(standby *runtimeRouteEntry) bool {
 		same := standby.route
 		same.Server, same.ExpiresAt = entry.route.Server, entry.route.ExpiresAt
@@ -609,12 +624,14 @@ func (t *RuntimeRouteTransport) RoundTrip(request *http.Request) (*http.Response
 		host = request.URL.Host
 	}
 	candidates := t.registry.candidates(host)
-	if len(candidates) == 0 && t.registry.lost.recent(normalizeRuntimeHost(host)) {
-		// The route's carrier just ended; hold for the machine's re-attach instead of an instant 503.
-		awaitCarrier(request.Context(), carrierReattachWait, func() bool {
-			candidates = t.registry.candidates(host)
-			return len(candidates) > 0
-		})
+	if len(candidates) == 0 {
+		// The route's carrier just ended; hold for another one's answer or the machine's re-attach instead of an instant 503.
+		if _, attached := t.registry.Lookup(host); attached || t.registry.lost.recent(normalizeRuntimeHost(host)) {
+			awaitCarrier(request.Context(), carrierReattachWait, func() bool {
+				candidates = t.registry.candidates(host)
+				return len(candidates) > 0
+			})
+		}
 	}
 	if len(candidates) == 0 {
 		return nil, fmt.Errorf("%w: route is not ready", ErrRuntimeRouteRegistryUnavailable)

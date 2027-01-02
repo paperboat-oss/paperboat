@@ -108,12 +108,20 @@ func (m *RuntimeRouteMatcher) Match(host, requestPath string) (route.RouteMatch,
 }
 
 func (m *RuntimeRouteMatcher) Acquire(ctx context.Context, host, requestPath string) (*route.StreamLease, route.RouteMatch, error) {
-	leased, entryDone, ok := m.lookup(host, requestPath)
-	if !ok {
-		return nil, route.RouteMatch{}, route.ErrNoMatch
-	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	leased, entryDone, ok := m.lookup(host, requestPath)
+	if ok && leased.Server.Silent() {
+		// A lease ends with its connection, so the request waits for the one that will serve it.
+		ok = awaitCarrier(ctx, carrierReattachWait, func() bool {
+			var found bool
+			leased, entryDone, found = m.lookup(host, requestPath)
+			return found && !leased.Server.Silent()
+		})
+	}
+	if !ok {
+		return nil, route.RouteMatch{}, route.ErrNoMatch
 	}
 	streamContext, cancel := context.WithCancelCause(ctx)
 	match := runtimeRouteMatch(leased)

@@ -66,8 +66,6 @@ type dataCarrierRouteEntry struct {
 	state                     ReplicaState
 	// confirmed is the assignment generation of each route this carrier's machine said it serves (ProbeRoutes).
 	confirmed map[string]uint64
-	// asked is set while serveOnceItAnswers runs for this connection.
-	asked bool
 }
 
 // ReplicaState is the edge-local, secret-free selection observation for one
@@ -212,43 +210,24 @@ func (r *DataCarrierRouteRegistry) removeLocked(entry *dataCarrierRouteEntry, ke
 		r.lost.mark(tunnelLossKey(entry.identity.AccountID, entry.identity.TunnelID))
 	}
 	for _, other := range others {
-		if !other.asked {
-			other.asked = true
-			go r.serveOnceItAnswers(other, key)
-		}
+		go r.serveOnceItAnswers(other, key)
 	}
 }
 
-// carrierPing bounds one ping of serveOnceItAnswers.
-const carrierPing = 5 * time.Second
-
-// serveOnceItAnswers pings a connection left over after the serving one ended, until it answers or ends: one whose machine
-// is gone looks alive until its idle limit, and requests sent there would hang. It is not closed for being silent, because
-// a stalled machine may still finish its open streams on it.
+// serveOnceItAnswers lets a connection left over after the serving one ended serve when its machine has answered.
 func (r *DataCarrierRouteRegistry) serveOnceItAnswers(entry *dataCarrierRouteEntry, key string) {
 	defer safego.Report()
-	for {
-		ctx, cancel := context.WithTimeout(context.Background(), carrierPing)
-		err := entry.server.Ping(ctx)
-		cancel()
-		r.mu.Lock()
-		attached := r.carrierLocked(key, entry.server) == entry
-		if err == nil || !attached {
-			entry.asked = false
-			if attached {
-				r.serveLocked(entry, key)
-			}
-			r.mu.Unlock()
-			r.wake()
-			return
-		}
-		r.mu.Unlock()
-		select {
-		case <-entry.done:
-			return
-		case <-time.After(time.Second):
-		}
+	select {
+	case <-entry.server.Ask():
+	case <-entry.done:
+		return
 	}
+	r.mu.Lock()
+	if r.carrierLocked(key, entry.server) == entry {
+		r.serveLocked(entry, key)
+	}
+	r.mu.Unlock()
+	r.wake()
 }
 
 func (r *DataCarrierRouteRegistry) wake() {

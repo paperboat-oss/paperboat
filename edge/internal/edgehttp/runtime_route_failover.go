@@ -1,17 +1,20 @@
 package edgehttp
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"slices"
+	"time"
 
 	"github.com/paperboat-oss/paperboat/edge/internal/datacarrier"
+	"github.com/paperboat-oss/paperboat/shared/safego"
 )
 
-// A route has at most two carriers here: the current one and, for a moment after a worker handover, the
-// standby it replaced. Requests go to a live carrier whose host is not draining first; an idempotent
-// request that fails on one before any response is retried once on the other, as net/http replays a GET
-// on a broken reused connection.
+// A route has the carrier that serves it and the standbys it replaced, after a worker handover or a redial. Requests go to
+// a live carrier whose host is not draining first, and to a standby only once its machine has answered: one that is gone
+// without a word looks alive for a while. An idempotent request that fails on one before any response is retried once on
+// another, as net/http replays a GET on a broken reused connection.
 
 // runtimeCandidate is one carrier of a route with the channel closed when it is withdrawn.
 type runtimeCandidate struct {
@@ -84,6 +87,41 @@ func (r *RuntimeRouteRegistry) promoteStandbyLocked(routeID string) {
 	}
 	r.byRoute[routeID] = next
 	r.byHost[next.host] = next
+	// The route stays attached here without a break, but requests wait for an answer: each of these may be dead.
+	for _, entry := range append([]*runtimeRouteEntry{next}, r.standby[routeID]...) {
+		r.askLocked(entry)
+	}
+}
+
+// askLocked lets entry take requests once its machine has answered.
+func (r *RuntimeRouteRegistry) askLocked(entry *runtimeRouteEntry) {
+	answer := entry.route.Server.Ask()
+	go func() {
+		defer safego.Report()
+		select {
+		case <-answer:
+			r.takeOver(entry)
+		case <-entry.done:
+		}
+	}()
+}
+
+// takeOver makes a standby that answered the serving connection when the serving one is silent, or is an older connection
+// of the same registration that answered sooner.
+func (r *RuntimeRouteRegistry) takeOver(entry *runtimeRouteEntry) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	routeID := entry.route.RouteID
+	serving, i := r.byRoute[routeID], slices.Index(r.standby[routeID], entry)
+	if serving == nil || i < 0 || entry.route.Server.DrainingNow() {
+		return
+	}
+	if !serving.route.Server.Silent() && (!entry.route.Server.NewerThan(serving.route.Server) || newerRuntimeRoute(entry.route, serving.route)) {
+		return
+	}
+	r.standby[routeID][i] = serving
+	r.byRoute[routeID] = entry
+	r.byHost[entry.host] = entry
 }
 
 // dropStandbyLocked closes every standby of the route.
@@ -113,45 +151,105 @@ func (r *RuntimeRouteRegistry) removeStandbyLocked(routeID string, match func(*r
 	return removed
 }
 
-// candidates returns the live carriers of host's route, one whose host is not draining first.
-func (r *RuntimeRouteRegistry) candidates(host string) []runtimeCandidate {
-	current, revoked, ok := r.acquire(host)
-	if !ok || current.Server == nil {
-		return nil
-	}
-	out := []runtimeCandidate{{route: current, revoked: revoked}}
-	r.mu.RLock()
-	standbys := r.standby[current.RouteID]
-	i := newestStandby(standbys, func(*datacarrier.Server) bool { return true })
-	if i < 0 {
-		r.mu.RUnlock()
-		return out
-	}
-	standby, route := standbys[i], standbys[i].route
-	r.mu.RUnlock()
-	route.Hostname = current.Hostname
-	out = append(out, runtimeCandidate{route: route, revoked: standby.done})
-	if current.Server.DrainingNow() && !route.Server.DrainingNow() {
-		out[0], out[1] = out[1], out[0]
-	}
-	return out
+func (e *runtimeRouteEntry) candidate() runtimeCandidate {
+	route := e.route
+	route.Hostname = e.host
+	return runtimeCandidate{route: route, revoked: e.done}
 }
 
-// roundTripCandidates sends request on the first candidate and retries once on the second when
+// candidates returns the connections of host's route a request may go to, one whose host is not draining first. It is empty
+// while the serving one is silent: whichever answers first serves.
+func (r *RuntimeRouteRegistry) candidates(host string) []runtimeCandidate {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	serving := r.byHost[normalizeRuntimeHost(host)]
+	if serving == nil || serving.route.Server.Silent() {
+		return nil
+	}
+	out := []runtimeCandidate{serving.candidate()}
+	standbys := r.standby[serving.route.RouteID]
+	i := newestStandby(standbys, func(server *datacarrier.Server) bool { return !server.Silent() })
+	if i < 0 {
+		return out
+	}
+	standby := standbys[i]
+	if !serving.route.Server.DrainingNow() || standby.route.Server.DrainingNow() {
+		return append(out, standby.candidate())
+	}
+	if !standby.route.Server.AnsweredWithin(standbyAnswerAge) {
+		standby.route.Server.Ask() // the draining host serves until it has answered
+		return out
+	}
+	return []runtimeCandidate{standby.candidate(), out[0]}
+}
+
+// standbyAnswerAge is how long the answer of a standby counts while the serving host drains.
+const standbyAnswerAge = 5 * time.Second
+
+// others returns the serving connection of failed's route and its newest live standby, each nil when there is none besides failed.
+func (r *RuntimeRouteRegistry) others(failed RuntimeRoute) (serving, standby *runtimeCandidate) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if entry := r.byRoute[failed.RouteID]; entry != nil && entry.route.Server != failed.Server {
+		candidate := entry.candidate()
+		serving = &candidate
+	}
+	standbys := r.standby[failed.RouteID]
+	if i := newestStandby(standbys, func(server *datacarrier.Server) bool { return server != failed.Server }); i >= 0 {
+		candidate := standbys[i].candidate()
+		standby = &candidate
+	}
+	return serving, standby
+}
+
+// roundTripCandidates sends request on the first candidate and retries once on another connection when
 // the first failed before the request was sent, or, for a replayable request, before any
 // response arrived. A slow origin (response header timeout) is not retried.
 func (t *RuntimeRouteTransport) roundTripCandidates(request *http.Request, host string, candidates []runtimeCandidate) (*http.Response, error) {
-	for index, candidate := range candidates {
-		last := index == len(candidates)-1
-		response, sent, err := t.roundTripRoute(request, host, candidate.route, candidate.revoked, last)
-		if err == nil || request.Context().Err() != nil {
-			return response, err
+	failed := candidates[0].route
+	response, sent, err := t.roundTripRoute(request, host, failed, candidates[0].revoked, len(candidates) == 1)
+	if err == nil || request.Context().Err() != nil {
+		return response, err
+	}
+	serving, standby := t.registry.others(failed)
+	retry := (serving != nil || standby != nil) && (!sent || replayableRequest(request)) && !errors.Is(err, ErrRuntimeRouteResponseHeaderTimeout)
+	logCarrierRequestFailure(request, failed.RouteID, failed.Server, sent, retry, err)
+	if !retry {
+		return nil, err
+	}
+	next := t.nextCandidate(request.Context(), failed, standby)
+	if next == nil {
+		return nil, err
+	}
+	response, sent, err = t.roundTripRoute(request, host, next.route, next.revoked, true)
+	if err != nil && request.Context().Err() == nil {
+		logCarrierRequestFailure(request, next.route.RouteID, next.route.Server, sent, false, err)
+	}
+	return response, err
+}
+
+// nextCandidate waits for a connection besides failed that answers: the serving one, which may be a redial, else standby,
+// which may be one that only finishes what it has. It is nil when none does in time.
+func (t *RuntimeRouteTransport) nextCandidate(ctx context.Context, failed RuntimeRoute, standby *runtimeCandidate) (next *runtimeCandidate) {
+	var answer <-chan struct{}
+	if standby != nil {
+		answer = standby.route.Server.Ask()
+	}
+	ready := func() bool {
+		if serving, _ := t.registry.others(failed); serving != nil && !serving.route.Server.Silent() {
+			next = serving
+			return true
 		}
-		retry := !last && (!sent || replayableRequest(request)) && !errors.Is(err, ErrRuntimeRouteResponseHeaderTimeout)
-		logCarrierRequestFailure(request, candidate.route.RouteID, candidate.route.Server, sent, retry, err)
-		if !retry {
-			return response, err
+		select {
+		case <-answer:
+			next = standby
+			return true
+		default:
+			return false
 		}
 	}
-	return nil, ErrRuntimeRouteTransport
+	if !ready() {
+		awaitCarrier(ctx, carrierReattachWait, ready)
+	}
+	return next
 }

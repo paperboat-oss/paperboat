@@ -248,6 +248,9 @@ type Server struct {
 	draining       chan struct{}
 	drainUntil     time.Time
 	moved          atomic.Bool
+	askMu          sync.Mutex
+	answer         chan struct{} // of the last Ask, closed by the machine's answer; nil before the first
+	answeredAt     time.Time
 	dataAccess     chan acceptResult
 	dataTerminal   chan acceptResult
 	datagrams      *udpflow.Mux
@@ -610,6 +613,70 @@ func (s *Server) Ping(ctx context.Context) error {
 		return ErrCarrierClosed
 	}
 	return err
+}
+
+// askTimeout bounds one ping of Ask.
+const askTimeout = 5 * time.Second
+
+// Ask pings the machine, and again until it answers, and returns the channel the answer closes; callers share one ping. A
+// connection whose machine is gone without a word looks alive until its idle limit, and requests sent there would hang. It
+// is not closed for being silent: a stalled machine may still finish its open streams on it.
+func (s *Server) Ask() <-chan struct{} {
+	s.askMu.Lock()
+	defer s.askMu.Unlock()
+	if s.answer != nil {
+		select {
+		case <-s.answer:
+		default:
+			return s.answer
+		}
+	}
+	s.answer = make(chan struct{})
+	go s.awaitAnswer(s.answer)
+	return s.answer
+}
+
+func (s *Server) awaitAnswer(answer chan struct{}) {
+	defer safego.Report()
+	for {
+		ctx, cancel := context.WithTimeout(s.ctx, askTimeout)
+		err := s.Ping(ctx)
+		cancel()
+		if err == nil {
+			s.askMu.Lock()
+			s.answeredAt = time.Now()
+			close(answer)
+			s.askMu.Unlock()
+			return
+		}
+		select {
+		case <-s.done:
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// Silent reports that the machine was asked and has not answered yet.
+func (s *Server) Silent() bool {
+	s.askMu.Lock()
+	defer s.askMu.Unlock()
+	if s.answer == nil {
+		return false
+	}
+	select {
+	case <-s.answer:
+		return false
+	default:
+		return true
+	}
+}
+
+// AnsweredWithin reports that the machine answered an Ask at most age ago.
+func (s *Server) AnsweredWithin(age time.Duration) bool {
+	s.askMu.Lock()
+	defer s.askMu.Unlock()
+	return !s.answeredAt.IsZero() && time.Since(s.answeredAt) <= age
 }
 
 func (s *Server) ActiveStreams() int {
