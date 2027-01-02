@@ -216,15 +216,19 @@ func localServer(stateDir, capability string) ([]string, error) {
 		return nil, err
 	}
 	args := besideServer()
+	var names []string // the edge opens port 443 only once it runs, so the relay goes to the proxy too
 	if !c.PagesOnly {
+		names = []string{c.APIHost()}
 		args = append([]string{"--add-host", c.APIHost() + ":127.0.0.1"}, args...)
 	}
 	if capability == "tunnel" {
-		names := c.Hosts()
+		names = c.Hosts()
 		sites, _ := AcceptedSites(stateDir) // the server's service says when they cannot be read; the edge runs without them
 		for _, site := range sites {
 			names = append(names, site.Hosts...)
 		}
+	}
+	if len(names) != 0 {
 		args = append(args, "--env", edgeports.LocalHTTPSEnv+"="+localHTTPS+" "+strings.Join(names, " "))
 	}
 	return args, nil
