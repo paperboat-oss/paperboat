@@ -260,4 +260,4 @@ require (
 
 replace github.com/paperboat-oss/paperboat/shared => ../shared
 
-replace github.com/quic-go/quic-go => github.com/paperboat-oss/quic-go v0.67.0-paperboat.3
+replace github.com/quic-go/quic-go => github.com/paperboat-oss/quic-go v0.67.0-paperboat.1
