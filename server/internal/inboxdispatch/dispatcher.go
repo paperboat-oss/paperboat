@@ -24,6 +24,7 @@ import (
 	"github.com/paperboat-oss/paperboat/server/internal/db/dbsqlc"
 	"github.com/paperboat-oss/paperboat/server/internal/mint"
 	"github.com/paperboat-oss/paperboat/server/internal/runtimeattachment"
+	"github.com/paperboat-oss/paperboat/shared/httpaccess"
 )
 
 const (
@@ -246,11 +247,18 @@ func (d *Dispatcher) call(ctx context.Context, method, class, scope string, requ
 		slog.WarnContext(ctx, "inbox request did not reach the machine", "class", class, "machine_id", request.MachineID, "error", err.Error())
 		return nil, errors.Join(ErrMachineUnreachable, err)
 	}
+	// Only the edge's own pages carry a reference. Their status says nothing about the file: a 404 there means that the
+	// edge holds no connection of the machine.
+	if reference := response.Header.Get(httpaccess.PageReferenceHeader); reference != "" {
+		response.Body.Close()
+		slog.WarnContext(ctx, "inbox request refused by the edge", "class", class, "machine_id", request.MachineID, "status", response.StatusCode, "reference", reference)
+		return nil, errors.Join(ErrMachineUnreachable, fmt.Errorf("edge answered HTTP %d", response.StatusCode))
+	}
 	switch response.StatusCode {
 	case http.StatusOK, http.StatusAccepted, http.StatusNotFound, http.StatusConflict, http.StatusRequestEntityTooLarge, http.StatusInsufficientStorage:
 	default:
 		// The user sees "the machine did not answer"; the status tells an operator why. The start of
-		// the body names the refusing party (the daemon answers a JSON error code, the edge text).
+		// the body holds the daemon's JSON error code.
 		head, _ := io.ReadAll(io.LimitReader(response.Body, 256))
 		slog.WarnContext(ctx, "inbox request refused by the machine", "class", class, "machine_id", request.MachineID, "status", response.StatusCode,
 			"refusal", strings.ToValidUTF8(strings.Join(strings.Fields(string(head)), " "), "?"), "server_header", response.Header.Get("Server"))
