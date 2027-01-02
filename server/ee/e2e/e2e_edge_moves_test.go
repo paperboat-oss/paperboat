@@ -189,7 +189,7 @@ func (e *e2eCore) readyDomain(database *db.DB, account, region, hostname string)
 func (e *e2eCore) startOwnNode(own string) error {
 	e.t.Cleanup(func() {
 		if e.t.Failed() {
-			out, _ := e.run(20*time.Second, "docker", "logs", "--tail", "80", e.ctr(own))
+			out, _ := e.run(20*time.Second, "bash", "-c", "docker logs --tail 200 "+e.ctr(own)+" 2>&1") // the node logs to stderr, which run leaves out
 			e.t.Logf("--- the own edge\n%s", out)
 		}
 		_, _ = e.run(time.Minute, "docker", "rm", "-f", e.ctr(own))

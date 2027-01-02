@@ -144,6 +144,34 @@ func TestLeaseWithdrawAfterRedialClosesLiveCarrier(t *testing.T) {
 	}
 }
 
+// After a changed admission both connections of a redialed session attach anew, in any order: the newest one serves, and the
+// older one (dead, until the edge notices) only stands by.
+func TestLeaseRouteStaysOnTheNewestConnectionInAnyOrder(t *testing.T) {
+	registry, err := NewRuntimeRouteRegistry(RuntimeRouteRegistryConfig{BaseDomain: "tunnels.example.test", ProcessEpoch: "edge_epoch_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = registry.Close() })
+	identity := testEdgeLeaseIdentity(1, 1)
+	older, _ := testEdgeLeaseCarrierPair(t, identity)
+	newest, _ := testEdgeLeaseCarrierPair(t, identity)
+	route := failoverRoute(newest, 7)
+	for _, server := range []*datacarrier.Server{newest, older} {
+		route.Server = server
+		if err := registry.Attach(route); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, ok := registry.Lookup(route.Hostname); !ok || got.Server != newest {
+		t.Fatal("the older connection took the route over")
+	}
+	_ = newest.Close()
+	waitFor(t, "the older connection to serve", func() bool {
+		got, ok := registry.Lookup(route.Hostname)
+		return ok && got.Server == older
+	})
+}
+
 // After a redial both connections hold the same admission; the replaced connection's own release (its handler
 // ending) closes only that connection's standby and never the live carrier, while the live connection's release
 // withdraws the route.

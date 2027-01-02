@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
+	"strconv"
 	"testing"
 	"time"
 
@@ -460,4 +462,62 @@ func TestDurableRequestsWaitForTheNextWorkerToConfirmTheRoute(t *testing.T) {
 	if err := <-opened; err != nil {
 		t.Fatalf("the waiting request after the confirmation: %v", err)
 	}
+}
+
+// A machine whose first connection died without a word dials anew, and the edge holds both until its idle limit. A tunnel made
+// meanwhile registers them in any order: with the dead one last, visitors were reset for as long as the live one stayed up.
+func TestTunnelStaysOnTheLiveConnectionWhenTheDeadOneRegistersLast(t *testing.T) {
+	retryOnPortInUse(t, 1, func(ports []uint16) error {
+		n := newTCPNode(t, true, nil)
+		rule := replicaRule()
+		identity := replicaIdentity("host_pinned", "connector_pinned", "session_pinned", 3)
+		dead, _ := testEdgeLeaseCarrierPair(t, identity)
+		live, machine := testEdgeLeaseCarrierPair(t, identity)
+		state := replicaState(rule, 3, rule.AssignmentID, "region_01", time.Millisecond, 8)
+		for _, server := range []*datacarrier.Server{live, dead} {
+			if err := n.routes.AttachReplica(server, "key", "thumb", state); err != nil {
+				t.Fatal(err)
+			}
+		}
+		decision := publicTCPDecision(time.Now().UTC(), ports[0])
+		decision.Binding.Entry = "test"
+		n.authority.set(decision)
+		if err := n.reconcileOrClose(t.Context()); err != nil {
+			return err
+		}
+		check := func(when string) {
+			if entry, err := n.routes.entryFor(rule, "request_web"); err != nil || entry.server != live {
+				t.Errorf("%s: a web visitor is not sent to the live connection (%v)", when, err)
+			}
+			if entry, err := n.routes.entryForExactAssignment(rule); err != nil || entry.server != live {
+				t.Errorf("%s: private access is not sent to the live connection (%v)", when, err)
+			}
+			if err := n.routes.UpdateReplicaState(live, state); err != nil {
+				t.Errorf("%s: the live connection cannot renew its routes: %v", when, err)
+			}
+			visitor, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(ports[0]))))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer visitor.Close()
+			if _, err := io.WriteString(visitor, "hello"); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			stream, _, err := machine.AcceptStream(ctx)
+			if err != nil {
+				_ = visitor.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+				_, got := visitor.Read(make([]byte, 1))
+				t.Errorf("%s: a TCP visitor did not reach the machine, it got: %v", when, got)
+				return
+			}
+			_ = stream.Close()
+		}
+		check("while the edge still holds the dead connection")
+		_ = dead.Close()
+		_ = n.routes.Detach(dead) // as its handler does
+		check("after the dead connection ended")
+		return nil
+	})
 }

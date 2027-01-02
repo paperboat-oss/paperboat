@@ -112,20 +112,25 @@ func TestRuntimeCarrierBecomesTheReplicaOfItsEngineTunnelRoutes(t *testing.T) {
 		NextProtos:         []string{"h2"},
 	})
 	defer transport.CloseIdleConnections()
-	reader, writer := io.Pipe()
-	request, err := http.NewRequestWithContext(ctx, http.MethodConnect, "https://"+tcpAddress, reader)
-	if err != nil {
-		t.Fatal(err)
+	connect := func() *testCarrierClient {
+		t.Helper()
+		reader, writer := io.Pipe()
+		request, err := http.NewRequestWithContext(ctx, http.MethodConnect, "https://"+tcpAddress, reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := transport.RoundTrip(request)
+		if err != nil {
+			t.Fatalf("dial HTTP2 carrier: %v", err)
+		}
+		client, err := newTestCarrierClient(dynamicHTTPLink{ReadCloser: response.Body, writer: writer})
+		if err != nil {
+			t.Fatalf("create carrier client: %v", err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+		return client
 	}
-	response, err := transport.RoundTrip(request)
-	if err != nil {
-		t.Fatalf("dial HTTP2 carrier: %v", err)
-	}
-	client, err := newTestCarrierClient(dynamicHTTPLink{ReadCloser: response.Body, writer: writer})
-	if err != nil {
-		t.Fatalf("create carrier client: %v", err)
-	}
-	defer client.Close()
+	connect()
 
 	// The runtime route is served first; no tunnel route names the carrier yet.
 	waitDynamicCondition(t, ctx, func() bool { _, ok := runtimeRoutes.Lookup("machine.runtime.example.test"); return ok })
@@ -144,6 +149,34 @@ func TestRuntimeCarrierBecomesTheReplicaOfItsEngineTunnelRoutes(t *testing.T) {
 		t.Fatalf("publish tunnel admission: %v", err)
 	}
 	waitDynamicCondition(t, ctx, func() bool { return routes.Len() == 1 })
+	<-routes.Connected()
+
+	// A second connection of the same session takes the tunnel routes and ends: they are served on the first one again.
+	first, _ := runtimeRoutes.Lookup("machine.runtime.example.test")
+	second := connect()
+	select {
+	case <-routes.Connected():
+	case <-ctx.Done():
+		t.Fatal("the second connection did not take the tunnel routes")
+	}
+	var replaced edgehttp.RuntimeRoute
+	waitDynamicCondition(t, ctx, func() bool {
+		replaced, _ = runtimeRoutes.Lookup("machine.runtime.example.test")
+		return replaced.Server != nil && replaced.Server != first.Server
+	})
+	_ = second.Close()
+	select {
+	case <-replaced.Server.Done():
+	case <-ctx.Done():
+		t.Fatal("the second connection did not end")
+	}
+	_ = routes.Detach(replaced.Server) // as its handler does
+	tunnelAdmission.State = "active"   // any change wakes the first connection's sync
+	if err := durableExpected.Replace([]datacarrier.DurableAdmission{tunnelAdmission}, time.Now().UTC()); err != nil {
+		t.Fatalf("publish the active tunnel admission: %v", err)
+	}
+	waitDynamicCondition(t, ctx, func() bool { return routes.Len() == 1 })
+
 	if err := durableExpected.Replace(nil, time.Now().UTC()); err != nil {
 		t.Fatalf("withdraw tunnel admission: %v", err)
 	}
