@@ -525,6 +525,28 @@ func TestAFarHomeIsWaitedFor(t *testing.T) {
 	}
 }
 
+// A guess brought no answer and the machine is asked on every relay. Before its answer from another one arrives a sweep hears it on a
+// relay that is connected: the answer does not take the route away from there.
+func TestALateAnswerFromElsewhereDoesNotUndoTheChosenRelay(t *testing.T) {
+	peer := key.NewNode().Public()
+	s, one, two, three := startRoutesServer(t, time.Hour, peer)
+	if err := s.SetPeerContacts(map[key.NodePublic]PeerContact{peer: {Disco: key.NewDisco().Public(), Home: three.RegionID}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetProvisionalRelayRegion(peer, two.RegionID); err != nil {
+		t.Fatal(err)
+	}
+	s.peerReadyMu.Lock()
+	s.peerReady = map[key.NodePublic]*meowWait{peer: {ready: make(chan struct{}), claimed: true, probe: [meowNonceLen]byte{7}, elsewhere: true}}
+	s.peerReadyMu.Unlock()
+	if err := s.PrepareRelay(t.Context(), three.RegionID); err != nil {
+		t.Fatal(err)
+	}
+	s.SettleProvisionalRelay(peer, three.RegionID)
+	s.meowed(peer, one.RegionID, meowed{nonce: [meowNonceLen]byte{7}, start: testStart})
+	awaitRegion(t, s, peer, three.RegionID, time.Second)
+}
+
 // An answer that was under way while a sweep chose another relay does not take the route back.
 func TestALateAnswerDoesNotUndoTheChosenRelay(t *testing.T) {
 	peer := key.NewNode().Public()

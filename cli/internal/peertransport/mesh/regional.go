@@ -243,8 +243,29 @@ func (s *Server) SettleProvisionalRelay(peer key.NodePublic, id tailcfg.DERPRegi
 func (b *locoBackend) guessedRegion(peer key.NodePublic) (tailcfg.DERPRegionID, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.guessedRegionLocked(peer)
+}
+
+func (b *locoBackend) guessedRegionLocked(peer key.NodePublic) (tailcfg.DERPRegionID, bool) {
 	region, route := b.peerRegionLocked(peer), b.replyRoutes[peer]
 	return region, route != nil && route.unproven && route.region == region
+}
+
+// answeredElsewhere moves peer's route to relay id, where its answer to askElsewhere arrived, unless the reason to ask is gone: a sweep
+// has heard the peer meanwhile, or its relay is connected now.
+func (b *locoBackend) answeredElsewhere(peer key.NodePublic, id tailcfg.DERPRegionID) {
+	b.policyMu.Lock()
+	defer b.policyMu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	region, guess := b.guessedRegionLocked(peer)
+	if b.closed || region == id || b.clients[peer] == nil || !b.dm.Regions[id].CanServeDERP() || !guess && b.sys.MagicSock.Get().DERPConnected(region) {
+		return
+	}
+	b.setReplyRouteLocked(peer, id, false)
+	if b.syncClientRegionLocked(peer) {
+		b.updateServerMapLocked()
+	}
 }
 
 func (b *locoBackend) setReplyRoute(peer key.NodePublic, id tailcfg.DERPRegionID, unproven bool) error {

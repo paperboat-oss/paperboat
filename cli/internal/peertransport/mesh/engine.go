@@ -490,8 +490,8 @@ func (s *Server) meowed(src key.NodePublic, regionID tailcfg.DERPRegionID, answe
 		}
 		elsewhere := w.elsewhere
 		s.answeredBy(src, regionID, answer)
-		if elsewhere && s.lb.peerDERPRegion(src) != regionID {
-			_ = s.lb.setPeerRelayRegion(src, regionID)
+		if elsewhere {
+			s.lb.answeredElsewhere(src, regionID)
 		}
 		return
 	}
