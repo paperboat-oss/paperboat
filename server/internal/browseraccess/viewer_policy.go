@@ -498,7 +498,7 @@ FROM teams t
 JOIN team_members m ON m.team_id=t.team_id AND m.account_id=$2 AND m.active
 JOIN team_resource_bindings b ON b.team_id=t.team_id
  AND b.resource_kind=$3 AND b.resource_id=$4 AND b.owner_account=$5 AND b.active
-WHERE t.team_id=$1 AND t.deleted_at IS NULL AND NOT t.suspended`, p.TeamID, account, a.kind, a.id, a.owner).
+WHERE t.team_id=$1 AND t.deleted_at IS NULL AND NOT t.suspended AND team_paid_entitled(t.team_id)`, p.TeamID, account, a.kind, a.id, a.owner).
 				Scan(&a.policyTeamGeneration, &a.policyMembershipGeneration, &a.policyBindingGeneration); err != nil {
 				if err == pgx.ErrNoRows {
 					return a, ErrNotAuthorized
