@@ -15,6 +15,7 @@ import (
 	"github.com/paperboat-oss/paperboat/shared/supportref"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -59,8 +60,10 @@ type Config struct {
 	URL, Credential, NodeID, StatePath string
 	ExpectedGeneration                 uint64
 	HTTP                               *http.Client
-	ControlTrace                       func(context.Context, string) (string, string, func(string, string))
-	ControlFailure                     func(context.Context, string, error)
+	// Dial connects to the server when HTTP is nil; nil dials its address, IPv4 first.
+	Dial           func(context.Context, string, string) (net.Conn, error)
+	ControlTrace   func(context.Context, string) (string, string, func(string, string))
+	ControlFailure func(context.Context, string, error)
 	// ControlRecovered, when set, is called after each control request that succeeded.
 	ControlRecovered func()
 	// LeaseResult, when set, receives each Run observation's outcome the control request did not already report
@@ -175,8 +178,11 @@ func New(cfg Config) (*Client, error) {
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || len(cfg.Credential) < 32 || cfg.NodeID == "" || cfg.StatePath == "" || cfg.ExpectedGeneration == 0 {
 		return nil, ErrControl
 	}
+	if cfg.Dial == nil {
+		cfg.Dial = httptransport.DialIPv4First
+	}
 	if cfg.HTTP == nil {
-		transport := &http.Transport{Proxy: http.ProxyFromEnvironment, DialContext: httptransport.DialIPv4First, ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second}
+		transport := &http.Transport{Proxy: http.ProxyFromEnvironment, DialContext: cfg.Dial, ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second}
 		cfg.HTTP = &http.Client{Timeout: 5 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	} else {
 		copy := *cfg.HTTP

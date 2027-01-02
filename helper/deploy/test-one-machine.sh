@@ -232,6 +232,10 @@ sites=/etc/paperboat/sites # other websites of the owner
 docker run -d --name pb-test-shop --network host "$proxy" caddy respond --listen 127.0.0.1:8099 shop >/dev/null
 site() { printf '%s {\n\treverse_proxy 127.0.0.1:8099\n}\n' "$1" | sudo tee "$sites/$2.caddy" >/dev/null; } # NAME FILE
 running() { docker ps -q --filter ancestor="$registry/relay:1" --filter ancestor="$registry/edge:1" | sort; }
+first_start() { # SINCE, in seconds of the clock: no part of the node failed to start and was started again
+  local failed; failed=$(sudo journalctl --no-pager -u paperboat-selfhost --since "@$1" | grep -E ' stopped(;| during )') || return 0
+  fail "a part of the node did not start the first time: $failed"
+}
 
 lifecycle() {
 step "the install command on an empty machine asks what to set up"
@@ -393,6 +397,7 @@ runs "$v3"
 step "a node beside the server"
 sudo sed -i 's/^PAPERBOAT_PARTS=.*/PAPERBOAT_PARTS=server,console,admin,node/' "$settings"
 printf 'PAPERBOAT_REGION_NAME=Frankfurt\nPAPERBOAT_REGION_ID=frankfurt\nPAPERBOAT_NODE_ID=frankfurt-1\n' | sudo tee -a "$settings" >/dev/null
+began=$(date +%s)
 pbh apply --force
 answers || fail "the server does not answer behind the edge"
 [ "$(page app)" = page-console:1 ] || fail "the console does not answer behind the edge"
@@ -400,6 +405,7 @@ answers || fail "the server does not answer behind the edge"
 [ -n "$(sudo ss -Hltnp 'sport = :443' | grep paperboat-edge)" ] || fail "port 443 is not the edge's: $(sudo ss -ltnp 'sport = :443')"
 nodes=$(running)
 [ "$(echo "$nodes" | wc -w)" = 2 ] || fail "relay and edge do not both run"
+first_start "$began"
 pbh apply
 [ "$(running)" = "$nodes" ] || fail "an apply without a change replaced the node"
 
@@ -529,7 +535,9 @@ if pbh apply >"$work/refused" 2>&1; then fail "a name that leads elsewhere was a
 grep -q "app.$domain already points to 203.0.113.9" "$work/refused" || { cat "$work/refused"; fail "the refusal does not say what leads where"; }
 [ "$(record "app.$domain")" = 203.0.113.9 ] && ! sudo test -e "$state/server.json" || fail "a refused name changed something"
 echo "update delete app.$domain" | change
+began=$(date +%s)
 pbh apply >"$work/applied" 2>&1 || { sed 's/pbrk-[a-z0-9-]*/(key)/' "$work/applied"; fail "pbh apply"; }
+first_start "$began"
 all_open
 grep -o 'pbrk-[a-z0-9-]*' "$work/applied" | sudo install -m 0600 /dev/stdin /root/recovery-key
 sudo test -s /root/recovery-key || fail "no recovery key was shown"

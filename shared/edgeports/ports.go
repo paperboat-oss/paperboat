@@ -36,8 +36,8 @@ const (
 	LocalHTTPS       = 7281 // the HTTPS proxy of a server on the same machine, loopback only
 )
 
-// LocalHTTPSEnv is how pbh tells an edge which names on port 443 belong to the server on the same machine: the loopback
-// address of the server's HTTPS proxy, then the names, separated by spaces.
+// LocalHTTPSEnv is how pbh tells an edge which names on port 443 belong to the server on the same machine, and a relay the
+// server's own: the loopback address of the server's HTTPS proxy, then the names, separated by spaces.
 const LocalHTTPSEnv = "PAPERBOAT_EDGE_LOCAL_HTTPS"
 
 // NodeMin and NodeMax bound the contiguous carrier and relay listeners (CarrierTCP to RelayQUIC). The host

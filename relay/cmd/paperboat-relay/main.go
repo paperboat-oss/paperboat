@@ -129,6 +129,10 @@ func runContext(processCtx context.Context, reporters ...*reporting.Reporter) er
 	if err != nil {
 		return serviceFailure{error: err, definition: "service_build"}
 	}
+	localHTTPS, err := httptransport.ParseLocalHTTPS(os.Getenv(edgeports.LocalHTTPSEnv))
+	if err != nil {
+		return fmt.Errorf("%s: %w", edgeports.LocalHTTPSEnv, err)
+	}
 	var controlHTTP *http.Client
 	if *controlCA != "" {
 		raw, e := os.ReadFile(*controlCA)
@@ -142,13 +146,13 @@ func runContext(processCtx context.Context, reporters ...*reporting.Reporter) er
 		if !roots.AppendCertsFromPEM(raw) {
 			return errors.New("control CA contains no certificates")
 		}
-		controlHTTP = &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DialContext: httptransport.DialIPv4First, TLSHandshakeTimeout: 10 * time.Second, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}}}
+		controlHTTP = &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DialContext: localHTTPS.Dial, TLSHandshakeTimeout: 10 * time.Second, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}}}
 	}
 	var controlTrace func(context.Context, string) (string, string, func(string, string))
 	if reporter != nil {
 		controlTrace = reporter.ControlTrace
 	}
-	control, err := nodelifecycle.New(nodelifecycle.Config{URL: *controlURL, Credential: strings.TrimSpace(string(credential)), NodeID: *node, Version: buildinfo.Version, Trust: trust, ServingSPKISHA256: nodemesh.SPKIPin(leaf), ExpectedGeneration: *generation, StatePath: *nodeState, HTTP: controlHTTP, ControlTrace: controlTrace, ControlFailure: func(ctx context.Context, reference string, err error) {
+	control, err := nodelifecycle.New(nodelifecycle.Config{URL: *controlURL, Credential: strings.TrimSpace(string(credential)), NodeID: *node, Version: buildinfo.Version, Trust: trust, ServingSPKISHA256: nodemesh.SPKIPin(leaf), ExpectedGeneration: *generation, StatePath: *nodeState, HTTP: controlHTTP, Dial: localHTTPS.Dial, ControlTrace: controlTrace, ControlFailure: func(ctx context.Context, reference string, err error) {
 		reporter.ControlFailure(ctx, "relay_control", reference, err)
 	}, ControlRecovered: func() { reporter.ControlRecovered("relay_control") }, LeaseResult: func(ctx context.Context, err error) {
 		reportStreak(ctx, reporter, "", "relay_lease", err)
