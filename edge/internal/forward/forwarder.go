@@ -23,8 +23,8 @@ func (m *Mesh) Holders(key string) []string {
 
 // Forward passes the visitor on conn, which replays the bytes already read (its ClientHello), to a node
 // that serves key. ctx bounds only the opening; holders are tried by not draining, same region, id, then
-// once more after a forced refresh of the holder snapshot. When the machine answers at none of them, the visitor waits for it
-// at the first. On a *Failure no holder took the visitor and no
+// once more after a forced refresh of the holder snapshot. When the machine answers at none of them, the visitor
+// waits for it at the first. On a *Failure no holder took the visitor and no
 // byte has reached it, so the caller may still answer. Otherwise Forward copies until either side ends,
 // whatever ctx does (only Stop cuts forwarded visitors), and returns nil. The caller closes conn.
 func (m *Mesh) Forward(ctx context.Context, conn net.Conn, key string) error {
@@ -92,8 +92,8 @@ func (m *Mesh) Forward(ctx context.Context, conn net.Conn, key string) error {
 
 // openStream opens a forward stream to node id and waits for its ack. It returns the stream when the holder took
 // the visitor, a nil stream and nil failure when the holder refused (the refusal is counted), and a failure when
-// the node could not be reached or did not answer, or its machine did not (errSilent). sent is false when no stream opened, so nothing reached the
-// holder. A stream counts in its link's outbound from the moment it opens, so a draining duplicate is not closed under it.
+// the node could not be reached or did not answer, or its machine did not (errSilent). sent is false when no stream
+// opened, so nothing reached the holder. A stream counts in its link's outbound from the moment it opens, so a draining duplicate is not closed under it.
 func (m *Mesh) openStream(ctx context.Context, h Holder, open nodemesh.Open) (_ *streamConn, _ *link, sent bool, _ *Failure) {
 	l, err := m.linkTo(ctx, h)
 	if err != nil {

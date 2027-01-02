@@ -235,7 +235,7 @@ func (r *DataCarrierRouteRegistry) answers(entry *dataCarrierRouteEntry) bool {
 	return false
 }
 
-// serveOnceItAnswers lets a connection serve when its machine has answered, unless a newer one answers too.
+// serveOnceItAnswers lets a connection serve when its machine has answered, unless a newer one answers in time too.
 func (r *DataCarrierRouteRegistry) serveOnceItAnswers(entry *dataCarrierRouteEntry, key string) {
 	defer safego.Report()
 	select {
@@ -243,11 +243,17 @@ func (r *DataCarrierRouteRegistry) serveOnceItAnswers(entry *dataCarrierRouteEnt
 	case <-entry.done:
 		return
 	}
+	r.mu.RLock()
+	serving := r.byKey[key]
+	r.mu.RUnlock()
+	if serving != nil && serving != entry {
+		serving.server.Unresponsive(context.Background()) // it was asked at the same time, and may only be a moment slower
+	}
 	r.mu.Lock()
 	entry.asked.Store(false)
 	before := r.byKey[key]
 	if r.carrierLocked(key, entry.server) == entry {
-		if before != nil && before.server.Silent() {
+		if before != nil && before.server.Overdue() {
 			r.byKey[key] = entry
 		} else {
 			r.serveLocked(entry, key)
