@@ -110,6 +110,8 @@ CREATE TABLE paperboat.control_tunnel_nodes (
     capability_version integer,
     carriers_reported_at timestamp with time zone DEFAULT now() NOT NULL,
     public_ingress_failed_at timestamp with time zone,
+    replaced_epochs text[] DEFAULT '{}'::text[] NOT NULL, -- the processes that no longer have the node, the last one first
+    replaced_asked_at timestamp with time zone, -- when one of them last asked for it (RegisterControlTunnelNode)
     CONSTRAINT control_tunnel_nodes_capacity_used_check CHECK ((capacity_used >= 0)),
     CONSTRAINT control_tunnel_nodes_carrier_endpoint_check CHECK ((((carrier_endpoint_host IS NULL) AND (carrier_endpoint_tcp_port IS NULL) AND (carrier_endpoint_quic_port IS NULL)) OR ((length(TRIM(BOTH FROM carrier_endpoint_host)) >= 1) AND (length(TRIM(BOTH FROM carrier_endpoint_host)) <= 253) AND (carrier_endpoint_tcp_port BETWEEN 1 AND 65535) AND (carrier_endpoint_quic_port BETWEEN 1 AND 65535) AND (carrier_endpoint_tcp_port <> carrier_endpoint_quic_port)))),
     CONSTRAINT control_tunnel_nodes_carrier_server_certificate_chain_pem_check CHECK (((carrier_server_certificate_chain_pem IS NULL) OR (octet_length(carrier_server_certificate_chain_pem) BETWEEN 1 AND 65536))),

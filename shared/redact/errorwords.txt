@@ -1322,6 +1322,7 @@ close_status
 closed
 closed_by_peer
 closed_locally
+closed_reason
 closed_to_make_room
 closes
 closing
@@ -8579,6 +8580,7 @@ tunnel_origin_unreachable
 tunnel_owner_offline
 tunnel_owner_required
 tunnel_pac
+tunnel_pac_handover
 tunnel_panels
 tunnel_paused
 tunnel_pending

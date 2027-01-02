@@ -570,6 +570,7 @@ CREATE TABLE paperboat.phones (
     presence_server text,
     seen_at timestamp with time zone,
     terminal_notices boolean DEFAULT true NOT NULL,
+    visit bigint DEFAULT 0 NOT NULL, -- the number of its latest visit: a goodbye with a lower one is late (usermachines/phones.go)
     CONSTRAINT phones_id_check CHECK ((id ~~ 'machine\_%'::text)),
     CONSTRAINT phones_pkey PRIMARY KEY (id),
     CONSTRAINT phones_session_id_key UNIQUE (session_id),

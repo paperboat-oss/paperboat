@@ -255,7 +255,8 @@ CREATE TABLE paperboat.machine_front_desks (
 
 CREATE TABLE paperboat.machine_sign_ins (
     machine_id text NOT NULL,
-    session_id text NOT NULL,
+    session_id text, -- none: nobody is signed in there
+    reported_at timestamp with time zone DEFAULT now() NOT NULL, -- by the machine's own clock
     CONSTRAINT machine_sign_ins_pkey PRIMARY KEY (machine_id)
 );
 CREATE INDEX machine_sign_ins_session ON paperboat.machine_sign_ins USING btree (session_id);
@@ -725,6 +726,16 @@ BEGIN
  DELETE FROM control_config_repository_access_operations WHERE machine_id=OLD.id;
  RETURN OLD;
 END $$;
+
+CREATE FUNCTION paperboat.end_automatic_ports_of_reinstalled_machine() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'paperboat', 'pg_catalog'
+    AS $$
+BEGIN
+ DELETE FROM lazy_access_policies WHERE machine_id = NEW.id AND deleted_at IS NULL AND authorization_source = 'machine_service';
+ RETURN NULL;
+END
+$$;
 
 CREATE FUNCTION paperboat.end_browser_ports_of_moved_machine() RETURNS trigger
     LANGUAGE plpgsql
@@ -1396,6 +1407,9 @@ CREATE TRIGGER team_machine_access_owner AFTER UPDATE OF owner_team_id, configur
 CREATE TRIGGER terminal_access_target AFTER UPDATE OF state, online, revoked_at, deleted_at, configured_capabilities, observed_capabilities ON paperboat.user_machines FOR EACH ROW EXECUTE FUNCTION paperboat.revoke_unavailable_shared_terminal_target();
 CREATE TRIGGER user_machines_assign_fallback_alias BEFORE INSERT ON paperboat.user_machines FOR EACH ROW EXECUTE FUNCTION paperboat.assign_user_machine_fallback_alias();
 CREATE TRIGGER user_machines_delete_favorites BEFORE DELETE ON paperboat.user_machines FOR EACH ROW EXECUTE FUNCTION paperboat.delete_machine_operational_references();
+-- A machine that joins with another key: a port address that was made by itself goes, and is made again for whoever may reach the
+-- machine then. One that somebody saved was for the old installation; it refuses until it is saved again.
+CREATE TRIGGER user_machines_end_automatic_ports AFTER UPDATE OF installation_generation ON paperboat.user_machines FOR EACH ROW WHEN ((old.installation_generation IS DISTINCT FROM new.installation_generation)) EXECUTE FUNCTION paperboat.end_automatic_ports_of_reinstalled_machine();
 CREATE TRIGGER user_machines_end_browser_ports AFTER UPDATE OF owner_team_id ON paperboat.user_machines FOR EACH ROW WHEN ((old.owner_team_id IS DISTINCT FROM new.owner_team_id)) EXECUTE FUNCTION paperboat.end_browser_ports_of_moved_machine();
 CREATE TRIGGER user_machines_end_exit_offers AFTER UPDATE OF owner_team_id, user_id ON paperboat.user_machines FOR EACH ROW WHEN (((old.owner_team_id, old.user_id) IS DISTINCT FROM (new.owner_team_id, new.user_id))) EXECUTE FUNCTION paperboat.end_exit_offers();
 CREATE TRIGGER user_machines_keep_held_presence BEFORE UPDATE ON paperboat.user_machines FOR EACH ROW WHEN ((new.presence_server IS NOT NULL)) EXECUTE FUNCTION paperboat.keep_held_presence();
