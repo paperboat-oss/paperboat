@@ -409,3 +409,39 @@ func TestKeychainVaultReferenceValidation(t *testing.T) {
 		t.Fatalf("valid reference rejected: %q", valid)
 	}
 }
+
+// missingKeyStore runs missing once between the answer that there is no key and its use.
+type missingKeyStore struct {
+	*keychainVaultTestSecretStore
+	missing func()
+}
+
+func (s *missingKeyStore) Get(ref string) (string, error) {
+	value, err := s.keychainVaultTestSecretStore.Get(ref)
+	if missing := s.missing; err != nil && missing != nil {
+		s.missing = nil
+		missing()
+	}
+	return value, err
+}
+
+// A holder that stood still before it stored a new key must not put it over the one the next holder sealed the file with.
+func TestKeychainVaultKeepsTheKeyOfTheNextHolder(t *testing.T) {
+	store, secrets, directory, ref := newKeychainVaultTestStore(t)
+	slept := keychainVaultStore{directory: directory, keys: &missingKeyStore{secrets, func() {
+		lock := keychainVaultPath(directory, ref) + ".lock"
+		if err := errors.Join(os.RemoveAll(lock+".d"), os.RemoveAll(lock)); err != nil { // taken over
+			t.Fatal(err)
+		}
+		sharedLockMu.Delete(lock + ".d") // the next holder is another process
+		if err := store.Set(ref, "newer"); err != nil {
+			t.Fatal(err)
+		}
+	}}}
+	if err := slept.Set(ref, "older"); !errors.Is(err, ErrCredentialLockLost) {
+		t.Errorf("the holder that stood still = %v, want the lost lock", err)
+	}
+	if value, err := store.Get(ref); err != nil || value != "newer" {
+		t.Fatalf("the vault = %q, %v; want the newer one", value, err)
+	}
+}
