@@ -109,9 +109,7 @@ func (c *Core) StartVPN(fd int) error {
 			return c.encode("vpn", err)
 		}
 	}
-	c.vpnMu.Lock() // until the new one is in place: two starts at once would leave one that nothing stops
-	defer c.vpnMu.Unlock()
-	c.stopVPN()
+	c.StopVPN()
 	v, err := c.newVPNStack(fd, s)
 	if err != nil {
 		return c.encode("vpn", failure("vpn", "Paperboat could not start the VPN on this phone. Turn it off and on again.", err))
@@ -134,11 +132,6 @@ func (c *Core) StartVPN(fd int) error {
 func (c *Core) StopVPN() {
 	c.vpnMu.Lock()
 	defer c.vpnMu.Unlock()
-	c.stopVPN()
-}
-
-// stopVPN is StopVPN with vpnMu held.
-func (c *Core) stopVPN() {
 	c.mu.Lock()
 	v := c.vpn
 	c.vpn = nil
@@ -242,13 +235,9 @@ func (c *Core) NetworkChanged(dnsServers, privateDNS, defaultInterface string, n
 	}
 	networkmonitor.SetDefaultInterface(defaultInterface)
 	if moved {
-		// The connections to the server are on the old network: the next call (a reattach's resolve) would wait out its
-		// timeout on one, and so does the account wait in flight.
-		c.connections.renew()
-	}
-	if replaced && s != nil {
-		s.events.restart()
-		c.presenceChanged() // one that waits to try again tries now
+		// Kept-alive connections to the server are on the old network: the next call (a reattach's resolve) would wait out its
+		// timeout on one.
+		c.http.CloseIdleConnections()
 	}
 	go func() {
 		if s != nil {

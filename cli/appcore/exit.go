@@ -230,10 +230,12 @@ func (g *gateway) exitTakes(name string) (takes, carried bool) {
 // exitFailed reads the machines again when the exit node itself did not carry a connection, at most once per
 // inventoryRefresh: with the app in the background nothing else tells that it went offline or came back.
 func (v *vpnStack) exitFailed(err error) {
-	if errors.Is(err, lanroute.ErrNotAnswering) { // the site's fault, through a working exit node
+	if errors.Is(err, lanroute.ErrNotAnswering) || !v.dns.refreshDue() { // the site's fault, through a working exit node
 		return
 	}
-	v.dns.rereadBy(v.ctx, func(ctx context.Context) { _ = v.listing.refresh(ctx) }) // the next failed connection asks again
+	ctx, cancel := context.WithTimeout(v.ctx, listingWait)
+	defer cancel()
+	_ = v.listing.refresh(ctx) // the next failed connection asks again
 }
 
 // acceptExit carries a connection to a public address through the exit node. As for a machine's port, it is opened

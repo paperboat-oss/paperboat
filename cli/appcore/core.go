@@ -36,7 +36,6 @@ import (
 	"github.com/paperboat-oss/paperboat/cli/internal/splitdns"
 	"github.com/paperboat-oss/paperboat/cli/internal/tunnel"
 	"github.com/paperboat-oss/paperboat/shared/capver"
-	"github.com/paperboat-oss/paperboat/shared/httptransport"
 	"github.com/paperboat-oss/paperboat/shared/maintenance"
 	"github.com/paperboat-oss/paperboat/shared/sshnames"
 	"github.com/paperboat-oss/paperboat/shared/supportref"
@@ -172,10 +171,8 @@ func New(dataDir, serverURL, deviceName string, platform Platform) (*Core, error
 	}
 	lifetime, stop := context.WithCancel(context.Background())
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: rootsWith(androidUserCAs())}
-	health := httptransport.DevelopmentConfig()
 	connections := newServerConnections(func() *http.Transport {
-		return &http.Transport{TLSClientConfig: tlsConfig.Clone(), Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 15 * time.Second,
-			HTTP2: &http.HTTP2Config{SendPingTimeout: health.HealthCheckInterval, PingTimeout: health.HealthCheckTimeout}} // one that died silently is replaced
+		return &http.Transport{TLSClientConfig: tlsConfig.Clone(), Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 15 * time.Second}
 	})
 	c := &Core{
 		names:   new(sshnames.Checker),
@@ -343,12 +340,12 @@ func (c *Core) state(a arguments) (any, error) {
 // Close stops every terminal, transfer and the VPN. Kotlin calls it when the process ends.
 func (c *Core) Close() {
 	c.stopDiagnostics()
-	c.stop() // first: no session is loaded again from here on
+	c.StopVPN()
 	c.mu.Lock()
 	s := c.session
 	c.session = nil
 	c.mu.Unlock()
-	c.StopVPN() // after the session went: a VPN still starting either is stopped here or finds it gone
+	c.stop()
 	if s != nil {
 		s.close()
 	}
