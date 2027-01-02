@@ -3,6 +3,9 @@ package edgehttp
 import (
 	"errors"
 	"net/http"
+	"slices"
+
+	"github.com/paperboat-oss/paperboat/edge/internal/datacarrier"
 )
 
 // A route has at most two carriers here: the current one and, for a moment after a worker handover, the
@@ -34,41 +37,53 @@ func (r *RuntimeRouteRegistry) retireLocked(old *runtimeRouteEntry, next Runtime
 	}
 	entries := append(r.standby[old.route.RouteID], old)
 	if len(entries) > maxStandbys {
-		entries[0].close()
-		entries = entries[1:]
+		oldest := 0
+		for i, entry := range entries {
+			if entries[oldest].route.Server.NewerThan(entry.route.Server) {
+				oldest = i
+			}
+		}
+		entries[oldest].close()
+		entries = slices.Delete(entries, oldest, oldest+1)
 	}
 	r.standby[old.route.RouteID] = entries
 }
 
-// maxStandbys bounds the replaced carriers a route keeps (each is a worker generation pb update replaced
-// that still serves streams); the oldest closes first.
+// maxStandbys bounds the connections a runtime route or a tunnel's session keeps besides the one that serves (each is one a
+// redial or pb update replaced that still serves streams); the oldest closes first.
 const maxStandbys = 8
+
+// newestStandby is the index of the standby that connected last, of the live ones usable accepts; -1 when there is none.
+func newestStandby(standbys []*runtimeRouteEntry, usable func(*datacarrier.Server) bool) int {
+	newest := -1
+	for i, standby := range standbys {
+		server := standby.route.Server
+		if server == nil || serverDone(server) || !usable(server) {
+			continue
+		}
+		if newest < 0 || !standbys[newest].route.Server.NewerThan(server) {
+			newest = i
+		}
+	}
+	return newest
+}
 
 // promoteStandbyLocked makes the newest live standby of the route its serving carrier, so the loss of the serving
 // connection does not leave the route unserved until the next pull attaches it again.
 func (r *RuntimeRouteRegistry) promoteStandbyLocked(routeID string) {
 	standbys := r.standby[routeID]
-	for i := len(standbys) - 1; i >= 0; i-- {
-		next := standbys[i]
-		if next.route.Server == nil {
-			continue
-		}
-		select {
-		case <-next.route.Server.Done():
-			continue
-		default:
-		}
-		if next.route.Server.DrainingNow() {
-			continue // its host sent a goaway: the next pull attaches a carrier that is staying
-		}
-		r.standby[routeID] = append(standbys[:i:i], standbys[i+1:]...)
-		if len(r.standby[routeID]) == 0 {
-			delete(r.standby, routeID)
-		}
-		r.byRoute[routeID] = next
-		r.byHost[next.host] = next
+	// One whose host sent a goaway is left out: the next pull attaches a carrier that is staying.
+	i := newestStandby(standbys, func(server *datacarrier.Server) bool { return !server.DrainingNow() })
+	if i < 0 {
 		return
 	}
+	next := standbys[i]
+	r.standby[routeID] = append(standbys[:i:i], standbys[i+1:]...)
+	if len(r.standby[routeID]) == 0 {
+		delete(r.standby, routeID)
+	}
+	r.byRoute[routeID] = next
+	r.byHost[next.host] = next
 }
 
 // dropStandbyLocked closes every standby of the route.
@@ -106,20 +121,14 @@ func (r *RuntimeRouteRegistry) candidates(host string) []runtimeCandidate {
 	}
 	out := []runtimeCandidate{{route: current, revoked: revoked}}
 	r.mu.RLock()
-	var standby *runtimeRouteEntry
-	var route RuntimeRoute
-	for _, entry := range r.standby[current.RouteID] {
-		standby, route = entry, entry.route // the newest replaced carrier
+	standbys := r.standby[current.RouteID]
+	i := newestStandby(standbys, func(*datacarrier.Server) bool { return true })
+	if i < 0 {
+		r.mu.RUnlock()
+		return out
 	}
+	standby, route := standbys[i], standbys[i].route
 	r.mu.RUnlock()
-	if standby == nil || route.Server == nil {
-		return out
-	}
-	select {
-	case <-route.Server.Done():
-		return out
-	default:
-	}
 	route.Hostname = current.Hostname
 	out = append(out, runtimeCandidate{route: route, revoked: standby.done})
 	if current.Server.DrainingNow() && !route.Server.DrainingNow() {

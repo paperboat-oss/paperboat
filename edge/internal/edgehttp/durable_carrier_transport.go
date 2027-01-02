@@ -47,7 +47,7 @@ type DataCarrierRouteRegistry struct {
 	once             sync.Once
 	mu               sync.RWMutex
 	closed           bool
-	byKey            map[string]*dataCarrierRouteEntry // the connection that serves each session: the newest of its carriers
+	byKey            map[string]*dataCarrierRouteEntry // the connection that serves each session
 	carriers         map[string][]*dataCarrierRouteEntry
 	connected        chan struct{}
 	// lost records tunnels whose carrier just ended, so a request holds for the re-attach.
@@ -66,6 +66,8 @@ type dataCarrierRouteEntry struct {
 	state                     ReplicaState
 	// confirmed is the assignment generation of each route this carrier's machine said it serves (ProbeRoutes).
 	confirmed map[string]uint64
+	// asked is set while serveOnceItAnswers runs for this connection.
+	asked bool
 }
 
 // ReplicaState is the edge-local, secret-free selection observation for one
@@ -149,12 +151,13 @@ func (r *DataCarrierRouteRegistry) AttachReplica(server *datacarrier.Server, mac
 		return nil
 	}
 	r.carriers[key] = append(r.carriers[key], entry)
-	r.serveNewestLocked(key)
+	r.serveLocked(entry, key)
+	surplus := r.surplusLocked(key)
 	r.mu.Unlock()
-	select {
-	case r.connected <- struct{}{}:
-	default: // a wake is already pending; one reconcile covers every carrier connected so far
+	if surplus != nil {
+		_ = surplus.server.Close()
 	}
+	r.wake()
 	go r.watch(entry, key)
 	return nil
 }
@@ -169,30 +172,89 @@ func (r *DataCarrierRouteRegistry) carrierLocked(key string, server *datacarrier
 	return nil
 }
 
-// serveNewestLocked picks the connection that serves a session. A machine that dialed anew has two until the edge notices
-// that the first is gone, and they attach in any order: the dead one must not take the routes, nor end them with it.
-func (r *DataCarrierRouteRegistry) serveNewestLocked(key string) {
-	var newest *dataCarrierRouteEntry
-	for _, entry := range r.carriers[key] {
-		if newest == nil || !newest.server.NewerThan(entry.server) {
-			newest = entry
-		}
+// serveLocked makes entry serve its session unless a newer connection does. A machine that dialed anew has two until the
+// edge notices that the first is gone, and they attach in any order: the dead one must not take the routes.
+func (r *DataCarrierRouteRegistry) serveLocked(entry *dataCarrierRouteEntry, key string) {
+	if serving := r.byKey[key]; serving == nil || !serving.server.NewerThan(entry.server) {
+		r.byKey[key] = entry
 	}
-	if newest == nil {
-		delete(r.carriers, key)
-		delete(r.byKey, key)
-		return
-	}
-	r.byKey[key] = newest
 }
 
-// removeLocked drops one connection; another one of the session serves on.
+// surplusLocked drops the oldest connection of a session that has too many, never the serving one; the caller closes it.
+func (r *DataCarrierRouteRegistry) surplusLocked(key string) *dataCarrierRouteEntry {
+	if len(r.carriers[key]) <= 1+maxStandbys {
+		return nil
+	}
+	var oldest *dataCarrierRouteEntry
+	for _, entry := range r.carriers[key] {
+		if entry != r.byKey[key] && (oldest == nil || oldest.server.NewerThan(entry.server)) {
+			oldest = entry
+		}
+	}
+	r.removeLocked(oldest, key)
+	return oldest
+}
+
+// removeLocked drops one connection. When it served, another one of the session takes over once it answers; requests wait
+// for that, or for the machine to dial anew.
 func (r *DataCarrierRouteRegistry) removeLocked(entry *dataCarrierRouteEntry, key string) {
-	r.carriers[key] = slices.DeleteFunc(r.carriers[key], func(held *dataCarrierRouteEntry) bool { return held == entry })
+	others := slices.DeleteFunc(r.carriers[key], func(held *dataCarrierRouteEntry) bool { return held == entry })
+	r.carriers[key] = others
+	if len(others) == 0 {
+		delete(r.carriers, key)
+	}
 	entry.once.Do(func() { close(entry.done) })
-	r.serveNewestLocked(key)
-	if r.byKey[key] == nil && serverDone(entry.server) {
+	if r.byKey[key] != entry {
+		return
+	}
+	delete(r.byKey, key)
+	if serverDone(entry.server) || len(others) != 0 {
 		r.lost.mark(tunnelLossKey(entry.identity.AccountID, entry.identity.TunnelID))
+	}
+	for _, other := range others {
+		if !other.asked {
+			other.asked = true
+			go r.serveOnceItAnswers(other, key)
+		}
+	}
+}
+
+// carrierPing bounds one ping of serveOnceItAnswers.
+const carrierPing = 5 * time.Second
+
+// serveOnceItAnswers pings a connection left over after the serving one ended, until it answers or ends: one whose machine
+// is gone looks alive until its idle limit, and requests sent there would hang. It is not closed for being silent, because
+// a stalled machine may still finish its open streams on it.
+func (r *DataCarrierRouteRegistry) serveOnceItAnswers(entry *dataCarrierRouteEntry, key string) {
+	defer safego.Report()
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), carrierPing)
+		err := entry.server.Ping(ctx)
+		cancel()
+		r.mu.Lock()
+		attached := r.carrierLocked(key, entry.server) == entry
+		if err == nil || !attached {
+			entry.asked = false
+			if attached {
+				r.serveLocked(entry, key)
+			}
+			r.mu.Unlock()
+			r.wake()
+			return
+		}
+		r.mu.Unlock()
+		select {
+		case <-entry.done:
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (r *DataCarrierRouteRegistry) wake() {
+	select {
+	case r.connected <- struct{}{}:
+	default: // a wake is already pending; one reconcile covers every carrier connected so far
 	}
 }
 
@@ -824,14 +886,17 @@ func (r *DataCarrierRouteRegistry) openWithTimeout(openCtx, lifetimeCtx context.
 // openOnEntry opens one stream on entry. Only the last candidate opens on a draining carrier: a host
 // that sent goaway still serves until it closes (datacarrier.Server.OpenLastResortStream).
 func (r *DataCarrierRouteRegistry) openOnEntry(openCtx, lifetimeCtx context.Context, entry *dataCarrierRouteEntry, rule route.RouteRule, requestID, reference string, last bool) (io.ReadWriteCloser, error) {
+	r.mu.RLock()
+	held := &dataCarrierRouteEntry{identity: entry.identity, state: entry.state} // UpdateReplicaState can replace the state meanwhile
+	r.mu.RUnlock()
 	open := connectorprotocol.StreamOpen{
 		Protocol: connectorprotocol.ProtocolName, Version: connectorprotocol.ProtocolVersion,
 		AccountID: entry.identity.AccountID, TunnelID: entry.identity.TunnelID, ConnectorID: entry.identity.ConnectorID,
 		SessionID: entry.identity.SessionID, ProcessGeneration: entry.identity.ProcessGeneration,
 		Generation: entry.identity.Generation, RouteID: carrierRouteID(rule), RequestID: requestID,
-		Kind: routeStreamKind(openCtx, entry, rule), SupportReference: reference,
+		Kind: routeStreamKind(openCtx, held, rule), SupportReference: reference,
 	}
-	decision, err := r.ingressDecision(openCtx, servedRule(rule, entry), open)
+	decision, err := r.ingressDecision(openCtx, servedRule(rule, held), open)
 	if err != nil {
 		return nil, err
 	}
@@ -856,7 +921,7 @@ func (r *DataCarrierRouteRegistry) openOnEntry(openCtx, lifetimeCtx context.Cont
 	if err != nil {
 		return nil, errors.Join(ErrDataCarrierRouteTransport, err)
 	}
-	if writesIngressDecision(entry, decision) {
+	if writesIngressDecision(held, decision) {
 		if err := connectorprotocol.WriteIngressDecision(stream, *decision, time.Now().UTC()); err != nil {
 			_ = stream.Close()
 			return nil, err
