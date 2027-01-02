@@ -68,11 +68,16 @@ func keychainVaultAEAD(key []byte) (cipher.AEAD, error) {
 	}
 	return cipher.NewGCM(block)
 }
-func (s keychainVaultStore) wrappingKey(ref string, create bool) ([]byte, error) {
+func (s keychainVaultStore) wrappingKey(ref string, create bool, lock *sharedLock) ([]byte, error) {
 	value, err := s.keys.Get(ref + "-wrapping-key")
 	if credentialAbsenceOnly(err) && create {
 		key := make([]byte, 32)
 		if _, err := rand.Read(key); err != nil {
+			clear(key)
+			return nil, err
+		}
+		// The next holder may have sealed the file with its own key by now.
+		if err := lock.Held(); err != nil {
 			clear(key)
 			return nil, err
 		}
@@ -105,7 +110,7 @@ func (s keychainVaultStore) Set(ref, value string) (resultErr error) {
 	if existingErr != nil && !credentialAbsenceOnly(existingErr) {
 		return safeConfigCause("environment vault file could not be inspected", existingErr)
 	}
-	key, err := s.wrappingKey(ref, credentialAbsenceOnly(existingErr))
+	key, err := s.wrappingKey(ref, credentialAbsenceOnly(existingErr), lock)
 	if err != nil {
 		return credentialStoreFailure("environment vault wrapping key is unavailable", err)
 	}
@@ -149,7 +154,7 @@ func (s keychainVaultStore) Get(ref string) (value string, resultErr error) {
 		return "", safeConfigCause("environment vault file could not be read", err)
 	}
 	defer clear(raw)
-	key, err := s.wrappingKey(ref, false)
+	key, err := s.wrappingKey(ref, false, lock)
 	if err != nil {
 		return "", credentialStoreFailure("environment vault wrapping key is unavailable", err)
 	}
@@ -193,6 +198,9 @@ func (s keychainVaultStore) Delete(ref string) (resultErr error) {
 	err = errors.Join(directory.Sync(), directory.Close())
 	if err != nil {
 		return safeConfigCause("environment vault directory could not be synchronized", err)
+	}
+	if err := lock.Held(); err != nil {
+		return err
 	}
 	if err := s.keys.Delete(ref + "-wrapping-key"); err != nil && !credentialAbsenceOnly(err) {
 		return safeConfigCause("environment vault wrapping key could not be removed", err)
