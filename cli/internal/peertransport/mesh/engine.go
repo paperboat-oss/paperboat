@@ -132,7 +132,6 @@ type meowWait struct {
 	// shares that probe, so an answer to it releases every dial; otherwise a dial asks under a new nonce.
 	probeAck     chan struct{}
 	probeWaiters int
-	elsewhere    bool // probe was sent on the other relays too (askElsewhere)
 }
 
 // probeRetries are the waits between sends of an unanswered restart probe: a lost ping or answer is asked again
@@ -488,9 +487,8 @@ func (s *Server) meowed(src key.NodePublic, regionID tailcfg.DERPRegionID, answe
 			diagnosticlog.TryInfo("native underlay session", "stage", "process_kept")
 			return
 		}
-		elsewhere := w.elsewhere
 		s.answeredBy(src, regionID, answer)
-		if elsewhere && s.lb.peerDERPRegion(src) != regionID {
+		if s.lb.peerDERPRegion(src) != regionID { // it did not answer where it was expected (askElsewhere)
 			_ = s.lb.setPeerRelayRegion(src, regionID)
 		}
 		return
@@ -619,7 +617,7 @@ func (s *Server) awaitMeow(ctx context.Context, peer key.NodePublic, sent func()
 				diagnosticlog.TryInfo("native underlay session", "stage", "meow_probe_skipped")
 				return nil
 			}
-			w.probeAck, w.elsewhere = make(chan struct{}), false
+			w.probeAck = make(chan struct{})
 		}
 		w.probeWaiters++
 		nonce, ack := w.probe, w.probeAck
@@ -731,21 +729,16 @@ func (s *Server) question(peer key.NodePublic, nonce [meowNonceLen]byte, all boo
 	return meowPing{node: s.lb.pub, disco: s.lb.sys.MagicSock.Get().DiscoPublicKey(), nonce: nonce, start: s.startID, keep: s.kept(peer), all: all}.encode()
 }
 
-// askElsewhere sends a question for peer on every relay but region. Its answer sets the route, for both ends: a healthy route must not
-// come here. It does not wait for the sends, each is bounded by relayConnectTimeout, and they outlive the dial.
-func (s *Server) askElsewhere(peer key.NodePublic, region tailcfg.DERPRegionID, packet []byte) {
-	s.peerReadyMu.Lock()
-	if w := s.peerReady[peer]; w != nil {
-		w.elsewhere = true
-	}
-	s.peerReadyMu.Unlock()
+// askElsewhere sends a question for peer on every relay but region, where it does not answer: it may be on another one by now. Its
+// answer sets the route. It does not wait for the sends, each is bounded by relayConnectTimeout.
+func (s *Server) askElsewhere(ctx context.Context, peer key.NodePublic, region tailcfg.DERPRegionID, packet []byte) {
 	for _, other := range s.lb.relayRegionIDs() {
 		if other == region || !s.startBackground() {
 			continue
 		}
 		go func() {
 			defer s.background.Done()
-			if s.relayConnects.ensure(s.closingContext(), other, s.lb.connectRelay) == nil {
+			if s.relayConnects.ensure(ctx, other, s.lb.connectRelay) == nil {
 				_ = s.lb.sys.MagicSock.Get().SendDERPPacketToRegion(peer, other, packet)
 			}
 		}()
@@ -753,8 +746,7 @@ func (s *Server) askElsewhere(peer key.NodePublic, region tailcfg.DERPRegionID, 
 }
 
 // awaitProbe sends a restart probe to an answered peer until it is answered or probeRetries run out. An unanswered
-// probe does not fail the dial: the peer answered this engine before and its session may well be alive. It is asked on the other relays
-// only when its own cannot be used, or is a guess and brought no answer in all that time.
+// probe does not fail the dial: the peer answered this engine before and its session may well be alive.
 func (s *Server) awaitProbe(ctx context.Context, peer key.NodePublic, nonce [meowNonceLen]byte, ack <-chan struct{}) error {
 	mc := s.lb.sys.MagicSock.Get()
 	for attempt, wait := range probeRetries {
@@ -765,8 +757,8 @@ func (s *Server) awaitProbe(ctx context.Context, peer key.NodePublic, nonce [meo
 			err = mc.SendDERPPacketToRegion(peer, region, packet)
 		}
 		diagnosticlog.TryInfo("native underlay session", "stage", "meow_probe_send", "attempt", attempt, "failed", err != nil)
-		if err != nil && ctx.Err() == nil && !errors.Is(err, errRelayConnectBusy) {
-			s.askElsewhere(peer, region, packet)
+		if err != nil || attempt == len(probeRetries)-1 {
+			s.askElsewhere(ctx, peer, region, packet)
 		}
 		select {
 		case <-ack:
@@ -778,9 +770,6 @@ func (s *Server) awaitProbe(ctx context.Context, peer key.NodePublic, nonce [meo
 		}
 	}
 	diagnosticlog.TryInfo("native underlay session", "stage", "meow_probe_unanswered")
-	if region, guess := s.lb.guessedRegion(peer); guess {
-		s.askElsewhere(peer, region, s.question(peer, nonce, true))
-	}
 	return nil
 }
 
