@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"strconv"
 	"sync"
@@ -473,6 +474,27 @@ func TestASlowAnswerDoesNotGiveTheVisitorToAnOlderConnection(t *testing.T) {
 	})
 }
 
+// The serving connection ends, and the next newest is dead: nothing vouches for that one, so the older one that answers gets
+// the request at once and does not wait until the dead one had its time.
+func TestRuntimeOlderConnectionServesAtOnceAfterTheServingOneEnded(t *testing.T) {
+	t.Parallel()
+	e := newRuntimeEdge(t)
+	older, _ := namedMachine(t, "older")
+	dead, _, link := mortalMachine(t, e.route.Identity)
+	link.dead.Store(true)
+	newest, _ := namedMachine(t, "newest")
+	for _, server := range []*datacarrier.Server{older, dead, newest} {
+		e.attach(t, server)
+	}
+	_ = newest.Close()
+	<-newest.Done()
+	began := time.Now()
+	got, err := e.get(t.Context())
+	if took := time.Since(began); err != nil || got != "older" || took >= datacarrier.AnswerWait {
+		t.Fatalf("the request got %q %v after %s", got, err, took)
+	}
+}
+
 // What sends new visitors to another edge: the machine was asked and answers on no connection here. A live one, however quiet,
 // and one that dials anew meanwhile do not; a question that may not wait is only asked.
 func TestNameIsSilentOnlyWhenItsMachineDoesNotAnswerHere(t *testing.T) {
@@ -549,6 +571,103 @@ func TestSharedTLSVisitorOfASilentNameGoesToAnotherEdge(t *testing.T) {
 				t.Fatalf("the visitor was not served here: %v", err)
 			}
 			_ = visitor.Close()
+		})
+	}
+}
+
+// A machine's own route whose machine is out of reach answers 503 after one wait, however the wait ends. A 404 would say that
+// what was asked for does not exist: the server reads it as "the file is gone from the machine's Inbox".
+func TestRequestToAnUnreachableMachineIsNotNotFound(t *testing.T) {
+	t.Parallel()
+	attached := func(ends time.Duration) func(*testing.T, *runtimeEdge) {
+		return func(t *testing.T, e *runtimeEdge) {
+			dead := deadMachine(t, e.route.Identity)
+			e.attach(t, dead)
+			if ends != 0 {
+				time.AfterFunc(ends, func() { _ = dead.Close() })
+			}
+		}
+	}
+	for name, test := range map[string]struct {
+		prepare func(*testing.T, *runtimeEdge)
+		want    int
+		atMost  time.Duration
+	}{
+		"dead connection": {attached(0), http.StatusServiceUnavailable, carrierReattachWait + 3*time.Second},
+		"dead connection that ends during the wait": {attached(300 * time.Millisecond), http.StatusServiceUnavailable, carrierReattachWait + 3*time.Second},
+		"connection that just ended": {func(t *testing.T, e *runtimeEdge) {
+			only, _ := namedMachine(t, "only")
+			e.attach(t, only)
+			_ = only.Close()
+			waitFor(t, "the ended connection to leave", func() bool { _, ok := e.registry.Lookup(e.route.Hostname); return !ok })
+		}, http.StatusServiceUnavailable, carrierReattachWait + 3*time.Second},
+		"withdrawn route": {func(t *testing.T, e *runtimeEdge) {
+			only, _ := namedMachine(t, "only")
+			e.attach(t, only)
+			if err := e.detach(only); err != nil {
+				t.Fatal(err)
+			}
+		}, http.StatusNotFound, carrierReattachWait / 2},
+		"name that never was here": {func(*testing.T, *runtimeEdge) {}, http.StatusNotFound, carrierReattachWait / 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newRuntimeEdge(t)
+			policy, err := New(Config{TunnelBaseDomain: "tunnels.example.test", RuntimeBaseDomain: "runtime.example.test", MaxHeaderBytes: 4096,
+				Routes: NewRuntimeRouteMatcher(e.registry), RouteGrace: func() time.Duration { return 0 }, RuntimeCarrierTransport: e.transport}, http.NotFoundHandler())
+			if err != nil {
+				t.Fatal(err)
+			}
+			test.prepare(t, e)
+			request := httptest.NewRequest(http.MethodGet, "https://"+e.route.Hostname+"/v1/inbox/file_1", nil)
+			recorder, began := httptest.NewRecorder(), time.Now()
+			policy.ServeHTTP(recorder, request)
+			if waited := time.Since(began); recorder.Code != test.want || waited > test.atMost {
+				t.Fatalf("answered %d after %s, want %d within %s", recorder.Code, waited, test.want, test.atMost)
+			}
+		})
+	}
+}
+
+// A new TLS connection for a machine that just lost its connection here goes to the HTTP layer, and to another edge when one
+// holds the name by now.
+func TestSharedTLSVisitorOfAJustLostNameIsNotNotFound(t *testing.T) {
+	for name, held := range map[string]bool{"held elsewhere": true, "held nowhere": false} {
+		t.Run(name, func(t *testing.T) {
+			raw, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			here := func(string) bool { return false }
+			shared := newSharedTLSListener(raw, &takedownAuthority{}, newTunnelRoutes(t), here, "", here, nil)
+			defer shared.Close()
+			shared.justLost = func(string) bool { return true }
+			dir := &startingDir{seed: make(chan struct{})}
+			close(dir.seed)
+			dir.holds.Store(held)
+			shared.SetForwarding(ForwardHooks{Forwarder: dir})
+			go func() {
+				visitor, err := tls.Dial("tcp", raw.Addr().String(), &tls.Config{ServerName: "machine.runtime.example.test", InsecureSkipVerify: true})
+				if err == nil {
+					_ = visitor.Close()
+				}
+			}()
+			if held {
+				waitFor(t, "the visitor to be passed on", func() bool { return dir.forwarded.Load() == 1 })
+				return
+			}
+			accepted := make(chan net.Conn, 1)
+			go func() {
+				if visitor, err := shared.Accept(); err == nil {
+					accepted <- visitor
+				}
+			}()
+			select {
+			case visitor := <-accepted:
+				_ = visitor.Close()
+			case <-time.After(5 * time.Second):
+				t.Fatal("the visitor did not reach the HTTP layer")
+			}
 		})
 	}
 }

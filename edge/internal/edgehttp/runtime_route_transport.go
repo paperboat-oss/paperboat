@@ -94,6 +94,8 @@ type runtimeRouteEntry struct {
 	done  chan struct{}
 	once  sync.Once
 	asked atomic.Bool // takeOver waits for its answer
+	// promoted: it took the place of an ended connection and has not answered since; r.mu guards it.
+	promoted bool
 }
 
 func (e *runtimeRouteEntry) close() {
@@ -381,6 +383,12 @@ func (r *RuntimeRouteRegistry) HeldHosts() []string {
 func (r *RuntimeRouteRegistry) Moved(host string) bool {
 	route, ok := r.Lookup(host)
 	return ok && route.Server.Moved()
+}
+
+// JustLost reports whether host's machine was connected here until moments ago: the name exists, and the machine is out of
+// reach or dialing anew. A withdrawn route is not lost.
+func (r *RuntimeRouteRegistry) JustLost(host string) bool {
+	return r != nil && r.lost.recent(normalizeRuntimeHost(host))
 }
 
 // Silent asks host's carriers here and reports that its machine does not answer a visitor on any. It waits for an answer no

@@ -87,6 +87,7 @@ func (r *RuntimeRouteRegistry) promoteStandbyLocked(routeID string) {
 	}
 	r.byRoute[routeID] = next
 	r.byHost[next.host] = next
+	next.promoted = true
 	// The route stays attached here without a break, but requests wait for an answer: each of these may be dead.
 	r.askAllLocked(next)
 }
@@ -129,8 +130,12 @@ func (r *RuntimeRouteRegistry) askLocked(entry *runtimeRouteEntry) {
 		defer safego.Report()
 		select {
 		case <-answer:
-			if serving, ok := r.Lookup(entry.host); ok && serving.Server != entry.route.Server {
-				serving.Server.Unresponsive(context.Background()) // it was asked at the same time, and may only be a moment slower
+			r.mu.RLock()
+			serving := r.byRoute[entry.route.RouteID]
+			wait := serving != nil && serving != entry && !serving.promoted
+			r.mu.RUnlock()
+			if wait {
+				serving.route.Server.Unresponsive(context.Background()) // it was asked at the same time, and may only be a moment slower
 			}
 			r.takeOver(entry)
 		case <-entry.done:
@@ -138,18 +143,19 @@ func (r *RuntimeRouteRegistry) askLocked(entry *runtimeRouteEntry) {
 	}()
 }
 
-// takeOver makes a standby that answered the serving connection when the serving one does not answer, or is an older connection
-// of the same registration that answered sooner.
+// takeOver makes a standby that answered the serving connection when the serving one does not answer, was only promoted and
+// has not answered yet, or is an older connection of the same registration that answered sooner.
 func (r *RuntimeRouteRegistry) takeOver(entry *runtimeRouteEntry) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	entry.asked.Store(false)
+	entry.promoted = false
 	routeID := entry.route.RouteID
 	serving, i := r.byRoute[routeID], slices.Index(r.standby[routeID], entry)
 	if serving == nil || i < 0 || entry.route.Server.DrainingNow() {
 		return
 	}
-	if !serving.route.Server.Overdue() && (!entry.route.Server.NewerThan(serving.route.Server) || newerRuntimeRoute(entry.route, serving.route)) {
+	if !serving.promoted && !serving.route.Server.Overdue() && (!entry.route.Server.NewerThan(serving.route.Server) || newerRuntimeRoute(entry.route, serving.route)) {
 		return
 	}
 	r.standby[routeID][i] = serving

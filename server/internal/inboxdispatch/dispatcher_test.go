@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/paperboat-oss/paperboat/server/internal/mint"
+	"github.com/paperboat-oss/paperboat/shared/errorpage"
 )
 
 const testIssuer = "https://api.example.test"
@@ -157,6 +158,22 @@ func TestHoldNamesTheAppAndDeliveryAndMapsAnswers(t *testing.T) {
 	answer, body = http.StatusOK, `{}`
 	if _, err := dispatcher.Hold(t.Context(), hold); !errors.Is(err, ErrMachineUnreachable) {
 		t.Errorf("an answer without a size: err=%v", err)
+	}
+}
+
+// The edge answers for a machine it holds no connection of. Its status must not be read as the machine's word on the file.
+func TestThePagesOfTheEdgeMeanTheMachineIsUnreachable(t *testing.T) {
+	status := 0
+	dispatcher, _ := dispatcherFor(t, &fakeMachine{handler: func(w http.ResponseWriter, _ *http.Request, _ mint.CredentialClaims) {
+		errorpage.Write(w, errorpage.Page{Status: status, Title: "Page not found", Reference: "ref_1"})
+	}})
+	for _, status = range []int{http.StatusNotFound, http.StatusConflict, http.StatusRequestEntityTooLarge, http.StatusServiceUnavailable} {
+		if _, err := dispatcher.Size(t.Context(), request()); !errors.Is(err, ErrMachineUnreachable) || errors.Is(err, ErrFileNotFound) {
+			t.Errorf("size, edge page %d: err=%v", status, err)
+		}
+		if _, err := dispatcher.Hold(t.Context(), request()); !errors.Is(err, ErrMachineUnreachable) || errors.Is(err, ErrFileNotFound) {
+			t.Errorf("hold, edge page %d: err=%v", status, err)
+		}
 	}
 }
 
