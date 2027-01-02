@@ -1,7 +1,6 @@
 package session
 
 import (
-	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -149,10 +148,9 @@ func (j *InputJournal) writeHeld(key InputKey, data []byte, writer InputWriter, 
 		j.mu.Unlock()
 		return InputDecision{}, &StaleGenerationError{CurrentGeneration: current}
 	}
-	cursor := inputCursor{clientID: key.ClientID, attachmentID: key.AttachmentID, generation: key.Generation}
-	last := j.last[cursor]
 	if key.InputSequence != 0 {
-		if last != 0 {
+		cursor := inputCursor{clientID: key.ClientID, attachmentID: key.AttachmentID, generation: key.Generation}
+		if last := j.last[cursor]; last != 0 {
 			if previous, ok := j.decisions[InputKey{ClientID: key.ClientID, AttachmentID: key.AttachmentID, Generation: key.Generation, InputSequence: last}]; ok && previous.Status == InputUncertain {
 				j.mu.Unlock()
 				return InputDecision{}, ErrInputUncertain
@@ -174,17 +172,12 @@ func (j *InputJournal) writeHeld(key InputKey, data []byte, writer InputWriter, 
 	decision := InputDecision{Status: InputUncertain, InputSequence: key.InputSequence, hash: hash}
 	j.decisions[key] = decision
 	if key.InputSequence != 0 {
+		cursor := inputCursor{clientID: key.ClientID, attachmentID: key.AttachmentID, generation: key.Generation}
 		j.last[cursor] = key.InputSequence
 		j.forgetBeforeWindowLocked(key)
 	}
 	j.mu.Unlock()
 	n, err := writer.Write(data)
-	if n == 0 && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-		// The caller was gone before the first byte and hears no answer. Nothing was decided: what it sends again on its
-		// next link is written then.
-		j.release(key, cursor, last)
-		return InputDecision{}, err
-	}
 	decision.BytesWritten = n
 	switch {
 	case n == len(data):
@@ -212,21 +205,6 @@ func (j *InputJournal) writeHeld(key InputKey, data []byte, writer InputWriter, 
 	}
 	j.mu.Unlock()
 	return publicDecision(decision), nil
-}
-
-// release takes back the reservation of key, whose cursor was at last before it.
-func (j *InputJournal) release(key InputKey, cursor inputCursor, last uint64) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	delete(j.decisions, key)
-	if key.InputSequence == 0 || j.last[cursor] != key.InputSequence {
-		return
-	}
-	if last == 0 {
-		delete(j.last, cursor)
-	} else {
-		j.last[cursor] = last
-	}
 }
 
 func (j *InputJournal) Query(key InputKey) (InputDecision, error) {
