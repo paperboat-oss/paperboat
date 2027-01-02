@@ -22,7 +22,7 @@ func linkTyping(t *testing.T, kept *typing, generation, last uint64) *typingLink
 		t.Fatalf("name %q, %v", name, err)
 	}
 	link := &typingLink{t: t}
-	link.client = &client{typing: kept, event: func(_ string, values map[string]any) { link.told = append(link.told, values["lost"].(string)) }}
+	link.client = &client{typing: kept, streamID: 7, event: func(_ string, values map[string]any) { link.told = append(link.told, values["lost"].(string)) }}
 	link.startTyping(terminalAttachState{Generation: generation, InputSequence: last})
 	return link
 }
