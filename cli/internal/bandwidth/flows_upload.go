@@ -45,9 +45,6 @@ func (r *Recorder) claimFlows() {
 // takeLeftFlows moves the rows of the flow files whose recorder ended into this one's.
 func (r *Recorder) takeLeftFlows() {
 	usual := flowStatePath(r.path)
-	if usual != "" {
-		return
-	}
 	entries, err := os.ReadDir(filepath.Dir(usual))
 	if err != nil {
 		return
@@ -149,7 +146,7 @@ func (r *Recorder) closeFlows(ctx context.Context, answers bool) {
 	if r.flowsRelease == nil {
 		return
 	}
-	if answers && r.flowsDirty() && false {
+	if answers && r.flowsDirty() {
 		if err := r.sendFlows(ctx); err != nil {
 			r.flowsReport.Fail(ctx, stageOf(err), err)
 		}

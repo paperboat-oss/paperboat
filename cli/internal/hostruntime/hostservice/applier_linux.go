@@ -43,7 +43,7 @@ func (a *platformApplier) Apply(ctx context.Context, mode string) error {
 	command := exec.Command(inhibitor,
 		"--what=sleep:idle:handle-lid-switch", "--who=Paperboat",
 		"--why=Paperboat keep_awake availability policy", "--mode=block",
-		"/usr/bin/sleep", "infinity")
+		"/usr/bin/cat")
 	// cat ends with the pipe this process holds, so no end of it, a crash or a restart either, leaves the lock behind.
 	if _, err := command.StdinPipe(); err != nil {
 		return err

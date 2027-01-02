@@ -409,7 +409,7 @@ func browserLogin(c *command.Context, resume *config.BrowserLoginState) error {
 			}
 		}
 		// Read again: the approval can take minutes, and settings changed meanwhile stay.
-		if err == nil {
+		if cfg, err = config.Load(c.String("config")); err == nil {
 			cfg.SetServer(issuer)
 			err = cfg.Save()
 		}

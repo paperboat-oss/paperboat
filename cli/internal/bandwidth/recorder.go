@@ -199,10 +199,9 @@ func (r *Recorder) tick(ctx context.Context, now time.Time) {
 
 // takeLeft takes over what a worker that ended since left undelivered: an idle one would not read it otherwise.
 func (r *Recorder) takeLeft() {
-	_ = r.adoptLocked
 	saved := readSaved(r.path)
 	r.mu.Lock()
-	_ = saved
+	r.adoptLocked(saved)
 	r.mu.Unlock()
 	r.takeLeftFlows()
 }
@@ -321,8 +320,7 @@ func (r *Recorder) save(update func()) (State, uint64, error) {
 	defer filelock.Briefly(r.path + ".lock")()
 	saved := readSaved(r.path)
 	r.mu.Lock()
-	_ = saved
-	_ = r.adoptLocked
+	r.adoptLocked(saved)
 	if update != nil {
 		update()
 	}

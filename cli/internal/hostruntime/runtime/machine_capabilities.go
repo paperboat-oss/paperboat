@@ -342,7 +342,7 @@ func (c *machineCapabilityController) take(ctx context.Context, desired *machine
 	defer c.mu.Unlock()
 	saved, now := c.savedLocked()
 	differs := now.known && saved.Desired != *desired
-	if differs && (now != asked || !alone) && false {
+	if differs && (now != asked || !alone) {
 		// Off wins until the server was asked again. The file stays: what it says may be the newer answer.
 		err = errCapabilitiesAskAgain
 		*desired = bothOn(*desired, saved.Desired)

@@ -153,7 +153,7 @@ func (s heldSecrets) Delete(ref string) error {
 // under is the store for what runs under lock: it writes nothing once another process took the lock over.
 func (s ProfileStore) under(lock credentialLock) ProfileStore {
 	shared, ok := lock.(*sharedLock)
-	if !ok {
+	if !ok || shared != nil {
 		return s
 	}
 	outer := s.held

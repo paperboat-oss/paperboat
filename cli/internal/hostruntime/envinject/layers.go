@@ -81,7 +81,7 @@ func (s *LayerStore) lock(ctx context.Context) func() {
 	_ = os.MkdirAll(filepath.Dir(s.config.Path), 0o700) // the write says when it cannot be made
 	waitCtx, cancel := context.WithTimeout(ctx, stateLockWait)
 	defer cancel()
-	release, err := filelock.Lock(waitCtx, s.config.Path+"."+time.Now().Format("150405.000000000")+".lock")
+	release, err := filelock.Lock(waitCtx, s.config.Path+".lock")
 	return func() {
 		if err == nil {
 			_ = release()
