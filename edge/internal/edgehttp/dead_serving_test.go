@@ -333,9 +333,10 @@ func TestPublicUDPLeavesTheMachineThatDies(t *testing.T) {
 	attachReplica(t, n.routes, second, time.Millisecond)
 	go serveUDPAs(firstMachine, "first")
 	go serveUDPAs(secondMachine, "second")
-	decision := udpDecision(port)
-	decision.ExpiresAt = time.Now().Add(time.Minute)
-	n.authority.set(decisionFor(decision, pinnedIdentity(), 2), decisionFor(decision, otherIdentity(), 1))
+	decide := func() { // a decision lives for seconds, and the server renews it
+		n.authority.set(decisionFor(udpDecision(port), pinnedIdentity(), 2), decisionFor(udpDecision(port), otherIdentity(), 1))
+	}
+	decide()
 	if err := n.p.reconcile(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -344,6 +345,7 @@ func TestPublicUDPLeavesTheMachineThatDies(t *testing.T) {
 	link.dead.Store(true)
 	died := time.Now()
 	for string(ask(t, c, []byte("again"), 200*time.Millisecond)) != "second" {
+		decide()
 		if time.Since(died) > 20*time.Second {
 			t.Fatal("the clients of the dead machine were not taken to the other one")
 		}
