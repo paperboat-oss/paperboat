@@ -87,6 +87,7 @@ type Recorder struct {
 	flowsFailures int
 	flowsRefused  bool
 	flowsSaved    []byte
+	flowsTaken    map[string]func() error // files of ended recorders whose rows are not saved here yet, with their locks
 	flowsReport   errorreport.Streak
 }
 

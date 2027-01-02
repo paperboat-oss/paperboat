@@ -42,7 +42,8 @@ func (r *Recorder) claimFlows() {
 	r.takeLeftFlows()
 }
 
-// takeLeftFlows moves the rows of the flow files whose recorder ended into this one's.
+// takeLeftFlows moves the rows of the flow files whose recorder ended into this one's. Each file stays, locked, until the
+// rows are saved here (dropTakenFlows), so that a crash before loses none and nobody takes them a second time.
 func (r *Recorder) takeLeftFlows() {
 	usual := flowStatePath(r.path)
 	entries, err := os.ReadDir(filepath.Dir(usual))
@@ -57,16 +58,31 @@ func (r *Recorder) takeLeftFlows() {
 		}
 		release, err := filelock.Try(path + ".lock")
 		if err != nil {
-			continue // its recorder lives
+			continue // its recorder lives, or this one has taken its rows
 		}
 		if state, found := r.readFlows(path); found {
 			r.flowsImport(state)
+			if r.flowsTaken == nil {
+				r.flowsTaken = map[string]func() error{}
+			}
+			r.flowsTaken[path] = release
 			if err := r.persistFlows(); err != nil {
 				r.flowsReport.Fail(context.Background(), "diagnostic_storage", err)
 			}
-			_ = os.Remove(path)
+			continue
 		}
 		filelock.Remove(path+".lock", release)
+	}
+}
+
+// dropTakenFlows removes the files whose rows are saved in this recorder's own.
+func (r *Recorder) dropTakenFlows() {
+	for path, release := range r.flowsTaken {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			continue // kept locked until the next save
+		}
+		filelock.Remove(path+".lock", release)
+		delete(r.flowsTaken, path)
 	}
 }
 
@@ -112,6 +128,7 @@ func (r *Recorder) persistFlows() error {
 		return err
 	}
 	if bytes.Equal(value, r.flowsSaved) {
+		r.dropTakenFlows()
 		return nil
 	}
 	if len(value) > maxFlowStateBytes {
@@ -121,6 +138,7 @@ func (r *Recorder) persistFlows() error {
 		return err
 	}
 	r.flowsSaved = value
+	r.dropTakenFlows()
 	return nil
 }
 
@@ -158,6 +176,10 @@ func (r *Recorder) closeFlows(ctx context.Context, answers bool) {
 	if left := r.flowsExport(); err == nil && len(left.Flows) == 0 && left.Dropped == 0 && r.flowsPath != flowStatePath(r.path) {
 		_ = os.Remove(r.flowsPath)
 	}
+	for _, release := range r.flowsTaken { // not saved here: the next worker takes them
+		_ = release()
+	}
+	r.flowsTaken = nil
 	filelock.Remove(r.flowsPath+".lock", r.flowsRelease)
 	r.flowsRelease = nil
 }

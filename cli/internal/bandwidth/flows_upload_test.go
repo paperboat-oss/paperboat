@@ -335,3 +335,44 @@ func TestTwoRecordersKeepTheirFlows(t *testing.T) {
 		}
 	}
 }
+
+// The rows of an ended worker stay in its file until they are saved in the new one's: a crash before loses none. They are
+// taken over and sent once all the same.
+func TestTakenFlowsStayUntilTheyAreSaved(t *testing.T) {
+	setFlowClock(t, minuteStart)
+	dir := t.TempDir()
+	sink := &flowSink{}
+	old := openFlowRecorder(t, dir, &flowSink{fail: true})
+	next := openFlowRecorder(t, dir, sink)
+	old.Denied("acct", "left", "terminal", "", "scope", directly)
+	if err := old.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	left, own := flowStatePath(next.path), next.flowsPath
+	next.flowsPath = filepath.Join(dir, "missing", "flows.json") // no save works
+	next.takeLeft()
+	if state, found := next.readFlows(left); !found || len(state.Flows) != 1 {
+		t.Fatalf("the rows are in no file: %+v", state)
+	}
+	next.takeLeftFlows()
+	if flows, dropped, _ := pending(t, next); len(flows) != 1 || dropped != 0 {
+		t.Fatalf("taken over twice: %+v, %d dropped", flows, dropped)
+	}
+	if err := next.flushFlows(t.Context(), time.Now()); err == nil {
+		t.Fatal("the failed save is hidden")
+	}
+	next.flowsPath = own
+	next.takeLeftFlows()
+	if err := next.flushFlows(t.Context(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(left); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the saved rows are still in the old file: %v", err)
+	}
+	if err := next.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := sentFlows(sink); len(got) != 1 || got["left closed"] != 1 {
+		t.Fatalf("sent %v, want the row once", got)
+	}
+}
