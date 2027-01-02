@@ -3,8 +3,10 @@
 package privatetunnelproxy
 
 import (
+	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -30,6 +32,43 @@ func otherUser(t *testing.T, name string, args ...string) *exec.Cmd {
 }
 
 func quickBrowsers(*testing.T) {}
+
+// A hostd that was killed while it offered its port leaves a file and a socket: both go once the offer is too old to be one.
+func TestWhatAKilledOfferLeavesGoes(t *testing.T) {
+	file := portFile(t)
+	offer := func(age time.Duration) []string {
+		t.Helper()
+		token, name := newOffer()
+		listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: portSocket(file, name), Net: "unix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		listener.SetUnlinkOnClose(false)
+		_ = listener.Close()
+		if _, err := announceOffer(file, token); err != nil {
+			t.Fatal(err)
+		}
+		path, made := filepath.Join(filepath.Dir(file), offerPrefix+name[:16]), time.Now().Add(-age)
+		if err := os.Chtimes(path, made, made); err != nil {
+			t.Fatal(err)
+		}
+		return []string{path, portSocket(file, name)}
+	}
+	old, fresh := offer(3*portOfferLimit), offer(0)
+	if offers := readOffers(file); len(offers) != 1 {
+		t.Fatalf("%d offers, want the fresh one", len(offers))
+	}
+	for _, path := range old {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Errorf("%s is left: %v", filepath.Base(path), err)
+		}
+	}
+	for _, path := range fresh {
+		if _, err := os.Lstat(path); err != nil {
+			t.Error(err)
+		}
+	}
+}
 
 // The server stays away for longer than the hostd before this one waits: the port stays this one's, also when that one is gone.
 func TestTheRecordedPortOutlivesTheWaitForTheServer(t *testing.T) {

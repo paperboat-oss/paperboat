@@ -142,6 +142,11 @@ func offerName(token []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// portSocket is where an offer is answered on Linux and macOS. It is short: a socket's path has at most 104 bytes on macOS.
+func portSocket(addressFile, offer string) string {
+	return filepath.Join(filepath.Dir(addressFile), "p"+offer[:min(8, len(offer))])
+}
+
 // announceOffer lets this user's next hostd find the offer, until the returned end.
 func announceOffer(addressFile string, token []byte) (end func(), err error) {
 	path := filepath.Join(filepath.Dir(addressFile), offerPrefix+offerName(token)[:16])
@@ -171,6 +176,7 @@ func readOffers(addressFile string) [][]byte {
 		path := filepath.Join(folder, entry.Name())
 		if time.Since(info.ModTime()) > 2*portOfferLimit {
 			_ = os.Remove(path)
+			_ = os.Remove(portSocket(addressFile, strings.TrimPrefix(entry.Name(), offerPrefix)))
 			continue
 		}
 		if token, err := os.ReadFile(path); err == nil && len(token) == 32 {

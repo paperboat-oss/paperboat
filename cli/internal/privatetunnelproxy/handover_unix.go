@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"path/filepath"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -18,11 +17,6 @@ import (
 
 // The open socket itself goes from one hostd to the next, so the port is never free: any user of the computer could take it, and
 // would be sent what browsers and other apps send the proxy.
-
-// portSocket is short: a socket's path has at most 104 bytes on macOS.
-func portSocket(addressFile, offer string) string {
-	return filepath.Join(filepath.Dir(addressFile), "p"+offer[:8])
-}
 
 // offerPort gives the listener to the hostd that takes over, and returns once browsers have that one. From the moment it has the
 // listener only it accepts. If it ends before, the next one gets the listener.
