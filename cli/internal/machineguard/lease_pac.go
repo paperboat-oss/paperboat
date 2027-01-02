@@ -120,7 +120,7 @@ func (g *guardServer) loseLeasePAC(conn controlConn) {
 	switch {
 	case g.closing || g.servedPAC(uid) == before: // a guard that stops leaves the setting to the next one
 	case handedOver:
-		g.tellBrowsersUnlessBack(uid)
+		g.tellBrowsers()
 	default:
 		g.tellBrowsers()
 	}
