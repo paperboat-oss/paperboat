@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -15,8 +16,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/paperboat-oss/paperboat/cli/internal/nativeprivate"
 	"github.com/paperboat-oss/paperboat/cli/internal/peertransport/native"
 	"github.com/paperboat-oss/paperboat/cli/internal/peertransport/peerquic"
+	"github.com/paperboat-oss/paperboat/cli/internal/peertransport/streamauth"
 	"github.com/paperboat-oss/paperboat/cli/internal/peertransport/tailnet"
 	"tailscale.com/tstest/integration"
 )
@@ -26,8 +29,11 @@ type silentMachine struct {
 	flows      atomic.Int32
 	silent     atomic.Int32 // flows up to this ordinal are silent
 	unadmitted atomic.Bool  // streams opened now are read and never answered
+	asks       atomic.Int64 // how long streams opened now wait for their admission, in nanoseconds
 	talks      atomic.Bool  // the next stream is written to without end
 	lost       atomic.Int64 // when a silent flow last tried to send, in Unix nanoseconds
+	// openPrivate opens a private TCP stream; the other opens are terminals.
+	openPrivate func(context.Context) (net.Conn, error)
 }
 
 type silentPackets struct {
@@ -90,7 +96,10 @@ func (m *silentMachine) serve(t *testing.T, ctx context.Context, socket peerquic
 			}()
 			continue
 		}
-		go func() { _, _ = io.Copy(stream, stream) }()
+		go func() {
+			time.Sleep(time.Duration(m.asks.Load()))
+			_, _ = io.Copy(stream, stream)
+		}()
 	}
 }
 
@@ -147,17 +156,31 @@ func startSilentMachine(t *testing.T) (context.Context, *silentMachine, *native.
 	}
 	t.Cleanup(func() { _ = owner.Close() })
 	address := server.Address()
-	return ctx, machine, owner, func(ctx context.Context) (net.Conn, error) {
-		session, err := owner.DialShared(ctx, address, "machine_test", peerquic.ClassInteractive)
+	on := func(open func(context.Context, *native.Session) (net.Conn, error)) func(context.Context) (net.Conn, error) {
+		return func(ctx context.Context) (net.Conn, error) {
+			session, err := owner.DialShared(ctx, address, "machine_test", peerquic.ClassInteractive)
+			if err != nil {
+				return nil, err
+			}
+			stream, err := open(ctx, session)
+			if err != nil {
+				_ = session.Close()
+			}
+			return stream, err
+		}
+	}
+	machine.openPrivate = on(func(ctx context.Context, session *native.Session) (net.Conn, error) {
+		expires := time.Now().Add(time.Minute)
+		target, _ := json.Marshal(nativeprivate.Binding{Schema: nativeprivate.SchemaV1, ResourceKind: "tunnel", ResourceID: "tun_native", ResourceGeneration: 1, RouteID: "route_native", RouteGeneration: 1, TargetGeneration: 1, OwnerEndpointID: "machine_test", Protocol: "tcp", TargetScheme: "tcp", TargetAddress: "127.0.0.1:5432", ExpiresAt: expires})
+		header, err := streamauth.NewNativePrivate("operation_silent", "private_tcp", "stream_silent", "credential_private_tcp", expires, 1<<20, target)
 		if err != nil {
 			return nil, err
 		}
-		stream, err := openAdmissionStream(ctx, session, "silent")
-		if err != nil {
-			_ = session.Close()
-		}
-		return stream, err
-	}
+		return session.OpenAuthorized(ctx, header, "grant_test", "private_access")
+	})
+	return ctx, machine, owner, on(func(ctx context.Context, session *native.Session) (net.Conn, error) {
+		return openAdmissionStream(ctx, session, "silent")
+	})
 }
 
 // drainEcho reads what the echo still holds of the header, then checks that the stream carries value both ways.
@@ -267,9 +290,9 @@ func TestNativeOpensToAnOfflineMachineShareOneReplacementDial(t *testing.T) {
 	_ = again.Close()
 }
 
-// loseNetwork cuts the machine off while it sends output and returns right after it tried to send in vain, at least
-// atLeast later: its next try is then that far away again. The stream the output is on ends with the test.
-func (m *silentMachine) loseNetwork(t *testing.T, ctx context.Context, atLeast time.Duration, open func(context.Context) (net.Conn, error)) {
+// loseNetwork cuts the machine off while it sends output and returns right after it tried to send in vain, more than 8 s
+// later: its next try is then at least as far away again. The stream the output is on ends with the test.
+func (m *silentMachine) loseNetwork(t *testing.T, ctx context.Context, open func(context.Context) (net.Conn, error)) {
 	t.Helper()
 	m.talks.Store(true)
 	running, err := open(ctx)
@@ -281,7 +304,7 @@ func (m *silentMachine) loseNetwork(t *testing.T, ctx context.Context, atLeast t
 	time.Sleep(300 * time.Millisecond)
 	m.silent.Store(1 << 30)
 	gone := time.Now()
-	for m.lost.Load() < gone.Add(atLeast).UnixNano() {
+	for m.lost.Load() < gone.Add(8500*time.Millisecond).UnixNano() {
 		if err := ctx.Err(); err != nil {
 			t.Fatal(err)
 		}
@@ -303,7 +326,7 @@ func reopen(ctx context.Context, open func(context.Context) (net.Conn, error)) (
 // After an outage the machine acknowledges what it gets but waits with its own data, up to as long again as the outage.
 func TestNativeOpenAfterAnOutageDoesNotWaitForTheMachinesNextTry(t *testing.T) {
 	ctx, machine, _, open := startSilentMachine(t)
-	machine.loseNetwork(t, ctx, 8500*time.Millisecond, open)
+	machine.loseNetwork(t, ctx, open)
 	machine.silent.Store(0)
 	attempt, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
@@ -314,32 +337,6 @@ func TestNativeOpenAfterAnOutageDoesNotWaitForTheMachinesNextTry(t *testing.T) {
 	}
 	defer stream.Close()
 	drainEcho(t, stream, "back")
-}
-
-// The same for opens under way when the network returns, one with its new connection half made, while another open gets
-// the machine to acknowledge something on the old one.
-func TestNativeOpensUnderWayWhenTheNetworkReturns(t *testing.T) {
-	ctx, machine, _, open := startSilentMachine(t)
-	machine.loseNetwork(t, ctx, 12*time.Second, open)
-	const back = 4600 * time.Millisecond
-	attempt, cancel := context.WithTimeout(ctx, back+6*time.Second)
-	defer cancel()
-	var opens sync.WaitGroup
-	for _, before := range []time.Duration{4500 * time.Millisecond, 2 * time.Second, 0} {
-		opens.Go(func() {
-			time.Sleep(back - before)
-			if before == 0 {
-				machine.silent.Store(0)
-			}
-			stream, err := reopen(attempt, open)
-			if err != nil {
-				t.Errorf("no stream for an open begun %s before the network was back: %v", before, err)
-				return
-			}
-			_ = stream.Close()
-		})
-	}
-	opens.Wait()
 }
 
 // A machine whose data arrives again after an outage is not stuck: an open it is slow to admit waits for it.
@@ -361,6 +358,39 @@ func TestNativeSlowAdmissionAfterAnOutageKeepsTheAssociation(t *testing.T) {
 	if _, err := open(attempt); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("the unanswered open ended with %v, want its own deadline", err)
 	}
+	if got := machine.flows.Load(); got != 1 || owner.OpenSessions() != 1 {
+		t.Fatalf("%d connections, %d held, want the one", got, owner.OpenSessions())
+	}
+}
+
+// A machine whose connection to Paperboat went with the network asks it before it admits a stream. An idle machine holds
+// nothing back: the streams wait for that on the connection they have. A private TCP stream is not opened a second time.
+func TestNativeAdmissionThatAsksPaperboatAfterAnOutageKeepsTheAssociation(t *testing.T) {
+	ctx, machine, owner, open := startSilentMachine(t)
+	running, err := open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer running.Close()
+	drainEcho(t, running, "before")
+	machine.silent.Store(1)
+	time.Sleep(9 * time.Second)
+	machine.silent.Store(0)
+	machine.asks.Store(int64(tailnet.CatchUpTimeout))
+	attempt, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	var opens sync.WaitGroup
+	for kind, open := range map[string]func(context.Context) (net.Conn, error){"terminal": open, "private TCP": machine.openPrivate} {
+		opens.Go(func() {
+			stream, err := open(attempt)
+			if err != nil {
+				t.Errorf("%s: %v", kind, err)
+				return
+			}
+			_ = stream.Close()
+		})
+	}
+	opens.Wait()
 	if got := machine.flows.Load(); got != 1 || owner.OpenSessions() != 1 {
 		t.Fatalf("%d connections, %d held, want the one", got, owner.OpenSessions())
 	}

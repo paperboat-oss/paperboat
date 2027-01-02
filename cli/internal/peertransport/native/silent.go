@@ -6,6 +6,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/paperboat-oss/paperboat/cli/internal/peertransport/tailnet"
 	"github.com/paperboat-oss/paperboat/shared/diagnosticlog"
 	"github.com/paperboat-oss/paperboat/shared/safego"
 )
@@ -16,8 +17,9 @@ const (
 	// however slow its admission is, and sends a keepalive every 3 s.
 	silentAfter = 4 * time.Second
 	// heldBackAfter is how long a stream waits once the machine is heard again after an outage while it holds its data back
-	// (peerquic HeldBack). One that can send answers within a round trip, before a new association, which takes several.
-	heldBackAfter = time.Second
+	// (peerquic HeldBack). It must stay above CatchUpTimeout: a healthy machine may first ask Paperboat for that long, and
+	// a stream ended meanwhile is not always opened again (private TCP).
+	heldBackAfter = tailnet.CatchUpTimeout + 500*time.Millisecond
 	// replacedCheck is how soon a waiting stream notices that another one replaced its silent association.
 	replacedCheck = 250 * time.Millisecond
 	// replaceDialBound is shorter than mesh heldContactWait (3 s): a dial that stays without any answer longer takes the
