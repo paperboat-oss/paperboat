@@ -892,7 +892,8 @@ func New(opts Options) (*App, error) {
 	if ownAccounts {
 		// This server gives out the tokens itself, so it is its own authorization server.
 		opts.Config.MCP.AuthorizationServer = config.NormalizeIssuer(opts.Config.HTTP.PublicBaseURL)
-		agentTokens = &agenttokens.Service{DB: store, Issuer: opts.Config.MCP.AuthorizationServer, ConsoleOrigin: opts.Config.HTTP.BrowserLoginOrigin, Resource: httpapi.MCPResource(opts.Config)}
+		refreshKey := sha256.Sum256([]byte("paperboat.agent.refresh\x00" + secrets.Split(opts.Config.Secrets.EncryptionKey)[0]))
+		agentTokens = &agenttokens.Service{DB: store, Issuer: opts.Config.MCP.AuthorizationServer, ConsoleOrigin: opts.Config.HTTP.BrowserLoginOrigin, Resource: httpapi.MCPResource(opts.Config), Key: refreshKey[:]}
 		authorizer := &mcpauth.Authorizer{DB: store, Audit: auditWriter, Revoker: agentTokens, MaxAge: opts.Config.MCP.MaxAuthorizationAge}
 		mcpVerifier, mcpAuthorizer, mcpAgents = agentTokens, authorizer, authorizer
 	} else if strings.TrimSpace(opts.Config.MCP.AuthorizationServer) != "" {

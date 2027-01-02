@@ -136,6 +136,23 @@ func TestHTTPClientClassifiesRefusedRegistration(t *testing.T) {
 	}
 }
 
+// A node whose place another process with its identity took is refused like any other, and the reason is kept.
+func TestHTTPClientNamesAReplacedNode(t *testing.T) {
+	for code, replaced := range map[string]bool{"node_replaced": true, "node_observation_stale": false} {
+		client := controlClient(t, func(r *http.Request) (*http.Response, error) {
+			return response(http.StatusConflict, `{"code":"`+code+`","message":"control request rejected"}`), nil
+		})
+		trust, err := newTestProcessCarrierServerTrust("edge", "epoch", "edge.example.test", time.Now().UTC(), time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = client.RegisterNode(context.Background(), NodeRegistration{NodeID: "edge", ProcessEpoch: "epoch", CarrierEndpoint: ConnectorEndpoint{Host: "edge.example.test", TCPPort: 7272, QUICPort: 7273}, CarrierServerSPKISHA256: trust.SPKISHA256, CarrierServerCertificateChainPEM: trust.CertificateChainPEM})
+		if !errors.Is(err, ErrNodeRefused) || errors.Is(err, ErrNodeReplaced) != replaced {
+			t.Errorf("%s: register error = %v, replaced = %v", code, err, errors.Is(err, ErrNodeReplaced))
+		}
+	}
+}
+
 // While the server refuses the node's credential, only the heartbeat asks it; one accepted heartbeat, even one that is
 // only told to register again, lets every request through. A 401 on another path (a process not ready yet) holds nothing.
 func TestHTTPClientHoldsRequestsWhileItsCredentialIsRefused(t *testing.T) {

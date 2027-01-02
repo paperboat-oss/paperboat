@@ -137,9 +137,10 @@ func (s *Service) managedMachines(ctx context.Context, now time.Time, own map[st
 	return out, nil
 }
 
-// nodes are the edges and relays for everyone: down after three minutes without a heartbeat.
+// nodes are the edges and relays for everyone: down after three minutes without a heartbeat, doubled while a replaced process
+// asks for the node, which it does at least every 30 seconds.
 func (s *Service) nodes(ctx context.Context, now time.Time) ([]Node, error) {
-	rows, err := s.Store.Pool().Query(ctx, `SELECT DISTINCT n.id,role,r.id,r.display_name,n.last_heartbeat_at
+	rows, err := s.Store.Pool().Query(ctx, `SELECT DISTINCT n.id,role,r.id,r.display_name,n.last_heartbeat_at,n.replaced_asked_at
  FROM paperboat.control_tunnel_nodes n
  JOIN paperboat.managed_node_authority m ON m.node_id=n.id AND m.retired_at IS NULL
  JOIN paperboat.operator_regions r ON r.id=m.region_id AND r.enabled
@@ -152,8 +153,8 @@ func (s *Service) nodes(ctx context.Context, now time.Time) ([]Node, error) {
 	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Node, error) {
 		var n Node
 		var id string
-		var heard *time.Time
-		if err := row.Scan(&id, &n.Role, &n.Region, &n.RegionName, &heard); err != nil {
+		var heard, asked *time.Time
+		if err := row.Scan(&id, &n.Role, &n.Region, &n.RegionName, &heard, &asked); err != nil {
 			return n, err
 		}
 		n.ID, n.Name = n.Role+":"+id, id
@@ -161,6 +162,7 @@ func (s *Service) nodes(ctx context.Context, now time.Time) ([]Node, error) {
 			n.Since = *heard
 		}
 		n.Down = heard == nil || now.Sub(*heard) > SilentMachine
+		n.Doubled = asked != nil && now.Sub(*asked) < 2*time.Minute
 		return n, nil
 	})
 	if err != nil {

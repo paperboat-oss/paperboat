@@ -1198,6 +1198,8 @@ type ControlTunnelNode struct {
 	CapabilityVersion                sql.NullInt32
 	CarriersReportedAt               time.Time
 	PublicIngressFailedAt            sql.NullTime
+	ReplacedEpochs                   []string
+	ReplacedAskedAt                  sql.NullTime
 }
 
 type ControlUsageCounter struct {
@@ -2685,6 +2687,7 @@ type Phone struct {
 	PresenceServer     sql.NullString
 	SeenAt             sql.NullTime
 	TerminalNotices    bool
+	Visit              int64
 }
 
 type PhoneDelivery struct {

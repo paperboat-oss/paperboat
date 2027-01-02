@@ -591,6 +591,35 @@ func TestNodeWorkerBacksOffWhileRegistrationRefused(t *testing.T) {
 	}
 }
 
+type replacedNodeSink struct{ refusingNodeSink }
+
+func (s *replacedNodeSink) RegisterNode(ctx context.Context, registration control.NodeRegistration) error {
+	if err := s.refusingNodeSink.RegisterNode(ctx, registration); err != nil {
+		return &control.RequestFailure{Err: err, Cause: control.ErrNodeReplaced}
+	}
+	return nil
+}
+
+// An edge that was replaced serves again soon after the other one is gone, so it asks every 30 s, not every hour.
+func TestAReplacedEdgeAsksAgainSoon(t *testing.T) {
+	sink := &replacedNodeSink{refusingNodeSink{refuse: true}}
+	manager, _ := node.NewManager(node.New("edge"))
+	pulse := make(chan time.Time)
+	worker := &NodeWorker{Manager: manager, Sink: sink, Registration: testNodeRegistration(t, "edge", "process"), Pulse: pulse, Interval: 5 * time.Second, Now: func() time.Time { return time.Unix(10, 0) }}
+	if err := worker.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range []int64{15, 25, 45, 75, 105, 106} { // waits of 5, 10, 20, 30 and 30 s; the last is too early
+		pulse <- time.Unix(at, 0)
+	}
+	if err := worker.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if registers, _ := sink.counts(); registers != 6 {
+		t.Fatalf("%d registrations, want 6", registers)
+	}
+}
+
 type refusedCredentialSink struct {
 	refusingNodeSink
 	accepted atomic.Bool

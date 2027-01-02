@@ -35,7 +35,7 @@ func (c *Client) waitEvents(ctx context.Context, endpoint string, known map[stri
 	}
 	request, _, supportReference, path, err := c.newRequest(httptransport.LongPoll(ctx), http.MethodPost, endpoint, struct {
 		Topics map[string]int64 `json:"topics"`
-	}{known}, nil)
+	}{known}, phoneVisit(ctx))
 	if err != nil {
 		return nil, err
 	}

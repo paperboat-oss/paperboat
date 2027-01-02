@@ -36133,6 +36133,19 @@
         "x-required-bearer-scopes": [
           "machines:read"
         ],
+        "parameters": [
+          {
+            "name": "X-Paperboat-Phone-Visit",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            },
+            "description": "A phone numbers its visits, each from coming online to its goodbye, in rising order, and names the visit in every wait. The wait is what makes the phone online."
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -41729,6 +41742,17 @@
               "maxLength": 63
             },
             "description": "Explicit workspace: personal or canonical team slug. Validated against current authority; never falls back to Personal."
+          },
+          {
+            "name": "X-Paperboat-Phone-Visit",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            },
+            "description": "The visit a goodbye ends, as the phone's account waits named it. A goodbye of an earlier visit than the phone's latest is late and changes nothing."
           }
         ],
         "requestBody": {
