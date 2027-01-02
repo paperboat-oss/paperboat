@@ -63,8 +63,8 @@ func TestTypingGoesAgainUntilItIsAnswered(t *testing.T) {
 	second.sends("1:a", "2:b")
 	third := linkTyping(t, kept, 1, 1) // lost again before an answer; the first had arrived
 	third.sends("1:a", "2:b")
-	third.takeAnswer(1)
-	third.takeAnswer(2)
+	third.takeAnswer(1, "accepted")
+	third.takeAnswer(2, "accepted")
 	linkTyping(t, kept, 1, 2).sends()
 	if told := slices.Concat(first.told, second.told, third.told); len(told) != 0 || kept.takeLost() != "" {
 		t.Fatalf("typing that arrived is called lost: %q", told)
@@ -130,5 +130,20 @@ func TestTypingOfAViewerIsGivenUp(t *testing.T) {
 	linkTyping(t, kept, 1, 0).sends()
 	if after, _ := kept.open(false); after == before {
 		t.Fatal("the name is the old one")
+	}
+}
+
+func TestTypingThatWasNotTakenIsToldAtOnceAndOnTheNextScreen(t *testing.T) {
+	kept := &typing{}
+	link := linkTyping(t, kept, 1, 0)
+	link.say("a")
+	link.sends("1:a")
+	link.takeAnswer(1, "rejected")
+	if !slices.Equal(link.told, []string{typingRefused}) {
+		t.Fatalf("told %q", link.told)
+	}
+	linkTyping(t, kept, 1, 0).sends()
+	if first, second := kept.takeLost(), kept.takeLost(); first != typingRefused || second != "" {
+		t.Fatalf("told %q, then %q", first, second)
 	}
 }

@@ -147,3 +147,22 @@ func TestTypingOfALostConnectionArrivesOnce(t *testing.T) {
 		t.Logf("screen: %q", screen)
 	}
 }
+
+// Typing the machine refuses is no typing that arrived: its person is told, and it never goes again.
+func TestRefusedTypingIsSaid(t *testing.T) {
+	p := newTypist(t)
+	p.scope = "terminal:view" // the machine knows already that they only watch
+	p.again()
+	p.say("refused")
+	p.shows("What you typed last was not taken.")
+	p.role = "viewer"
+	p.again()
+	p.shows("What you typed last was not taken.")
+	p.role, p.scope = "interactive", "terminal:control"
+	p.again()
+	p.say("after")
+	p.shows("said-after")
+	if all := p.seen.all.String(); strings.Contains(all, "said-refused") {
+		t.Fatalf("refused typing went again: %q", all)
+	}
+}

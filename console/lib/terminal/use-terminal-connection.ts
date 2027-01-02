@@ -933,7 +933,11 @@ export function useTerminalConnection({
       if (event.type === "probe") probeRef.current?.answered(event.request_id)
       if (event.type === "output") probeRef.current?.answered()
       if (event.type === "typing") {
-        setNotice("What you typed while disconnected may not have arrived.")
+        setNotice(
+          event.lost === "refused"
+            ? "What you typed last was not taken."
+            : "What you typed while disconnected may not have arrived.",
+        )
         return
       }
       if (event.type === "identity-verified") {

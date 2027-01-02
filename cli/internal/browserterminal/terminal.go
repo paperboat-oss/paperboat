@@ -559,18 +559,19 @@ func (connection *client) readTerminalStream(stream io.Reader) error {
 		}
 		if frame.Type == "event" {
 			var event struct {
-				Event string `json:"event"`
-				State string `json:"state"`
-				Final uint64 `json:"final_sequence"`
-				Input uint64 `json:"sequence"` // of a terminal_input_result
-				Exit  *struct {
+				Event  string `json:"event"`
+				State  string `json:"state"`
+				Final  uint64 `json:"final_sequence"`
+				Input  uint64 `json:"sequence"` // of a terminal_input_result, with Status
+				Status string `json:"status"`
+				Exit   *struct {
 					Code   int    `json:"code"`
 					Signal string `json:"signal"`
 				} `json:"exit"`
 			}
 			_ = json.Unmarshal(frame.Payload, &event)
 			if event.Event == "terminal_input_result" {
-				connection.takeAnswer(event.Input)
+				connection.takeAnswer(event.Input, event.Status)
 			}
 			if event.Event == wire.EventStreamEnd && connection.config.Mode == connectionModeRecording && connection.page.replayContinues() {
 				continue

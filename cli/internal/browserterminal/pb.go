@@ -42,6 +42,7 @@ const (
 
 // What a person is told about typing that did not reach the program.
 const (
+	inputRefused   = "What you typed last was not taken."
 	inputUncertain = "What you typed while disconnected may not have arrived."
 )
 
@@ -191,8 +192,12 @@ func (t *Terminal) event(kind string, values map[string]any) {
 		t.next = next
 		t.changed.Broadcast()
 	case "typing":
+		notice := inputRefused
+		if values["lost"] == typingUnconfirmed {
+			notice = inputUncertain
+		}
 		t.mu.Lock()
-		t.output = append(t.output, "\r\n["+inputUncertain+"]\r\n"...)
+		t.output = append(t.output, "\r\n["+notice+"]\r\n"...)
 		t.changed.Broadcast()
 		t.mu.Unlock()
 	case "state":

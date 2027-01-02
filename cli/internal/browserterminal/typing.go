@@ -17,6 +17,7 @@ const (
 
 // What a person is told about their typing (the "typing" event's "lost").
 const (
+	typingRefused     = "refused"     // the machine did not take it
 	typingUnconfirmed = "unconfirmed" // it may not have arrived, and is not sent again
 )
 
@@ -114,6 +115,25 @@ func (t *typing) add(done <-chan struct{}, data []byte) (int, error) {
 	return len(data), nil
 }
 
+// answered settles one record of queue and returns what its person is told now.
+func (t *typing) answered(queue *inputqueue.Queue, sequence uint64, status string) (lost string) {
+	queue.Complete(sequence)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if queue != t.queue {
+		return "" // of a connection whose typing was given up
+	}
+	switch status {
+	case "accepted":
+	case "uncertain":
+		lost = typingUnconfirmed
+	default:
+		lost = typingRefused
+	}
+	t.lost = lost
+	return lost
+}
+
 // takeLost returns what the person is told once on the screen just drawn.
 func (t *typing) takeLost() (lost string) {
 	t.mu.Lock()
@@ -141,12 +161,14 @@ func (connection *client) SendPending() (uint64, error) {
 }
 
 // takeAnswer is the machine's answer to one record.
-func (connection *client) takeAnswer(sequence uint64) {
+func (connection *client) takeAnswer(sequence uint64, status string) {
 	if connection.queue == nil || sequence == 0 {
 		return
 	}
 	connection.answeredInput.Store(sequence)
-	connection.queue.Complete(sequence)
+	if lost := connection.typing.answered(connection.queue, sequence, status); lost != "" {
+		connection.emit("typing", map[string]any{"lost": lost})
+	}
 	_, _ = connection.SendPending()
 }
 
