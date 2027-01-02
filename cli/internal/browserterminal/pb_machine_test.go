@@ -121,13 +121,17 @@ func TestPBJoinsASharedTerminalMachine(t *testing.T) {
 	if _, err := typist.Wait(); !errors.Is(err, tunnel.ErrTransportLost) {
 		t.Fatalf("a closed connection ended with %v", err)
 	}
-	if _, err := typist.Write([]byte("late")); !errors.Is(err, tunnel.ErrInputNotSent) {
-		t.Fatalf("typing into a closed connection: %v", err)
-	}
+	write(typist, "late") // waits for the next connection
 	typist, typed = dial(typing)
 	typed.wait(t, ctx, "got:size")
 	if !strings.HasPrefix(typed.all.String(), "\x1bc") {
 		t.Fatalf("the screen is not drawn anew: %q", typed.all.String())
+	}
+	typed.wait(t, ctx, "got:late")
+	write(typist, "next")
+	typed.wait(t, ctx, "got:next")
+	if all := typed.all.String(); strings.Count(all, "got:late") != 1 {
+		t.Fatalf("what was typed between two connections did not arrive once: %q", all)
 	}
 
 	// Not the machine it should be: nothing is sent, and dialing again is of no use.
