@@ -35,11 +35,11 @@ class AgreementCheckTest(unittest.TestCase):
         rules = json.loads((ROOT / ".github/rulesets/main.json").read_text())["rules"]
         required = next(r for r in rules if r["type"] == "required_status_checks")["parameters"]["required_status_checks"]
         self.assertIn("CLA", [check["context"] for check in required])
-        # The target branch's workflow runs, so a pull request cannot edit its own check; a job condition that names
-        # another event would skip the job, which counts as passed.
-        self.assertIn("\n  pull_request_target:\n", WORKFLOW)
-        self.assertNotIn("\n  pull_request:\n", WORKFLOW)
-        self.assertIn("github.event_name == 'pull_request_target'", WORKFLOW)
+        # GitHub refuses pull_request_target in public repositories. A job condition that names another event would skip the
+        # job, which counts as passed.
+        self.assertIn("\n  pull_request:\n", WORKFLOW)
+        self.assertNotIn("pull_request_target", WORKFLOW)
+        self.assertIn("github.event_name == 'pull_request'", WORKFLOW)
         self.assertIn("\npermissions: {}\n", WORKFLOW)
         self.assertNotIn("uses:", WORKFLOW)
         self.assertNotIn("secrets.", WORKFLOW)

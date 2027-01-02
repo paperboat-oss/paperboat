@@ -489,7 +489,7 @@ jobs:
       - name: Installer and pb agree on this machine's host name
         shell: powershell
         run: |
-          & python ..\tools\testwrapper.py go test ./tools -run TestInstallPowerShellConfirmsTheResetWithTheHostNamePbReads -count=1 -v
+          & python ..\tools\ci\testwrapper.py go test ./tools -run TestInstallPowerShellConfirmsTheResetWithTheHostNamePbReads -count=1 -v
           if ($LASTEXITCODE -ne 0) { throw 'The Windows installer would confirm the reset with a host name pb rejects.' }
       - name: Candidate saves the published release from its built-in release repository
         shell: powershell
@@ -564,7 +564,7 @@ jobs:
       - name: Installer and pb agree on this machine's host name
         shell: powershell
         run: |
-          & python ..\tools\testwrapper.py go test ./tools -run TestInstallPowerShellConfirmsTheResetWithTheHostNamePbReads -count=1 -v
+          & python ..\tools\ci\testwrapper.py go test ./tools -run TestInstallPowerShellConfirmsTheResetWithTheHostNamePbReads -count=1 -v
           if ($LASTEXITCODE -ne 0) { throw 'The Windows installer would confirm the reset with a host name pb rejects.' }
       - name: Candidate saves the published release from its built-in release repository
         shell: powershell
