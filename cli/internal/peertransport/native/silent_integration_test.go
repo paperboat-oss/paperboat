@@ -396,3 +396,42 @@ func TestNativeAdmissionThatAsksPaperboatAfterAnOutageKeepsTheAssociation(t *tes
 		t.Fatalf("%d connections, %d held, want the one", got, owner.OpenSessions())
 	}
 }
+
+// Only a terminal is opened again when it leaves the connection early. A private TCP stream waits as long as the machine
+// needs to ask Paperboat for its access, also one whose first packet the outage took, and also when a terminal leaves.
+func TestNativePrivateTCPAfterAnOutageWaitsForASlowAdmission(t *testing.T) {
+	ctx, machine, _, open := startSilentMachine(t)
+	running, err := open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer running.Close()
+	drainEcho(t, running, "before")
+	time.Sleep(200 * time.Millisecond) // idle, as above
+	machine.silent.Store(1)
+	machine.asks.Store(int64(4 * time.Second))
+	attempt, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	var opens sync.WaitGroup
+	start := func(kind string, open func() (net.Conn, error)) {
+		opens.Go(func() {
+			stream, err := open()
+			if err != nil {
+				t.Errorf("%s: %v", kind, err)
+				return
+			}
+			_ = stream.Close()
+		})
+	}
+	private := func() (net.Conn, error) { return machine.openPrivate(attempt) }
+	time.Sleep(8500 * time.Millisecond)
+	start("private TCP during the outage", private)
+	time.Sleep(500 * time.Millisecond)
+	machine.silent.Store(0)
+	start("private TCP after the outage", private)
+	start("terminal", func() (net.Conn, error) { return reopen(attempt, open) })
+	opens.Wait()
+	if got := machine.flows.Load(); got != 2 {
+		t.Fatalf("%d connections, want the first one and the terminal's new one", got)
+	}
+}

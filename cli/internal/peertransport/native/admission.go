@@ -98,7 +98,7 @@ func (s *Session) openAdmitted(
 	}
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	connection, err := s.admit(ctx, nil, encoded, resource, capability, nil)
+	connection, err := s.admit(ctx, nil, encoded, header.Consumer, resource, capability, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +108,7 @@ func (s *Session) openAdmitted(
 // admit waits for the host's admission of connection (nil: open one), retrying a temporary refusal on a new stream
 // until ctx ends. replay rewrites what the caller had already sent on the refused stream, which the host never read.
 func (s *Session) admit(
-	ctx context.Context, connection net.Conn, encoded []byte, resource, capability string, replay func(net.Conn) error,
+	ctx context.Context, connection net.Conn, encoded []byte, consumer, resource, capability string, replay func(net.Conn) error,
 ) (net.Conn, error) {
 	refusals := 0
 	wait, open := reattach.Wait, s.openHeader
@@ -135,7 +135,7 @@ func (s *Session) admit(
 			}
 		}
 		end := diagnostics.ReconnectStep(ctx, "admission_ack")
-		ackCtx, ended := s.untilSilent(ctx, connection)
+		ackCtx, ended := s.untilSilent(ctx, connection, consumer)
 		err := readAdmissionAck(ackCtx, connection)
 		if err != nil && ackCtx.Err() != nil && ctx.Err() == nil {
 			err = context.Cause(ackCtx)
@@ -218,7 +218,7 @@ func (s *Session) openEarly(
 	early := &earlyConn{conn: connection}
 	early.ctx, early.cancel = context.WithDeadline(context.Background(), deadline)
 	early.admit = func(conn net.Conn, replay func(net.Conn) error) (net.Conn, error) {
-		return s.admit(early.ctx, conn, encoded, resource, capability, replay)
+		return s.admit(early.ctx, conn, encoded, header.Consumer, resource, capability, replay)
 	}
 	return s.bindScope(newLimitedConn(early, header.MaximumBytes), resource, capability, "dial", time.Unix(header.DeadlineUnix, 0))
 }
