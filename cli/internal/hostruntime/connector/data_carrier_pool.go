@@ -478,6 +478,7 @@ func (p *DataCarrierPool) monitorCarrier(carrier *DataCarrier, interval, timeout
 		if p.ctx.Err() != nil {
 			return
 		}
+		p.setSilent(carrier, err != nil)
 		if err == nil {
 			misses = 0
 			lastResponse = clock.Now()
@@ -492,6 +493,28 @@ func (p *DataCarrierPool) monitorCarrier(carrier *DataCarrier, interval, timeout
 			return
 		}
 	}
+}
+
+func (p *DataCarrierPool) setSilent(carrier *DataCarrier, silent bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, pooled := range p.carriers {
+		if pooled.carrier == carrier {
+			pooled.silent = silent
+		}
+	}
+}
+
+// answeringLocked is the carriers that can take a new stream now and answered their last ping; all of them if that leaves none.
+func (p *DataCarrierPool) answeringLocked() []*pooledDataCarrier {
+	answering := slices.DeleteFunc(slices.Clone(p.carriers), func(pooled *pooledDataCarrier) bool {
+		c := pooled.carrier
+		return pooled.silent || pooled.draining || c.State() == DataCarrierClosed || len(c.permits) == cap(c.permits)
+	})
+	if len(answering) == 0 {
+		return slices.Clone(p.carriers)
+	}
+	return answering
 }
 
 func (p *DataCarrierPool) retrySlot(slot int) {
@@ -697,7 +720,7 @@ func (p *DataCarrierPool) openStream(ctx context.Context, control bool, open *St
 	for {
 		p.removeClosed()
 		p.mu.RLock()
-		carriers := append([]*pooledDataCarrier(nil), p.carriers...)
+		carriers := p.answeringLocked()
 		p.mu.RUnlock()
 		if len(carriers) == 0 {
 			return nil, ErrDataCarrierUnavailable

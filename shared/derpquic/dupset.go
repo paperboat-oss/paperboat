@@ -56,6 +56,7 @@ func (s *Server) registerLocked(route key.NodePublic, p *peerConn) (dropped *pee
 		return nil
 	}
 	p.usedAt = time.Now()
+	p.since = p.usedAt
 	if p.process != NewestProcess || s.processLocked(route, p.process) == nil { // a process that is back is here now, whatever it left behind
 		s.mesh.announce(meshPresent, route, p.process)
 	}

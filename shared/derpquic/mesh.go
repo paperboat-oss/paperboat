@@ -109,7 +109,7 @@ type Mesh struct {
 type meshHolder struct {
 	link    *meshLink
 	process Process
-	at      time.Time // when it connected there; zero if that was before the link
+	at      time.Time // when it connected there; zero if its relay did not say
 }
 
 type meshDialer struct {
@@ -429,15 +429,16 @@ func (m *Mesh) register(l *meshLink) bool {
 	if p, ok := m.peerSet.Load().Lookup(l.peer.NodeID); !ok || !samePeer(p, l.peer) || !l.expires.IsZero() && !time.Now().Before(l.expires) {
 		return false
 	}
-	keys := make([]string, 0, min(len(s.peers), meshKeysPerFrame))
+	now := time.Now()
+	keys, ages := make([]string, 0, min(len(s.peers), meshKeysPerFrame)), make([]int64, 0, min(len(s.peers), meshKeysPerFrame))
 	for _, p := range s.registeredConnsLocked() {
-		keys = append(keys, presenceName(routeKey(p.key, p.namespace), p.process))
+		keys, ages = append(keys, presenceName(routeKey(p.key, p.namespace), p.process)), append(ages, min(now.Sub(p.since).Milliseconds(), meshMaxAge))
 		if len(keys) == meshKeysPerFrame {
-			l.ctrl <- meshFrame{Kind: meshSnapshot, Keys: keys, More: true}
-			keys = make([]string, 0, meshKeysPerFrame)
+			l.ctrl <- meshFrame{Kind: meshSnapshot, Keys: keys, Ages: ages, More: true}
+			keys, ages = make([]string, 0, meshKeysPerFrame), make([]int64, 0, meshKeysPerFrame)
 		}
 	}
-	l.ctrl <- meshFrame{Kind: meshSnapshot, Keys: keys}
+	l.ctrl <- meshFrame{Kind: meshSnapshot, Keys: keys, Ages: ages}
 	if old := m.links[l.peer.NodeID]; old != nil {
 		old.close() // a reconnect that beat the old link's timeout replaces it
 	}
@@ -478,12 +479,11 @@ func (m *Mesh) addHolderLocked(k key.NodePublic, process Process, l *meshLink, a
 	if !held && len(m.holders) >= m.holderLimit || own >= maxRouteConnections+1 { // a relay registers one more before it drops one
 		return false
 	}
-	if at.IsZero() {
-		holders = slices.Insert(holders, 0, meshHolder{l, process, at})
-	} else {
-		holders = append(holders, meshHolder{l, process, at})
+	later := slices.IndexFunc(holders, func(h meshHolder) bool { return at.IsZero() || h.at.After(at) })
+	if later < 0 {
+		later = len(holders)
 	}
-	m.holders[k] = holders
+	m.holders[k] = slices.Insert(holders, later, meshHolder{l, process, at})
 	return true
 }
 
@@ -573,12 +573,15 @@ func (m *Mesh) handle(l *meshLink, f meshFrame) error {
 		if err != nil {
 			return err
 		}
-		var at time.Time
-		if f.Kind == meshPresent {
-			at = time.Now()
-		}
+		now := time.Now()
 		m.mu.Lock()
-		for _, n := range names {
+		for i, n := range names {
+			var at time.Time
+			if f.Kind == meshPresent {
+				at = now
+			} else if len(f.Ages) > 0 { // the process may have come there while the relays were not linked; an age needs no common clock
+				at = now.Add(-time.Duration(f.Ages[i]) * time.Millisecond)
+			}
 			if !m.addHolderLocked(n.route, n.process, l, at) {
 				m.drop(dropHolderFull)
 			}
@@ -825,7 +828,7 @@ func (m *Mesh) holds(k key.NodePublic, process Process) bool {
 	})
 }
 
-// heldSince is when this process of the route key last connected to a relay of the mesh; zero if to none, or before the link to it.
+// heldSince is when this process of the route key last connected to a relay of the mesh; zero if to none.
 func (m *Mesh) heldSince(k key.NodePublic, process Process) (at time.Time) {
 	if m == nil {
 		return at
