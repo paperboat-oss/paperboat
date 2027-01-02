@@ -23,6 +23,7 @@ import (
 	"github.com/paperboat-oss/paperboat/shared/addrlimit"
 	"github.com/paperboat-oss/paperboat/shared/connectorprotocol"
 	"github.com/paperboat-oss/paperboat/shared/edgeports"
+	"github.com/paperboat-oss/paperboat/shared/httptransport"
 	"github.com/paperboat-oss/paperboat/shared/nodemesh"
 	"github.com/paperboat-oss/paperboat/shared/safego"
 
@@ -680,7 +681,7 @@ func (p *PublicTCPListeners) WrapTLSListener(listener net.Listener, httpsHostnam
 	if p.sharedTLS != nil {
 		return nil, errors.New("shared TLS listener already configured")
 	}
-	if listener == nil || httpsHostname == nil || p.cfg.InfrastructureHostname != "" && !validSNIHostname(p.cfg.InfrastructureHostname) && net.ParseIP(p.cfg.InfrastructureHostname) == nil {
+	if listener == nil || httpsHostname == nil || p.cfg.InfrastructureHostname != "" && !httptransport.ValidHostname(p.cfg.InfrastructureHostname) && net.ParseIP(p.cfg.InfrastructureHostname) == nil {
 		return nil, errors.New("shared TLS listener configuration is invalid")
 	}
 	shared := prepareSharedTLSListener(listener, p.cfg.Authority, p.cfg.Routes, httpsHostname, p.cfg.InfrastructureHostname, admittedHTTPSHostname, func(_ context.Context, phase string, cause error) {
