@@ -25,6 +25,7 @@ func (s ProfileStore) SavePeerMachineSigningPublic(issuer, accountID string, pub
 	if err := lock.Lock(); err != nil {
 		return err
 	}
+	s = s.under(lock)
 	defer func() { resultErr = errors.Join(resultErr, lock.Unlock()) }()
 	return storePeerKey(s.Secrets, peerIdentitySecretRef(issuer, accountID, "machine-signing-public"), "machine_signing_public", public)
 }
@@ -92,6 +93,7 @@ func (s ProfileStore) ReplacePeerCertificate(issuer, endpointID string, previous
 	if err := lock.Lock(); err != nil {
 		return err
 	}
+	s = s.under(lock)
 	defer func() { resultErr = errors.Join(resultErr, lock.Unlock()) }()
 	ref := peerIdentitySecretRef(issuer, endpointID, "endpoint-certificate")
 	current, found, err := loadPeerCertificate(s.Secrets, ref)
@@ -127,6 +129,7 @@ func (s ProfileStore) DeletePeerCertificate(issuer, endpointID string) (resultEr
 	if err := lock.Lock(); err != nil {
 		return err
 	}
+	s = s.under(lock)
 	return errors.Join(safePeerSecretDelete(s.Secrets, peerIdentitySecretRef(issuer, endpointID, "endpoint-certificate")), lock.Unlock())
 }
 
@@ -142,6 +145,7 @@ func (s ProfileStore) peerCertificate(issuer, endpointID string, proposed []byte
 	if err := lock.Lock(); err != nil {
 		return PeerCertificateState{}, fmt.Errorf("lock peer certificate: %w", err)
 	}
+	s = s.under(lock)
 	defer func() {
 		resultErr = errors.Join(resultErr, lock.Unlock())
 		if resultErr != nil {
@@ -243,6 +247,7 @@ func (s ProfileStore) FreshPeerIdentityKeys(issuer, accountID, endpointID string
 	if err := lock.Lock(); err != nil {
 		return PeerIdentityKeys{}, fmt.Errorf("lock peer identity: %w", err)
 	}
+	s = s.under(lock)
 	defer func() {
 		resultErr = errors.Join(resultErr, lock.Unlock())
 		if resultErr != nil {
@@ -319,6 +324,7 @@ func (s ProfileStore) PeerEndpointKeys(issuer, accountID, endpointID string) (id
 	if err := lock.Lock(); err != nil {
 		return PeerIdentityKeys{}, fmt.Errorf("lock peer identity: %w", err)
 	}
+	s = s.under(lock)
 	defer func() {
 		resultErr = errors.Join(resultErr, lock.Unlock())
 		if resultErr != nil {
@@ -370,16 +376,17 @@ func (s ProfileStore) DeletePeerEndpointIdentity(issuer, endpointID string) (res
 	if err := lock.Lock(); err != nil {
 		return err
 	}
+	held := s.under(lock)
 	resultErr = errors.Join(
-		safePeerSecretDelete(s.Secrets, peerIdentitySecretRef(issuer, endpointID, "endpoint-quic")),
-		safePeerSecretDelete(s.Secrets, peerIdentitySecretRef(issuer, endpointID, "endpoint-signing")),
+		safePeerSecretDelete(held.Secrets, peerIdentitySecretRef(issuer, endpointID, "endpoint-quic")),
+		safePeerSecretDelete(held.Secrets, peerIdentitySecretRef(issuer, endpointID, "endpoint-signing")),
 		lock.Unlock(),
 	)
 	certificateLock := newSharedLock(s.profilePath(issuer) + ".peer-certificate.lock")
 	if err := certificateLock.Lock(); err != nil {
 		return errors.Join(resultErr, err)
 	}
-	return errors.Join(resultErr, safePeerSecretDelete(s.Secrets, peerIdentitySecretRef(issuer, endpointID, "endpoint-certificate")), certificateLock.Unlock())
+	return errors.Join(resultErr, safePeerSecretDelete(s.under(certificateLock).Secrets, peerIdentitySecretRef(issuer, endpointID, "endpoint-certificate")), certificateLock.Unlock())
 }
 
 func loadPeerKey(store SecretStore, ref, kind string) ([]byte, bool, error) {

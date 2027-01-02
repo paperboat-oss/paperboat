@@ -31,6 +31,7 @@ func (s ProfileStore) Repair(expectedSessionID string, p Profile, cred Credentia
 	if err := lock.Lock(); err != nil {
 		return err
 	}
+	s = s.under(lock)
 	defer func() { resultErr = errors.Join(resultErr, lock.Unlock()) }()
 	if err := s.recoverTransactionsLocked(issuer); err != nil {
 		return err

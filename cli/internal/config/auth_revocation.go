@@ -55,6 +55,7 @@ func (s ProfileStore) QueueRevocation(issuer, cliClientSessionID, refreshToken s
 	if err := profileLock.Lock(); err != nil {
 		return err
 	}
+	s = s.under(profileLock)
 	defer func() { resultErr = errors.Join(resultErr, profileLock.Unlock()) }()
 	return s.queueRevocationLocked(issuer, cliClientSessionID, refreshToken, accountID...)
 }
@@ -81,6 +82,7 @@ func (s ProfileStore) queueRevocationLocked(issuer, cliClientSessionID, refreshT
 	if err := lock.Lock(); err != nil {
 		return err
 	}
+	s = s.under(lock)
 	defer func() { resultErr = errors.Join(resultErr, lock.Unlock()) }()
 	ref := pendingRefreshRef(issuer, cliClientSessionID)
 	if err := s.Secrets.Set(ref, refreshToken); err != nil {
@@ -91,7 +93,7 @@ func (s ProfileStore) queueRevocationLocked(issuer, cliClientSessionID, refreshT
 	if err != nil {
 		return err
 	}
-	if err := atomicWrite(path, append(b, '\n'), 0o600); err != nil {
+	if err := s.writeFile(path, append(b, '\n')); err != nil {
 		_ = s.Secrets.Delete(ref)
 		return err
 	}
@@ -181,6 +183,7 @@ func (s ProfileStore) CompleteRevocation(record PendingRevocation) (resultErr er
 	if err := profileLock.Lock(); err != nil {
 		return err
 	}
+	s = s.under(profileLock)
 	defer func() { resultErr = errors.Join(resultErr, profileLock.Unlock()) }()
 	path := s.existingPendingRevocationPath(record.Issuer, record.CLIClientSessionID)
 	if err := ensureProfileDirectory(filepath.Dir(path)); err != nil {
@@ -190,6 +193,7 @@ func (s ProfileStore) CompleteRevocation(record PendingRevocation) (resultErr er
 	if err := lock.Lock(); err != nil {
 		return err
 	}
+	s = s.under(lock)
 	defer func() { resultErr = errors.Join(resultErr, lock.Unlock()) }()
 	active, activeErr := s.loadNormalized(issuer)
 	if err := s.Secrets.Delete(record.RefreshSecretRef); err != nil {
@@ -203,7 +207,7 @@ func (s ProfileStore) CompleteRevocation(record PendingRevocation) (resultErr er
 	if record.AccountID != "" && activeErr != nil && !errors.Is(activeErr, ErrNoCredentials) {
 		return activeErr
 	}
-	err = os.Remove(path)
+	err = s.removeFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
@@ -226,6 +230,7 @@ func (s ProfileStore) DiscardRevocation(issuer, cliClientSessionID string) (resu
 	if err := lock.Lock(); err != nil {
 		return err
 	}
+	s = s.under(lock)
 	defer func() { resultErr = errors.Join(resultErr, lock.Unlock()) }()
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -243,13 +248,13 @@ func (s ProfileStore) DiscardRevocation(issuer, cliClientSessionID string) (resu
 	if err != nil {
 		return err
 	}
-	if err := atomicWrite(path, append(b, '\n'), 0o600); err != nil {
+	if err := s.writeFile(path, append(b, '\n')); err != nil {
 		return err
 	}
 	if err := s.Secrets.Delete(record.RefreshSecretRef); err != nil {
 		return err
 	}
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+	if err := s.removeFile(path); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	return nil
@@ -293,6 +298,7 @@ func (s ProfileStore) DiscardPendingRevocations(issuer string) (resultErr error)
 					errs = append(errs, unlockErr)
 				}
 			}()
+			s := s.under(lock)
 			var record PendingRevocation
 			if data, readErr := os.ReadFile(path); readErr == nil {
 				_ = json.Unmarshal(data, &record)
@@ -300,7 +306,7 @@ func (s ProfileStore) DiscardPendingRevocations(issuer string) (resultErr error)
 			if strings.HasPrefix(record.RefreshSecretRef, "revocation-") {
 				errs = append(errs, s.Secrets.Delete(record.RefreshSecretRef))
 			}
-			if removeErr := os.Remove(path); removeErr != nil && !os.IsNotExist(removeErr) {
+			if removeErr := s.removeFile(path); removeErr != nil && !os.IsNotExist(removeErr) {
 				errs = append(errs, removeErr)
 			}
 		}()
@@ -317,6 +323,7 @@ func (s ProfileStore) MarkRevocationSucceeded(record PendingRevocation) (result 
 	if err := lock.Lock(); err != nil {
 		return PendingRevocation{}, err
 	}
+	s = s.under(lock)
 	defer func() {
 		resultErr = errors.Join(resultErr, lock.Unlock())
 		if resultErr != nil {
@@ -328,7 +335,7 @@ func (s ProfileStore) MarkRevocationSucceeded(record PendingRevocation) (result 
 	if err != nil {
 		return PendingRevocation{}, err
 	}
-	if err := atomicWrite(path, append(b, '\n'), 0o600); err != nil {
+	if err := s.writeFile(path, append(b, '\n')); err != nil {
 		return PendingRevocation{}, err
 	}
 	return record, nil
@@ -349,6 +356,7 @@ func (s ProfileStore) QueueActiveRevocation(issuer string) (resultErr error) {
 	if err := lock.Lock(); err != nil {
 		return err
 	}
+	s = s.under(lock)
 	defer func() { resultErr = errors.Join(resultErr, lock.Unlock()) }()
 	p, err := s.loadNormalized(issuer)
 	if err != nil {
@@ -374,7 +382,7 @@ func (s ProfileStore) QueueActiveRevocation(issuer string) (resultErr error) {
 	if err := errors.Join(deleteErrs...); err != nil {
 		return err
 	}
-	if err := os.Remove(profilePath); err != nil && !os.IsNotExist(err) {
+	if err := s.removeFile(profilePath); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	return nil

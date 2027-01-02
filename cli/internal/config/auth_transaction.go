@@ -84,14 +84,14 @@ func (s ProfileStore) writeAuthTransaction(tx AuthTransaction) error {
 	if err := ensureProfileDirectory(filepath.Dir(path)); err != nil {
 		return safeConfigCause("auth transaction storage could not be prepared", err)
 	}
-	if err := atomicWrite(path, append(b, '\n'), 0o600); err != nil {
+	if err := s.writeFile(path, append(b, '\n')); err != nil {
 		return safeConfigCause("auth transaction state could not be stored", err)
 	}
 	return nil
 }
 
 func (s ProfileStore) removeAuthTransaction(issuer string) error {
-	err := os.Remove(s.authTransactionPath(issuer))
+	err := s.removeFile(s.authTransactionPath(issuer))
 	if credentialAbsenceOnly(err) {
 		return nil
 	}
@@ -293,6 +293,7 @@ func (s ProfileStore) Recover(issuer string) (resultErr error) {
 	if err := lock.Lock(); err != nil {
 		return err
 	}
+	s = s.under(lock)
 	defer func() { resultErr = errors.Join(resultErr, lock.Unlock()) }()
 	return s.recoverTransactionsLocked(issuer)
 }

@@ -37,6 +37,7 @@ func (s ProfileStore) networkFingerprintSecret(root string, lock credentialLock)
 	if err := lock.Lock(); err != nil {
 		return nil, fmt.Errorf("lock network fingerprint secret: %w", err)
 	}
+	s = s.under(lock)
 	defer func() {
 		resultErr = errors.Join(resultErr, lock.Unlock())
 		if resultErr != nil {
