@@ -122,6 +122,49 @@ func followsTheExitNode(t *testing.T, newSite func(testing.TB, string) *browsert
 			}
 		}
 	}
+
+	// pb update: the guard starts again and the user's daemon goes on. Then that one hands over to the next, which has the same proxy.
+	goesOn := func(when string) {
+		t.Helper()
+		directly := site.Started(browsertest.Tick, browsertest.Direct)
+		for range 4 {
+			if _, err := site.WaitNext(browsertest.Tick, browsertest.Exit, site.Started(browsertest.Tick, browsertest.Exit), 2*time.Second); err != nil {
+				t.Fatalf("%s: the open page does not go on: %v", when, err)
+			}
+			time.Sleep(time.Second)
+		}
+		if late := site.Started(browsertest.Tick, browsertest.Direct) - directly; late != 0 {
+			t.Fatalf("%s: %d requests went directly", when, late)
+		}
+	}
+	stop()
+	g = &guardServer{cfg: Config{StateDir: state}, connections: map[controlConn]string{}}
+	stop = g.startLeasePAC(t.Context())
+	if newTab == nil { // Safari's connections run through the guard's own proxy, which refuses until the daemon is back
+		goesOn("the guard started again")
+	}
+	next := func() {
+		t.Helper()
+		conn = &pacConn{}
+		g.mu.Lock()
+		g.connections[conn] = strconv.Itoa(uid)
+		g.mu.Unlock()
+		register(on)
+	}
+	next()
+	if _, err := site.WaitNext(browsertest.Tick, browsertest.Exit, site.Started(browsertest.Tick, browsertest.Exit), 15*time.Second); err != nil {
+		t.Fatalf("the daemon is back: %v", err)
+	}
+	goesOn("the daemon is back")
+	g.mu.Lock()
+	g.handOverLeasePAC(conn)
+	g.loseLeasePAC(conn)
+	g.mu.Unlock()
+	if newTab == nil {
+		goesOn("the daemon handed over")
+	}
+	next()
+	goesOn("the next daemon is there")
 }
 
 // exitPAC is hostd's PAC with an exit node that takes every host.

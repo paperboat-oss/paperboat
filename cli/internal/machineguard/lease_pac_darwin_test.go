@@ -174,7 +174,7 @@ func startPAC(t *testing.T, state string, setting *macSetting, serve func() (*ht
 		t.Fatal(err)
 	}
 	g := &guardServer{cfg: Config{StateDir: state}, connections: map[controlConn]string{}}
-	stop := sync.OnceFunc(g.followLeasePAC(t.Context(), &autoProxy{serve: serve, manager: manager}))
+	stop := sync.OnceFunc(g.followLeasePAC(t.Context(), &autoProxy{serve: serve, manager: manager}, true))
 	t.Cleanup(stop)
 	return g, stop
 }
@@ -232,5 +232,42 @@ func TestATakenPACPortTakesTheSettingBack(t *testing.T) {
 	mu.Unlock()
 	if seen := setting.waitFor(t, before+2); seen[len(seen)-1] == "" {
 		t.Fatalf("the setting is not back: %q", seen)
+	}
+}
+
+// An update restarts the guard while the user's daemon goes on: the setting stays as it is until the daemon is back, and is written
+// once then. It is never off and never read while the guard would refuse.
+func TestAGuardRestartLeavesBrowsersAlone(t *testing.T) {
+	state, setting := privateStateDir(t), &macSetting{}
+	g, stop := startPAC(t, state, setting, servesPAC)
+	registerPAC(t, g)
+	setting.waitFor(t, 1)
+	stop()
+	g, _ = startPAC(t, state, setting, servesPAC)
+	time.Sleep(3 * leasePACSettle)
+	if seen := setting.history(); len(seen) != 1 {
+		t.Fatalf("the restart changed the setting: %q", seen)
+	}
+	registerPAC(t, g)
+	setting.waitFor(t, 2)
+	time.Sleep(3 * leasePACSettle)
+	if seen := setting.history(); len(seen) != 2 || seen[1] == "" {
+		t.Fatalf("the daemon is back: %q, want one new address", seen)
+	}
+}
+
+// Its daemon did not come back: open browsers must leave its port.
+func TestAGuardRestartTellsBrowsersOfAMissingDaemon(t *testing.T) {
+	wait := pacHandoverWait
+	pacHandoverWait = time.Second
+	t.Cleanup(func() { pacHandoverWait = wait })
+	state, setting := privateStateDir(t), &macSetting{}
+	g, stop := startPAC(t, state, setting, servesPAC)
+	registerPAC(t, g)
+	setting.waitFor(t, 1)
+	stop()
+	startPAC(t, state, setting, servesPAC)
+	if seen := setting.waitFor(t, 2); seen[1] == "" {
+		t.Fatalf("the setting went away: %q", seen)
 	}
 }

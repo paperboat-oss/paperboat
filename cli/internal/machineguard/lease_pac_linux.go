@@ -18,17 +18,19 @@ func (g *guardServer) startLeasePAC(ctx context.Context) func() {
 	if g.cfg.Container || os.Geteuid() != 0 {
 		return func() {}
 	}
-	pac := browserPAC{serve: g.serveLeasePAC, point: privateproxyconfig.SetBrowserPolicy, remove: privateproxyconfig.RemoveBrowserPolicy}
-	set := func(context.Context) error {
+	pac := browserPAC{serve: g.serveLeasePAC, point: privateproxyconfig.SetBrowserPolicy, remove: privateproxyconfig.RemoveBrowserPolicy, isSet: privateproxyconfig.BrowserPolicySet}
+	needed := func() bool {
 		g.mu.Lock()
-		needed := len(g.pacUsers()) > 0
-		g.mu.Unlock()
-		return pac.set(needed)
+		defer g.mu.Unlock()
+		return len(g.pacUsers()) > 0
 	}
-	if err := set(ctx); err != nil {
+	set := func(context.Context) error { return pac.set(needed()) }
+	g.pacChanged = make(chan struct{}, 1) // no daemon is connected yet
+	if needed() && pac.keep() {
+		g.awaitDaemons()
+	} else if err := set(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "browsers on this desktop do not use the exit node: %v\n", err)
 	}
-	g.pacChanged = make(chan struct{}, 1) // no daemon is connected yet
 	announceCtx, cancel := context.WithCancel(ctx)
 	announced := make(chan struct{})
 	go func() {
@@ -39,10 +41,7 @@ func (g *guardServer) startLeasePAC(ctx context.Context) func() {
 	return func() {
 		cancel()
 		<-announced
-		g.mu.Lock()
-		needed := len(g.pacUsers()) > 0
-		g.mu.Unlock()
-		if !needed { // withdrawn a moment ago. A restart or an update keeps browsers on the exit node
+		if !needed() { // withdrawn a moment ago. A restart or an update keeps browsers on the exit node
 			if err := pac.set(false); err != nil {
 				fmt.Fprintf(os.Stderr, "the browser policy of the exit node was not removed: %v\n", err)
 			}
@@ -58,19 +57,31 @@ type browserPAC struct {
 	serve  func() (*http.Server, error)
 	point  func(pacURL string) error
 	remove func() error
+	isSet  func() bool
 	server *http.Server
 }
 
-// set never leaves the browsers pointed at an endpoint the guard does not serve.
-func (p *browserPAC) set(needed bool) error {
-	if needed && p.server == nil {
-		server, err := p.serve()
-		if err != nil {
-			return errors.Join(err, p.remove())
-		}
-		p.server = server
+// open never leaves the browsers pointed at an endpoint the guard does not serve.
+func (p *browserPAC) open() error {
+	if p.server != nil {
+		return nil
 	}
+	server, err := p.serve()
+	if err != nil {
+		return errors.Join(err, p.remove())
+	}
+	p.server = server
+	return nil
+}
+
+// keep serves the PAC for the policy a guard before this one made, and reports whether there is one.
+func (p *browserPAC) keep() bool { return p.isSet() && p.open() == nil }
+
+func (p *browserPAC) set(needed bool) error {
 	if needed {
+		if err := p.open(); err != nil {
+			return err
+		}
 		return p.point(newLeasePACURL())
 	}
 	err := p.remove()

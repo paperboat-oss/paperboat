@@ -43,6 +43,16 @@ func (p *autoProxy) open(ctx context.Context) error {
 	return nil
 }
 
+// keep serves the PAC for the setting a guard before this one made, and reports whether there is one.
+func (p *autoProxy) keep(ctx context.Context) bool {
+	if p.open(ctx) != nil {
+		return false
+	}
+	installed, err := p.manager.Installed(ctx)
+	p.installed = installed && err == nil
+	return p.installed
+}
+
 // set points the system at the guard's PAC while a user has one, and puts the setting from before back otherwise.
 func (p *autoProxy) set(ctx context.Context, needed bool) error {
 	if err := p.open(ctx); err != nil {
@@ -70,16 +80,18 @@ func (g *guardServer) startLeasePAC(ctx context.Context) func() {
 		return func() {}
 	}
 	stopProxy, err := g.startSystemProxy()
+	proxied := err == nil
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Safari and other programs on the system's networking do not use private tunnels and the exit node: %v\n", err)
 		stopProxy = func() {}
 	}
-	stopPAC := g.followLeasePAC(ctx, &autoProxy{serve: g.serveLeasePAC, manager: manager})
+	stopPAC := g.followLeasePAC(ctx, &autoProxy{serve: g.serveLeasePAC, manager: manager}, proxied)
 	return func() { stopPAC(); stopProxy() }
 }
 
-// followLeasePAC keeps pac as the users' PACs need it, until the returned stop.
-func (g *guardServer) followLeasePAC(ctx context.Context, pac *autoProxy) func() {
+// followLeasePAC keeps pac as the users' PACs need it, until the returned stop. Without proxied another program may have the port of the
+// guard's proxy, which the system's reader knows from the PAC before: it has to read it again at once.
+func (g *guardServer) followLeasePAC(ctx context.Context, pac *autoProxy, proxied bool) func() {
 	needed := func() bool {
 		g.mu.Lock()
 		defer g.mu.Unlock()
@@ -87,7 +99,9 @@ func (g *guardServer) followLeasePAC(ctx context.Context, pac *autoProxy) func()
 	}
 	set := func(ctx context.Context) error { return pac.set(ctx, needed()) }
 	g.pacChanged = make(chan struct{}, 1) // no daemon is connected yet
-	if err := set(ctx); err != nil {
+	if proxied && needed() && pac.keep(ctx) {
+		g.awaitDaemons()
+	} else if err := set(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "private temporary tunnel system proxy not set: %v\n", err)
 		g.tellBrowsers() // tried again
 	}
