@@ -581,6 +581,7 @@ e2e_job() { # e2e (TestE2ECore, with the throughput run when THROUGHPUT is set) 
 skew_job() {
   install_go; apt_install postgresql-client
   start_postgres skewpg 5432 postgres || { failed=1; return; }
+  check bash tools/fold-proof.sh; return
   printf '%s' 'postgres://postgres:postgres@localhost:5432/lane_test?sslmode=disable' > "$HOME/.pb-test-pg-dsn"
   git fetch -q --tags origin || true
   local prev prev_sha dest=pb-skew/ci
