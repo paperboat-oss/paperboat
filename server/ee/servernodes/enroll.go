@@ -456,7 +456,7 @@ func validHost(h string) bool {
 	return len(h) <= 253 && hostPattern.MatchString(h)
 }
 
-// publicDialAddress refuses loopback, private and link-local targets, so the enrollment API cannot reach
+// publicDialAddress refuses loopback, private, carrier and link-local targets, so the enrollment API cannot reach
 // internal services.
 func publicDialAddress(ctx context.Context, address string) (string, error) {
 	host, port, err := net.SplitHostPort(address)
@@ -468,8 +468,7 @@ func publicDialAddress(ctx context.Context, address string) (string, error) {
 		return "", ErrUnreachable
 	}
 	for _, ip := range ips {
-		ip = ip.Unmap()
-		if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+		if !publicIP(ip.String()) {
 			return "", ErrInvalid
 		}
 	}
