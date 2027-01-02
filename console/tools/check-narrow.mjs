@@ -215,6 +215,25 @@ async function invitations(context, page, view) {
   await shot(page, "team-invitations")
 }
 
+/** A number nobody knows yet is a placeholder, not 0. */
+async function invitationCount(context, page, view) {
+  await context.addCookies([{ name: "pb-workspace", value: "acme", url: origin }])
+  await page.goto(`${origin}/access`, { timeout: 90_000 })
+  await page.waitForFunction(() => window.next?.router)
+  const answer = Promise.withResolvers()
+  await page.route(/\/teams\/acme\/invitations(\?|$)/, async (route) => {
+    await answer.promise
+    await route.fallback()
+  })
+  await page.evaluate(() => window.next.router.push("/team"))
+  const tab = (name) => page.getByRole("tab", { name }).filter({ visible: true })
+  await tab(/^Members\s*\d/).waitFor({ timeout: 90_000 })
+  const early = await tab(/^Invitations/).ariaSnapshot()
+  answer.resolve()
+  await tab(/^Invitations\s*[1-9]/).waitFor()
+  pass(`${view}: the Invitations tab says no number before its list is here`, !/\d/.test(early), early)
+}
+
 async function services(context, page, view) {
   await context.addCookies([{ name: "pb-dev-session", value: "empty", url: origin }])
   const top = async (url, title) => {
@@ -354,7 +373,7 @@ const views = {
   380: { viewport: { width: 380, height: 844 }, hasTouch: true, isMobile: true },
 }
 for (const [view, device] of Object.entries(views))
-  for (const run of [domains, ports, logs, invitations, services, search, scan, names]) {
+  for (const run of [domains, ports, logs, invitations, invitationCount, services, search, scan, names]) {
     const context = await browser.newContext({ ...device, colorScheme: "light", reducedMotion: "reduce" })
     await context.addCookies([
       { name: "pb-dev-session", value: "rows", url: origin },

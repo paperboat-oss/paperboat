@@ -183,10 +183,10 @@ export function TeamManage({ workspace }: { workspace: Workspace }) {
         roleOrder[a.role] - roleOrder[b.role] ||
         (emails.get(a.account_id) ?? "").localeCompare(emails.get(b.account_id) ?? ""),
     )
-  const pending = (invitations.data ?? []).filter((i) => i.state === "pending")
+  const pending = invitations.data?.filter((i) => i.state === "pending")
   const matches = (...texts: (string | undefined)[]) => !query || texts.some((t) => t?.toLowerCase().includes(query))
   const shownMembers = members.filter((m) => matches(emails.get(m.account_id), m.display_name))
-  const shownInvites = pending.filter((i) => matches(i.email))
+  const shownInvites = pending?.filter((i) => matches(i.email))
   const seats = billing.data && billing.data.seats_bought
   // The server counts seats (members plus invitations that hold one).
   const usedSeats = billing.data?.seats_used ?? members.length
@@ -254,7 +254,15 @@ export function TeamManage({ workspace }: { workspace: Workspace }) {
               onChange={setView}
               tabs={[
                 { id: "members", title: "Members", count: members.length },
-                ...(admin ? [{ id: "invitations" as const, title: "Invitations", count: pending.length }] : []),
+                ...(admin
+                  ? [
+                      {
+                        id: "invitations" as const,
+                        title: "Invitations",
+                        count: pending?.length ?? (invitations.isError ? null : undefined),
+                      },
+                    ]
+                  : []),
               ]}
             />
             <div {...tabPanelProps(view, "people")} className="flex flex-col gap-3">
@@ -664,7 +672,8 @@ function InvitationsTable({
   me,
 }: {
   team: Team
-  invitations: TeamInvitation[]
+  /** Undefined while they load. */
+  invitations?: TeamInvitation[]
   names: Map<string, string>
   me: Me
 }) {
