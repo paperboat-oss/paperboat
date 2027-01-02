@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"net"
 	"net/http/httptest"
 	"sync"
@@ -138,6 +139,41 @@ func (s *relaySocket) SetReadDeadline(at time.Time) error {
 	return nil
 }
 
+// startRelayAt runs the relay id at addresses, over QUIC and WebSocket.
+func startRelayAt(t *testing.T, pub ed25519.PublicKey, roots *x509.CertPool, id string, addresses ...*relayAddress) {
+	t.Helper()
+	relayTLS, _ := testTLS(t, "localhost")
+	leaf, err := x509.ParseCertificate(relayTLS.Certificates[0].Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots.AddCert(leaf)
+	relay, err := derpquic.NewServer(derpquic.Verifier{Issuer: "https://api.example.test", NodeID: id, NodeGeneration: 1, ProcessEpoch: "epoch", Keys: map[string]ed25519.PublicKey{"native_test": pub}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range addresses {
+		web := httptest.NewUnstartedServer(relay.WSSHandler())
+		_ = web.Listener.Close()
+		web.Listener = a
+		web.TLS = &tls.Config{Certificates: relayTLS.Certificates, ClientAuth: tls.RequestClientCert, MinVersion: tls.VersionTLS13}
+		web.StartTLS()
+		t.Cleanup(web.Close)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() { served <- relay.Serve(ctx, newRelaySocket(addresses...), relayTLS) }()
+	t.Cleanup(func() { stop(); _ = relay.Close(); <-served; relay.Wait() })
+}
+
+// relayNodeAt is what Paperboat lists for the relay id at address a.
+func relayNodeAt(id string, a *relayAddress) tailnet.RegionalNode {
+	now := time.Now().UTC().Truncate(time.Second)
+	return tailnet.RegionalNode{NodeID: id, NodeGeneration: 1, ProcessEpoch: "epoch", Region: "test", FailureDomain: id, Roles: []string{"relay"}, Transports: []string{"derp_quic", "derp_wss"},
+		EndpointHost: "127.0.0.1", EndpointQUICPort: uint16(a.udp.LocalAddr().(*net.UDPAddr).Port), EndpointTCPPort: uint16(a.Addr().(*net.TCPAddr).Port),
+		State: "ready", ObservedAt: now.Unix(), ExpiresAt: now.Add(2 * time.Minute).Unix(), CapacityObservedAt: now.Unix()}
+}
+
 // A relay that changes its address and nothing else: the same process, keys and generation. Its old address falls silent without
 // a close. Once a machine has accepted a configuration with the new address it uses that one and no longer the old one, whether its
 // old connection still counts as alive then or is long dead, whether a computer used the machine just now or nobody has for so long
@@ -156,47 +192,40 @@ func TestNativeRelayChangesItsAddress(t *testing.T) {
 		resting = 130 * time.Second // a pair is kept for two minutes
 		dead    = 70 * time.Second  // idle timeout 45 s, then the WebSocket is tried
 	)
-	for name, c := range map[string]struct{ idle, silence time.Duration }{
-		"used and told at once":      {used, 0},
-		"used and told when dead":    {used, dead},
-		"used and told when at rest": {used, resting},
-		"at rest and told at once":   {resting, 0},
-		"at rest and told when dead": {resting, dead},
-	} {
+	type order struct {
+		idle, silence time.Duration
+		trying        bool // somebody runs commands from the moment the address falls silent
+		another       bool // the computer may use another relay too, which the machine is not on
+	}
+	orders := map[string]order{
+		"used and told at once":      {idle: used},
+		"used and told when dead":    {idle: used, silence: dead},
+		"used and told when at rest": {idle: used, silence: resting},
+		"at rest and told at once":   {idle: resting},
+		"at rest and told when dead": {idle: resting, silence: dead},
+	}
+	for late := range 5 { // a command gives up after ten seconds: the new address comes at each part of one
+		silence := dead + time.Duration(2*late)*time.Second
+		orders[fmt.Sprintf("trying and told %d s late", 2*late)] = order{idle: used, silence: silence, trying: true}
+		orders[fmt.Sprintf("trying beside another relay and told %d s late", 2*late)] = order{idle: used, silence: silence, trying: true, another: true}
+	}
+	for name, c := range orders {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("IN_TS_TEST", "true")
 			envknob.SetenvForTest(t, "TS_DEBUG_ALWAYS_USE_DERP", "true")
 			pub, signer, _ := ed25519.GenerateKey(nil)
-			relayTLS, _ := testTLS(t, "localhost")
-			leaf, err := x509.ParseCertificate(relayTLS.Certificates[0].Certificate[0])
-			if err != nil {
-				t.Fatal(err)
-			}
 			roots := x509.NewCertPool()
-			roots.AddCert(leaf)
-			relay, err := derpquic.NewServer(derpquic.Verifier{Issuer: "https://api.example.test", NodeID: "moved-relay", NodeGeneration: 1, ProcessEpoch: "epoch", Keys: map[string]ed25519.PublicKey{"native_test": pub}})
-			if err != nil {
-				t.Fatal(err)
-			}
 			// Each side has its own addresses of the one relay, so what arrives shows which of them it uses.
 			computerOld, machineOld, computerNew, machineNew := newRelayAddress(t), newRelayAddress(t), newRelayAddress(t), newRelayAddress(t)
-			addresses := []*relayAddress{computerOld, machineOld, computerNew, machineNew}
-			for _, a := range addresses {
-				web := httptest.NewUnstartedServer(relay.WSSHandler())
-				_ = web.Listener.Close()
-				web.Listener = a
-				web.TLS = &tls.Config{Certificates: relayTLS.Certificates, ClientAuth: tls.RequestClientCert, MinVersion: tls.VersionTLS13}
-				web.StartTLS()
-				t.Cleanup(web.Close)
-			}
-			ctx, stop := context.WithCancel(context.Background())
-			served := make(chan error, 1)
-			go func() { served <- relay.Serve(ctx, newRelaySocket(addresses...), relayTLS) }()
-			t.Cleanup(func() { stop(); _ = relay.Close(); <-served; relay.Wait() })
+			startRelayAt(t, pub, roots, "moved-relay", computerOld, machineOld, computerNew, machineNew)
+			elsewhere := newRelayAddress(t)
+			startRelayAt(t, pub, roots, "other-relay", elsewhere)
 			at := func(a *relayAddress) []tailnet.RegionalNode {
-				now := time.Now().UTC().Truncate(time.Second)
-				return []tailnet.RegionalNode{{NodeID: "moved-relay", NodeGeneration: 1, ProcessEpoch: "epoch", Region: "test", FailureDomain: "moved-relay", Roles: []string{"relay"}, Transports: []string{"derp_quic", "derp_wss"}, EndpointHost: "127.0.0.1",
-					EndpointQUICPort: uint16(a.udp.LocalAddr().(*net.UDPAddr).Port), EndpointTCPPort: uint16(a.Addr().(*net.TCPAddr).Port), State: "ready", ObservedAt: now.Unix(), ExpiresAt: now.Add(2 * time.Minute).Unix(), CapacityObservedAt: now.Unix()}}
+				nodes := []tailnet.RegionalNode{relayNodeAt("moved-relay", a)}
+				if c.another && (a == computerOld || a == computerNew) {
+					nodes = append(nodes, relayNodeAt("other-relay", elsewhere))
+				}
+				return nodes
 			}
 
 			m := newUpdatedMachine(t, pub, signer, roots, at(computerOld))
@@ -230,19 +259,34 @@ func TestNativeRelayChangesItsAddress(t *testing.T) {
 			wait(c.idle)
 			computerOld.silent.Store(true)
 			machineOld.silent.Store(true)
+			through := make(chan time.Time, 1)
+			try := func() {
+				for t.Context().Err() == nil {
+					if command(10*time.Second) == nil {
+						through <- time.Now()
+						return
+					}
+					time.Sleep(100 * time.Millisecond)
+				}
+			}
+			if c.trying {
+				go try()
+			}
 			wait(c.silence)
 			tell(computerNew, machineNew)
 			accepted := told
+			if !c.trying {
+				go try()
+			}
 			reached := ""
-			var failure error
-			for time.Since(accepted) < watch {
-				if failure = command(5 * time.Second); failure == nil {
-					reached = time.Since(accepted).Round(100 * time.Millisecond).String()
-					break
-				}
-				t.Logf("%s after the new configuration a command fails: %v", time.Since(accepted).Round(100*time.Millisecond), failure)
-				if time.Since(told) >= renew {
-					tell(computerNew, machineNew)
+			for reached == "" && time.Since(accepted) < watch {
+				select {
+				case at := <-through:
+					reached = since(accepted, &at)
+				case <-time.After(time.Second):
+					if time.Since(told) >= renew {
+						tell(computerNew, machineNew)
+					}
 				}
 			}
 			for side, used := range map[string][2]*relayAddress{"computer": {computerOld, computerNew}, "machine": {machineOld, machineNew}} {
@@ -254,7 +298,7 @@ func TestNativeRelayChangesItsAddress(t *testing.T) {
 				report("the %s accepted the relay's new address; it sent to the old one until %s after that and to the new one first after %s", side, since(accepted, last), since(accepted, first))
 			}
 			if reached == "" {
-				t.Errorf("no command reached the machine within %s of the new configuration: %v", watch, failure)
+				t.Errorf("no command reached the machine within %s of the new configuration", watch)
 			} else {
 				t.Logf("a command reached the machine %s after the new configuration", reached)
 			}
