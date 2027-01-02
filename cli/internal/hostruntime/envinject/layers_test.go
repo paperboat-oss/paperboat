@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/paperboat-oss/paperboat/cli/internal/api"
 	env "github.com/paperboat-oss/paperboat/cli/internal/environmente2ee"
@@ -237,6 +238,48 @@ func TestLayerStoreWorkspaceHierarchyFloorsAndForeignActor(t *testing.T) {
 	pending, err = store.PendingObservations(ctx)
 	if err != nil || len(pending) != 1 || pending[0].State != "applied" || pending[0].ObservationSeq != 4 {
 		t.Fatal("recovery report did not advance sequence")
+	}
+	// Two workers share the file during an update: one that read it before the other raised a floor does not lower it again.
+	raced := config
+	raced.Path = filepath.Join(t.TempDir(), "raced-floor.json")
+	before := seal("team_1", "team", "team_1", "", "before", 1, 1, env.DocumentID{})
+	beforePage := recordPages[layerCoordinate(before.Source)]
+	after := seal("team_1", "team", "team_1", "", "after", 2, 2, prior)
+	launch := func(marker *layerTestMarker, records LayerRecordSource, delivery api.VaultLayerDelivery) error {
+		config := raced
+		config.Marker, config.Records = marker, records
+		store, err := NewLayerStore(config)
+		if err != nil {
+			return err
+		}
+		answer := bundle
+		answer.Layers = []api.VaultLayerDelivery{delivery}
+		_, err = store.Environment(ctx, binding, answer)
+		return err
+	}
+	other := make(chan error, 1)
+	slow := recordPageFunc(func(_ context.Context, _ LaunchContext, _ api.VaultLayerSource, from, _ uint64, _ string) (api.VaultRecordsPage, error) {
+		ended := make(chan struct{})
+		go func() {
+			defer close(ended)
+			other <- launch(&layerTestMarker{}, recordPages, after)
+		}()
+		select {
+		case <-ended:
+		case <-time.After(300 * time.Millisecond): // it waits for this launch
+		}
+		page := beforePage
+		page.AfterSequence = from
+		return page, nil
+	})
+	if err := launch(&layerTestMarker{}, slow, before); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-other; err != nil {
+		t.Fatal(err)
+	}
+	if err := launch(&layerTestMarker{established: true}, slow, before); err == nil {
+		t.Fatal("the older worker lowered the floor: a rolled back ENV was accepted")
 	}
 	restarted, _ := NewLayerStore(config)
 	bundle.Layers = []api.VaultLayerDelivery{team}
