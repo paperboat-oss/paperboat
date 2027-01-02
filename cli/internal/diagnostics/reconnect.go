@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/paperboat-oss/paperboat/cli/internal/errorreport"
+	"github.com/paperboat-oss/paperboat/shared/diagnosticlog"
 	"github.com/paperboat-oss/paperboat/shared/supportref"
 )
 
@@ -74,8 +75,10 @@ func ReconnectStep(ctx context.Context, step string) func(error) {
 	trace.last.Store(&step)
 	fields := map[string]string{"attempt_id": trace.attempt, "caller": trace.caller, "connection_id": trace.connection, "step": step, "step_id": rand.Text(), "state": "started"}
 	started := time.Now()
+	diagnosticlog.Trace("RM step", "step", step, "caller", trace.caller, "attempt", trace.attempt)
 	recordReconnect(ctx, "redial_step", fields, nil, 2)
 	return func(err error) {
+		diagnosticlog.Trace("RM step ended", "step", step, "caller", trace.caller, "attempt", trace.attempt, "took", time.Since(started), "error", err)
 		fields["state"] = "ready"
 		if err != nil {
 			fields["state"] = "failed"

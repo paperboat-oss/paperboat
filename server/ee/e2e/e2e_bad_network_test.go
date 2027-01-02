@@ -116,6 +116,12 @@ func (e *e2eCore) sitDown(path, client, machine, keys string) (*person, error) {
 func TestE2EBadNetwork(t *testing.T) {
 	const machine, near, far = "e2e-a", "e2e-b", "e2e-t"
 	e := startE2E(t, []string{machine, near, far})
+	t.Cleanup(func() {
+		for _, name := range e.machines {
+			out, _ := e.run(20*time.Second, "docker", "exec", e.ctr(name), "bash", "-c", "cat /var/tmp/rmtrace-*.log | sort | tail -n 15000 | cut -c1-360")
+			t.Logf("--- RM trace %s\n%s", name, out)
+		}
+	})
 	paths := map[string]string{near: "direct", far: "regional_relay"}
 	e.step("one computer reaches the machine over the relay only", func() error {
 		if err := e.directRules("-I", far); err != nil {
@@ -225,6 +231,7 @@ func TestE2EBadNetwork(t *testing.T) {
 			}
 			time.Sleep(lasts)
 			healed := time.Now()
+			t.Logf("RM case %s: fault %s, healed %s", name, from.UTC().Format("15:04:05.000"), healed.UTC().Format("15:04:05.000"))
 			if heal != nil {
 				if err := heal(); err != nil {
 					return err
