@@ -20,8 +20,11 @@ type platformApplier struct {
 
 func NewPlatformApplier(string) Applier { return &platformApplier{} }
 
-// systemBus is the D-Bus socket logind needs; a variable so tests can describe a host without it.
-var systemBus = "/run/dbus/system_bus_socket"
+// systemBus is the D-Bus socket logind needs; inhibitor holds the lock while its command runs. Variables for tests.
+var (
+	systemBus = "/run/dbus/system_bus_socket"
+	inhibitor = "/usr/bin/systemd-inhibit"
+)
 
 func (a *platformApplier) Apply(ctx context.Context, mode string) error {
 	a.mu.Lock()
@@ -37,10 +40,14 @@ func (a *platformApplier) Apply(ctx context.Context, mode string) error {
 		// servers and containers), and systemd-inhibit could only fail.
 		return nil
 	}
-	command := exec.Command("/usr/bin/systemd-inhibit",
+	command := exec.Command(inhibitor,
 		"--what=sleep:idle:handle-lid-switch", "--who=Paperboat",
 		"--why=Paperboat keep_awake availability policy", "--mode=block",
-		"/usr/bin/sleep", "infinity")
+		"/usr/bin/cat")
+	// cat ends with the pipe this process holds, so no end of it, a crash or a restart either, leaves the lock behind.
+	if _, err := command.StdinPipe(); err != nil {
+		return err
+	}
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := command.Start(); err != nil {
 		return err
