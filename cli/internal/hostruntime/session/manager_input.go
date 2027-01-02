@@ -51,6 +51,7 @@ func (m *Manager) WriteContext(ctx context.Context, sessionID string, key InputK
 			process = discardedInput{}
 		case key.InputSequence == interrupt.InputSequence:
 			process = deliveredInput{}
+			ctx = context.WithoutCancel(ctx) // recorded even when its caller is gone: sent again it would be a second Ctrl-C
 			session.interrupt.CompareAndSwap(interrupt, nil)
 		default:
 			session.interrupt.CompareAndSwap(interrupt, nil)
