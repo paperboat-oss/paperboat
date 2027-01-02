@@ -161,6 +161,13 @@ func (q *Queue) GiveUp(sequence uint64, link Sender) bool {
 	return true
 }
 
+// Room is how many more inputs fit.
+func (q *Queue) Room() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.limit - len(q.pending)
+}
+
 // Owner is the link that must send input queued now, or fallback before any link reconciled. A link replaced by a newer
 // one still takes keys already on their way to it; left to the old link they were never sent and the terminal went deaf.
 func (q *Queue) Owner(fallback Sender) Sender {

@@ -88,15 +88,21 @@ func (t *typing) attached(generation, last uint64, link inputqueue.Sender) *inpu
 	return queue
 }
 
-// over is a wait that has ended: a page's call never waits for room.
+// over is a wait that has ended.
 var over = func() chan struct{} { c := make(chan struct{}); close(c); return c }()
 
 // add takes data in and wakes the connection that sends; with none it waits for the next one. A full queue waits for
-// room until done.
+// room until done; without done nothing waits, and data goes in whole or not at all.
 func (t *typing) add(done <-chan struct{}, data []byte) (int, error) {
 	t.mu.Lock()
 	queue := t.queueLocked()
 	t.mu.Unlock()
+	if done == nil {
+		if records := (len(data) + typingRecordBytes - 1) / typingRecordBytes; records > 1 && records > queue.Room() {
+			return 0, inputqueue.ErrFull
+		}
+		done = over
+	}
 	for taken := 0; taken < len(data); {
 		chunk := data[taken:min(len(data), taken+typingRecordBytes)]
 		if _, err := queue.EnqueueMerged(done, chunk, typingRecordBytes); err != nil {

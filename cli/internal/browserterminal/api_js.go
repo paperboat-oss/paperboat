@@ -103,9 +103,9 @@ func apiSendInput(_ js.Value, args []js.Value) any {
 		return errorObject("input_limit", "Terminal input is too large.")
 	}
 	if connection := getConnection(args[0].String()); connection != nil {
-		_, err = connection.sendInput(over, data)
+		_, err = connection.sendInput(nil, data)
 	} else if ended := endedTyping(args[0].String()); ended != nil {
-		_, err = ended.add(over, data)
+		_, err = ended.add(nil, data)
 	} else {
 		return errorObject("connection_closed", "The encrypted terminal connection is closed.")
 	}

@@ -29,7 +29,7 @@ func linkTyping(t *testing.T, kept *typing, generation, last uint64) *typingLink
 
 func (l *typingLink) say(text string) {
 	l.t.Helper()
-	if n, err := l.sendInput(over, []byte(text)); n != len(text) || err != nil {
+	if n, err := l.sendInput(nil, []byte(text)); n != len(text) || err != nil {
 		l.t.Fatalf("typed %q: %d, %v", text, n, err)
 	}
 }
@@ -180,4 +180,21 @@ func TestTypingGoesOnAfterAHalfWrittenRecord(t *testing.T) {
 	if lost := kept.takeLost(); lost != typingUnconfirmed {
 		t.Fatalf("the next screen tells %q", lost)
 	}
+}
+
+// A page's paste goes in whole or not at all; one key still fits beside it.
+func TestPasteIntoAFullQueueIsNotCut(t *testing.T) {
+	kept := &typing{}
+	link := linkTyping(t, kept, 1, 0)
+	paste := strings.Repeat("p", 3*typingRecordBytes)
+	for range typingRecords / 3 {
+		link.say(paste)
+	}
+	if room := kept.queue.Room(); room != 1 {
+		t.Fatalf("room for %d, want 1", room)
+	}
+	if n, err := link.sendInput(nil, []byte(paste)); err == nil || n != 0 || kept.queue.Room() != 1 {
+		t.Fatalf("%d bytes of a paste that does not fit went in (%v)", n, err)
+	}
+	link.say("k")
 }

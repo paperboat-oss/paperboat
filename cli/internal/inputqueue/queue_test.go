@@ -109,7 +109,7 @@ func TestTerminalInputQueueIsGivenUpByTheLinkThatSends(t *testing.T) {
 	if queue.GiveUp(2, old) || len(queue.After(1)) != 2 {
 		t.Fatal("an older link gave the queue up")
 	}
-	if !queue.GiveUp(2, link) || len(queue.After(0)) != 0 || queue.Owner(nil) != nil {
+	if !queue.GiveUp(2, link) || len(queue.After(0)) != 0 || queue.Owner(nil) != nil || queue.Room() != 8 {
 		t.Fatal("the queue was not given up")
 	}
 	if sequence, err := queue.Enqueue([]byte("next")); err != nil || sequence != 3 {
