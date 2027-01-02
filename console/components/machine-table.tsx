@@ -108,7 +108,7 @@ export function MachineTable() {
     // A total that failed to load shows no number, rather than one that never arrives.
     count: totals[id] ?? (failed[id] ? null : undefined),
   }))
-  const { isPending, isError, error, refetch } = list
+  const { isPending, isError } = list
   // The cards' count (already loaded with them, and refreshed by them) sizes the loading rows.
   const summary = useApiQuery({
     ...machineSummaryQuery(workspace?.id ?? ""),
@@ -116,10 +116,17 @@ export function MachineTable() {
     refetchInterval: false,
   })
   const shown = machines.data?.items
+  const total = list.data?.total ?? 0
+  // With nothing here, the recipes' list decides what the page says.
+  const needsRecipes = tab === "direct" && !filtered && list.data?.total === 0 && !recipe.data
+  const undecided = needsRecipes && !recipe.isError
+  const failedList = isError ? list : needsRecipes && recipe.isError ? recipe : undefined
   // The cookie's workspace: known in the browser before the session is (the prerendered shell).
   const workspaceId = useWorkspaceId()
-  const lastRows = useLastCount(`machines:${workspaceId}:${tab}:${query}:${pages.page}`, shown?.length)
-  const total = list.data?.total ?? 0
+  const lastRows = useLastCount(
+    `machines:${workspaceId}:${tab}:${query}:${pages.page}`,
+    undecided ? undefined : shown?.length,
+  )
   const url = useMachineUrl()
 
   if (tab === "services")
@@ -158,7 +165,7 @@ export function MachineTable() {
 
       <div {...tabPanelProps(tab, "machines")}>
         <Table
-          items={isPending ? undefined : (shown ?? [])}
+          items={isPending || undecided ? undefined : (shown ?? [])}
           rowKey={(machine) => machine.id}
           menu={(machine, draw) => <MachineRowMenus machine={machine} row={draw} />}
           placeholders={lastRows ?? Math.min(summary.data?.total ?? 5, cursorPageSize)}
@@ -171,11 +178,11 @@ export function MachineTable() {
               runningFailed ? null : running && (running.counts.get(id) ?? (running.truncated ? null : idle)),
           })}
         />
-        {isError && <LoadError what="machines" error={error} retry={() => refetch()} />}
+        {failedList && <LoadError what="machines" error={failedList.error} retry={() => failedList.refetch()} />}
         {list.data && <ListPager page={list.data.page} size={cursorPageSize} total={total} go={pages.go} />}
         <ListOrEmpty
-          isEmpty={filtered || isError ? false : list.data && total === 0}
-          empty={<NoMachinesInTab tab={tab} otherTotal={(recipeTab ? direct : recipe).data?.total ?? 0} />}
+          isEmpty={filtered || failedList ? false : undecided ? undefined : list.data && total === 0}
+          empty={<NoMachinesInTab tab={tab} recipes={recipe.data?.total ?? lastRecipes ?? 0} />}
         >
           {null}
         </ListOrEmpty>
@@ -359,8 +366,8 @@ function Running({ counts }: { counts: RunningCounts | null | undefined }) {
 }
 
 /** The empty tab with no search: the first-machine prompt only when the account has no machines at all. */
-function NoMachinesInTab({ tab, otherTotal }: { tab: MachineTab; otherTotal: number }) {
-  if (tab === "direct" && otherTotal === 0) return <NoMachines />
+function NoMachinesInTab({ tab, recipes }: { tab: MachineTab; recipes: number }) {
+  if (tab === "direct" && recipes === 0) return <NoMachines />
   const text =
     tab === "direct" ? "All your machines were added through recipes" : "No machines were added through a recipe"
   return <p className="py-12 text-center text-sm text-muted-foreground">{text}</p>

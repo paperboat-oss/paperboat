@@ -263,6 +263,55 @@ async function bell(context, page, view) {
   await open()
   await says.filter({ hasText: "Couldn’t load everything" }).waitFor()
   pass(`${view}: the bell says when a list failed`, true)
+  await context.addCookies([{ name: "pb-dev-session", value: "rows", url: origin }])
+  await page.reload()
+  await page.locator("[data-waiting]").waitFor({ state: "detached" }) // its code runs
+  await page
+    .getByRole("button", { name: /^Requests, \d+ waiting$/ })
+    .filter({ visible: true })
+    .click()
+  const pop = page.locator("[data-slot=popover-content]")
+  await pop.getByText("Couldn’t load everything", { exact: true }).waitFor()
+  await pop.getByRole("button", { name: "Accept" }).first().waitFor()
+  pass(`${view}: the bell lists the other requests beside a list that failed`, true)
+}
+
+/** "Add your first machine" only once the recipes' list is known to be empty too. */
+async function noMachines(context, page, view) {
+  await context.addCookies([{ name: "pb-dev-session", value: "empty", url: origin }])
+  const recipes = /\/machines\?.*source=recipe/
+  const table = page.locator("#machines-table").filter({ visible: true })
+  const first = table.getByText("Add your first machine")
+  const retry = table.getByRole("button", { name: "Retry" })
+  /** The page in a browser that was never here, with the recipes' list answered by `answer`. */
+  const visit = async (answer) => {
+    await page.goto(`${origin}/access`, { timeout: 90_000 })
+    await page.evaluate(() => localStorage.clear())
+    await page.reload()
+    await page.locator("[data-waiting]").waitFor({ state: "detached" }) // its code runs
+    await page.route(recipes, answer)
+    const direct = page.waitForResponse(/\/machines\?.*source=direct/)
+    await page.evaluate(() => window.next.router.push("/"))
+    await direct
+    await page.waitForTimeout(1_000)
+  }
+  const answer = Promise.withResolvers()
+  await visit(async (route) => {
+    await answer.promise
+    await route.fallback()
+  })
+  const early = [await first.count(), await table.locator("[data-state=loading]").count()]
+  answer.resolve()
+  await first.waitFor()
+  pass(`${view}: the machines still load while the recipes' list is out`, String(early) === "0,1", String(early))
+  await page.unroute(recipes)
+  await visit((route) => route.fulfill({ status: 500, json: {} }))
+  await retry.waitFor()
+  pass(`${view}: a recipes' list that failed is no empty page`, (await first.count()) === 0)
+  await page.unroute(recipes)
+  await retry.click()
+  await first.waitFor()
+  pass(`${view}: Retry reads that list again`, true)
 }
 
 /** The Ended tab of a list whose ended tunnels can't be read: no old number, and no placeholder for ever. */
@@ -425,6 +474,7 @@ for (const [view, device] of Object.entries(views))
     invitations,
     invitationCount,
     bell,
+    noMachines,
     endedCount,
     services,
     search,
