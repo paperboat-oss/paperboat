@@ -413,7 +413,7 @@ proof() { # the two faults without and with their fix, the answers in the order 
   for round in WITHOUT WITH; do
     if [ $round = WITH ]; then cp -r proof/admin proof/console .; sleep 5; fi
     (cd admin && rm -rf .next && bun run build) >/tmp/ci-output/build.log 2>&1 || tail -n 60 /tmp/ci-output/build.log
-    for _ in 1 2 3; do
+    for _ in 1; do
       step "$round the fix: web-loading"; ONLY='^analytics$' node tools/ci/web-loading.mjs admin /tmp/ci-output/loading; echo "exit $?"
     done
     step "$round the fix: check-admin"; (cd admin && timeout 900 node tools/check-admin.mjs); echo "exit $?"

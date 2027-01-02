@@ -976,7 +976,7 @@ async function narrow() {
     await page.getByRole("menuitem").first().waitFor()
     const entries = await page.getByRole("menuitem").allInnerTexts()
     expect(
-      JSON.stringify(entries) === '["Start recording","Search","Upload files","Theme","People","Close terminal"]',
+      JSON.stringify(entries) === '["Start recording","Search","Upload files","Theme","People (0)","Close terminal"]',
       entries,
     )
     if (out) await page.screenshot({ path: `${out}/light-390-more.png` })
@@ -1032,6 +1032,22 @@ async function narrow() {
     expect((await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)) <= 0, "wider than the page")
   })
   expect(seen.errors.length === 0, seen.errors)
+  await step("who is there has no number before the machine has said it", async () => {
+    const answer = Promise.withResolvers()
+    await page.route("**/browser-ticket", async (route) => {
+      await answer.promise
+      await route.fallback()
+    })
+    await page.goto(`${origin}/terminals/term_1`)
+    await page.locator("[data-waiting]").waitFor({ state: "detached" })
+    await page.getByRole("button", { name: "More" }).click()
+    const people = page.getByRole("menuitem", { name: /^People/ })
+    await people.waitFor()
+    const early = await people.innerText()
+    answer.resolve()
+    await people.filter({ hasText: "People (0)" }).waitFor()
+    expect(early === "People", early)
+  })
   await context.close()
 }
 

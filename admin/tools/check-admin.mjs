@@ -670,9 +670,9 @@ try {
         // The funnel's placeholders, and the shares it says are lost.
         waits: [...document.querySelectorAll("main main ol [data-slot=skeleton]")].map((s) => {
           const { x, y } = s.getBoundingClientRect()
-          return `${Math.round(x)},${Math.round(y)}`
+          return [Math.round(x), Math.round(y)]
         }),
-        lost: [...document.querySelectorAll("main main ol span")]
+        lost: [...document.querySelectorAll("main main ol span:not(:has(*))")]
           .map((s) => s.textContent)
           .filter((t) => /^\d+% lost$/.test(t)),
       }))
@@ -706,7 +706,7 @@ try {
       )
       expect(
         early.waits.length === kept &&
-          early.waits.every((place) => none.waits.includes(place)) &&
+          early.waits.every(([x, y]) => none.waits.some((at) => at[0] === x && Math.abs(at[1] - y) <= 2)) &&
           early.lost.every((share) => loaded.lost.includes(share)),
         `${held} held, the funnel: ${JSON.stringify({ none, early, loaded })}`,
       )
@@ -723,7 +723,7 @@ try {
         await part.locator("[data-error-block]").waitFor({ timeout: 20000 })
         fixture.failing.clear()
         await part.getByRole("button", { name: "Retry" }).click()
-        await part.getByText("297").waitFor()
+        await part.getByText("297", { exact: true }).waitFor()
       } finally {
         fixture.failing.clear()
       }

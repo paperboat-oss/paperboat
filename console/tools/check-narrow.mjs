@@ -219,7 +219,7 @@ async function invitations(context, page, view) {
 async function invitationCount(context, page, view) {
   await context.addCookies([{ name: "pb-workspace", value: "acme", url: origin }])
   await page.goto(`${origin}/access`, { timeout: 90_000 })
-  await page.waitForFunction(() => window.next?.router)
+  await page.locator("[data-waiting]").waitFor({ state: "detached" }) // its code runs
   const answer = Promise.withResolvers()
   await page.route(/\/teams\/acme\/invitations(\?|$)/, async (route) => {
     await answer.promise
@@ -243,7 +243,7 @@ async function bell(context, page, view) {
     await route.fallback()
   })
   await page.goto(`${origin}/access`, { timeout: 90_000 })
-  await page.waitForFunction(() => window.next?.router)
+  await page.locator("[data-waiting]").waitFor({ state: "detached" }) // its code runs
   const open = () => page.getByRole("button", { name: "Requests", exact: true }).filter({ visible: true }).click()
   const says = page.locator("[data-slot=popover-content] [data-slot=empty-title]")
   await open()
@@ -259,7 +259,7 @@ async function bell(context, page, view) {
   await page.unroute(/\/team-invitations\?/)
   await page.route(/\/team-invitations\?/, (route) => route.fulfill({ status: 500, json: {} }))
   await page.reload()
-  await page.waitForFunction(() => window.next?.router)
+  await page.locator("[data-waiting]").waitFor({ state: "detached" }) // its code runs
   await open()
   await says.filter({ hasText: "Couldn’t load everything" }).waitFor()
   pass(`${view}: the bell says when a list failed`, true)
@@ -271,7 +271,7 @@ async function endedCount(context, page, view) {
   await page.goto(`${origin}/tunnels`, { timeout: 90_000 })
   await ended.filter({ hasText: /\d/ }).waitFor()
   await page.goto(`${origin}/access`, { timeout: 90_000 })
-  await page.waitForFunction(() => window.next?.router)
+  await page.locator("[data-waiting]").waitFor({ state: "detached" }) // its code runs
   await page.route(/\/tunnels\?.*state=ended/, (route) => route.fulfill({ status: 500, json: {} }))
   await page.evaluate(() => window.next.router.push("/tunnels"))
   await page.getByRole("tab", { name: "Ended", exact: true }).filter({ visible: true }).waitFor()
@@ -418,7 +418,7 @@ const views = {
   380: { viewport: { width: 380, height: 844 }, hasTouch: true, isMobile: true },
 }
 for (const [view, device] of Object.entries(views))
-  for (const run of [invitationCount, bell, endedCount]) {
+  for (const run of [invitationCount, bell, endedCount, invitationCount, endedCount]) {
     const context = await browser.newContext({ ...device, colorScheme: "light", reducedMotion: "reduce" })
     await context.addCookies([
       { name: "pb-dev-session", value: "rows", url: origin },
