@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"github.com/paperboat-oss/paperboat/shared/addrlimit"
 	"github.com/paperboat-oss/paperboat/shared/admission"
+	"github.com/paperboat-oss/paperboat/shared/diagnosticlog"
 	"github.com/paperboat-oss/paperboat/shared/peernetwork"
 	"github.com/paperboat-oss/paperboat/shared/safego"
 	"io"
@@ -653,6 +654,11 @@ func (s *Server) controlAllowedLocked(p, q *peerConn, control bool, now time.Tim
 // deliverLocked queues msg, from p, on q's connection if p may send there.
 func (s *Server) deliverLocked(p, q *peerConn, msg packet, now time.Time) {
 	if !s.controlAllowedLocked(p, q, msg.control, now) {
+		why := "no such connection"
+		if q != nil {
+			why = fmt.Sprintf("generations %d to %d, %d and %d memberships", p.grant.Generation, q.grant.Generation, len(p.grant.Memberships), len(q.grant.Memberships))
+		}
+		diagnosticlog.Trace("RM relay drop", "from", p.grant.EndpointID, "to", msg.peer.ShortString(), "control", msg.control, "why", why, "peers", len(s.peers))
 		s.drop(DroppedUnauthorized)
 		return
 	}

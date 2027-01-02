@@ -735,6 +735,7 @@ func (r *regionalRecovery) run(ctx context.Context) {
 			answered, usual = nil, answerTime{} // every carrier is cold on a new network
 			r.authority.NetworkChanged()
 		}
+		diagnosticlog.Trace("RM loop", "role", r.authority.options.Self.Role, "pair", r.pair(), "repair", r.repair.Load(), "down", r.relayDown())
 		// With no pair, park before probes and map publications. receive still answers inbound relay control.
 		r.releaseIdlePair()
 		if r.pair() == "" && !r.repair.Load() {
@@ -897,7 +898,9 @@ func (r *regionalRecovery) run(ctx context.Context) {
 				probe, stop := context.WithTimeout(sweep, regionalProbeTimeout)
 				defer stop()
 				began := time.Now()
-				if probeErr := r.engine.PrepareRelay(probe, regionalID(n.NodeID)); probeErr != nil {
+				probeErr := r.engine.PrepareRelay(probe, regionalID(n.NodeID))
+				diagnosticlog.Trace("RM prepare", "role", r.authority.options.Self.Role, "node", n.NodeID, "dial", n.DialHost(), "took", time.Since(began), "error", probeErr)
+				if probeErr != nil {
 					var fatal interface{ Fatal() bool }
 					denied := errors.As(probeErr, &fatal) && fatal.Fatal()
 					// A draining relay is leaving service, not refusing this grant: leave it at once (refusedAt makes
@@ -959,6 +962,7 @@ func (r *regionalRecovery) run(ctx context.Context) {
 		for s := range results {
 			scores, answered = append(scores, s), append(answered, s.node.NodeID)
 		}
+		diagnosticlog.Trace("RM sweep", "role", r.authority.options.Self.Role, "scores", len(scores), "failures", failures)
 		for _, n := range shortlist {
 			if stage, failed := failures[n.NodeID]; failed && stage != "retry_backoff" {
 				retries[n.NodeID] = retries[n.NodeID].failed(n, time.Now())

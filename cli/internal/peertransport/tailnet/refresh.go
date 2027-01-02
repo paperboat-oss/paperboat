@@ -338,6 +338,7 @@ func (a *Authority) refresh(ctx context.Context, client NetworkAPI, since time.T
 			}
 			return a.rejectRefusedAuthority(err)
 		}
+		diagnosticlog.Trace("RM answer", "unchanged", result.Unchanged, "base", request.BaseGeneration, "home", request.HomeRelay, "role", a.options.Self.Role)
 		if result.Unchanged {
 			if full {
 				return refused("unchanged answer to a request without a base")
@@ -408,7 +409,17 @@ func (a *Authority) refresh(ctx context.Context, client NetworkAPI, since time.T
 	}
 	// Only a renewal whose candidate set was applied too is shared with the admissions that asked before it.
 	a.refreshedSince(started)
-	return a.ApplyRelayGrants(ctx, result.RelayGrants)
+	a.mu.Lock()
+	for _, n := range a.regional.Nodes {
+		diagnosticlog.Trace("RM listed", "node", n.NodeID, "gen", a.regional.Generation, "host", n.EndpointHost, "ip", n.EndpointIPv4, "epoch", n.ProcessEpoch, "state", n.State, "observed", n.ObservedAt, "role", a.options.Self.Role)
+	}
+	if len(a.regional.Nodes) == 0 {
+		diagnosticlog.Trace("RM listed none", "gen", a.regional.Generation, "role", a.options.Self.Role)
+	}
+	a.mu.Unlock()
+	err := a.ApplyRelayGrants(ctx, result.RelayGrants)
+	diagnosticlog.Trace("RM grants", "n", len(result.RelayGrants), "error", err)
+	return err
 }
 
 // Run refreshes current authority with bounded requests. Cancellation releases
