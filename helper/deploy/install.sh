@@ -258,7 +258,8 @@ install_docker() {
 # atomically and installs: a full disk ends the installer while everything still runs.
 install_pbh() {
   # The lock of pbh's own commands (helper/cmd/pbh/one_change.go): an update that runs now must not lose its service.
-  held=0; $elevate flock -n -E 75 /run/paperboat-selfhost.lock true || held=$?
+  # Only root may read it: whoever can open the file can hold the lock.
+  held=0; (umask 077 && $elevate flock -n -E 75 /run/paperboat-selfhost.lock true) || held=$?
   [ "$held" -ne 75 ] || fail "Another pbh command is changing this machine. Wait until it is done, then run the installer again. Nothing was changed."
   if [ -f "$lib/pbh" ]; then cp "$lib/pbh" "$work/previous-pbh"; fi
   if [ -f "$lib/images.json" ]; then cp "$lib/images.json" "$work/previous-list"; fi
