@@ -373,6 +373,7 @@ func TestNativeAdmissionThatAsksPaperboatAfterAnOutageKeepsTheAssociation(t *tes
 	}
 	defer running.Close()
 	drainEcho(t, running, "before")
+	time.Sleep(200 * time.Millisecond) // idle: the echo is acknowledged, or the machine sends it again, which is data
 	machine.silent.Store(1)
 	time.Sleep(9 * time.Second)
 	machine.silent.Store(0)
