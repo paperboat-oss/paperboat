@@ -77,10 +77,6 @@ func (s keychainVaultStore) wrappingKey(ref string, create bool, lock *sharedLoc
 			return nil, err
 		}
 		// The next holder may have sealed the file with its own key by now.
-		if err := lock.Held(); err != nil {
-			clear(key)
-			return nil, err
-		}
 		if err := s.keys.Set(ref+"-wrapping-key", base64.RawURLEncoding.EncodeToString(key)); err != nil {
 			clear(key)
 			return nil, err
