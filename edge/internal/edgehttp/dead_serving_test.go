@@ -3,6 +3,7 @@ package edgehttp
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"io"
 	"net"
 	"net/http"
@@ -431,5 +432,85 @@ func TestWaitingPostIsSentOnce(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	if got := posts.Load(); got != 1 {
 		t.Fatalf("the POST was sent %d times", got)
+	}
+}
+
+// What sends new visitors to another edge: the machine was asked and answers on no connection here. A live one, however quiet,
+// and one that dials anew meanwhile do not; a question that may not wait is only asked.
+func TestNameIsSilentOnlyWhenItsMachineDoesNotAnswerHere(t *testing.T) {
+	t.Parallel()
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	tunnel := func(t *testing.T, server *datacarrier.Server) (func(context.Context) bool, func(*datacarrier.Server)) {
+		carriers, routes, rule := temporaryTunnel(t, server, "app.tunnels.example.test", "public")
+		return func(ctx context.Context) bool { return carriers.Silent(ctx, rule.Hostname, routes) }, func(redialed *datacarrier.Server) {
+			if err := carriers.AttachReplica(redialed, "key", "thumb", replicaState(rule, 1, rule.AssignmentID, "region_01", time.Millisecond, 8)); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	runtime := func(t *testing.T, server *datacarrier.Server) (func(context.Context) bool, func(*datacarrier.Server)) {
+		e := newRuntimeEdge(t)
+		e.attach(t, server)
+		return func(ctx context.Context) bool { return e.registry.Silent(ctx, e.route.Hostname) }, func(redialed *datacarrier.Server) { e.attach(t, redialed) }
+	}
+	for name, start := range map[string]func(*testing.T, *datacarrier.Server) (func(context.Context) bool, func(*datacarrier.Server)){"tunnel": tunnel, "runtime": runtime} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			live, _ := testEdgeLeaseCarrierPair(t, testEdgeLeaseIdentity(1, 1))
+			if silent, _ := start(t, live); silent(t.Context()) {
+				t.Error("a live machine is silent")
+			}
+			silent, _ := start(t, deadMachine(t, testEdgeLeaseIdentity(1, 1)))
+			if silent(ended) {
+				t.Error("silent before the machine had time to answer")
+			}
+			if !silent(t.Context()) || !silent(ended) {
+				t.Error("a dead machine is not silent")
+			}
+			silent, redial := start(t, deadMachine(t, testEdgeLeaseIdentity(1, 1)))
+			time.AfterFunc(200*time.Millisecond, func() {
+				redialed, _ := testEdgeLeaseCarrierPair(t, testEdgeLeaseIdentity(1, 1))
+				redial(redialed)
+			})
+			if silent(t.Context()) {
+				t.Error("a machine that dialed anew is silent")
+			}
+		})
+	}
+}
+
+// A TLS visitor of a name whose machine does not answer here goes to another edge that holds the name, and stays without one.
+func TestSharedTLSVisitorOfASilentNameGoesToAnotherEdge(t *testing.T) {
+	for name, held := range map[string]bool{"held elsewhere": true, "held only here": false} {
+		t.Run(name, func(t *testing.T) {
+			raw, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			here := func(string) bool { return true }
+			shared := newSharedTLSListener(raw, &takedownAuthority{}, newTunnelRoutes(t), here, "", here, nil)
+			defer shared.Close()
+			shared.silent = func(context.Context, string) bool { return true }
+			dir := &startingDir{seed: make(chan struct{})}
+			close(dir.seed)
+			dir.holds.Store(held)
+			shared.SetForwarding(ForwardHooks{Forwarder: dir})
+			go func() {
+				visitor, err := tls.Dial("tcp", raw.Addr().String(), &tls.Config{ServerName: "app.example.test", InsecureSkipVerify: true})
+				if err == nil {
+					_ = visitor.Close()
+				}
+			}()
+			if held {
+				waitFor(t, "the visitor to be passed on", func() bool { return dir.forwarded.Load() == 1 })
+				return
+			}
+			visitor, err := shared.Accept()
+			if err != nil || dir.forwarded.Load() != 0 {
+				t.Fatalf("the visitor was not served here: %v", err)
+			}
+			_ = visitor.Close()
+		})
 	}
 }

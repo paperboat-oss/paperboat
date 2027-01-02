@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/paperboat-oss/paperboat/shared/safego"
@@ -92,6 +93,7 @@ type runtimeRouteEntry struct {
 	host  string
 	done  chan struct{}
 	once  sync.Once
+	asked atomic.Bool // takeOver waits for its answer
 }
 
 func (e *runtimeRouteEntry) close() {
@@ -379,6 +381,17 @@ func (r *RuntimeRouteRegistry) HeldHosts() []string {
 func (r *RuntimeRouteRegistry) Moved(host string) bool {
 	route, ok := r.Lookup(host)
 	return ok && route.Server.Moved()
+}
+
+// Silent asks host's carriers here and reports that its machine does not answer a visitor on any. It waits for an answer no
+// longer than ctx and datacarrier.AnswerWait.
+func (r *RuntimeRouteRegistry) Silent(ctx context.Context, host string) bool {
+	answered := func() bool { return r.answers(host) }
+	if _, ok := r.Lookup(host); !ok || answered() || awaitCarrier(ctx, datacarrier.AnswerWait, answered) {
+		return false
+	}
+	route, ok := r.Lookup(host)
+	return ok && route.Server.Overdue()
 }
 
 func heldRuntimeEntry(entry *runtimeRouteEntry) bool {

@@ -398,6 +398,13 @@ func (t PrivateAccessRouteTarget) OpenPrivateAccessTargetWithLifetime(openCtx, l
 	if err != nil {
 		return nil, err
 	}
+	err = t.Carriers.awaitAnswer(openCtx, matched.AccountID, matched.TunnelID, func() error {
+		_, err := t.Carriers.routeEntries(openCtx, matched, request.RequestID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
 	return t.Carriers.openExactAssignmentWithTimeout(openCtx, lifetimeCtx, matched, request.RequestID)
 }
 

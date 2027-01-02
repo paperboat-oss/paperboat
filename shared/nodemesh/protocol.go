@@ -63,6 +63,9 @@ const (
 	// RefusalNotReady: the holder's carrier is attached but it does not serve the name yet (its server decision is
 	// not published); unlike not_holder the forwarder keeps the holder for the next visitor.
 	RefusalNotReady = "not_ready"
+	// RefusalSilent: the machine does not answer on its connection to the holder. Another holder may have a live one; with
+	// none, the forwarder asks again with Open.Wait.
+	RefusalSilent = "silent"
 )
 
 // Watch kinds: a node streams what it holds to each linked peer, as a chunked snapshot then deltas.
@@ -273,6 +276,8 @@ type Open struct {
 	// Hello is the visitor's TLS ClientHello (HTTPS keys only): the holder parses its server name, requires it to
 	// match Name and checks it can serve the name before it acks, so the forwarder can still try another holder.
 	Hello []byte `json:"hello,omitempty"`
+	// Wait: no holder has a machine that answers, so the visitor waits at this one for the machine or its redial.
+	Wait bool `json:"wait,omitempty"`
 }
 
 func (o Open) Validate() error {

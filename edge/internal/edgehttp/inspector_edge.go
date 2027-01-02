@@ -187,8 +187,11 @@ func (r *DataCarrierRouteRegistry) openInspectorStream(ctx context.Context, carr
 		return nil, ErrDataCarrierRouteInvalid
 	}
 	identity := datacarrier.Identity{AccountID: carrier.AccountID, HostID: carrier.MachineID, TunnelID: carrier.TunnelID, ConnectorID: carrier.ConnectorID, SessionID: carrier.SessionID, ProcessGeneration: carrier.ProcessGeneration, Generation: carrier.Generation}
+	entry, err := r.answering(ctx, identity)
+	if err != nil {
+		return nil, err
+	}
 	r.mu.RLock()
-	entry := r.byKey[carrierRouteIdentityKey(identity)]
 	if entry == nil || entry.server == nil || entry.identity != identity || !entry.state.Ready || entry.state.Generation != carrier.Generation {
 		r.mu.RUnlock()
 		return nil, ErrDataCarrierRouteUnavailable

@@ -250,7 +250,9 @@ type Server struct {
 	moved          atomic.Bool
 	askMu          sync.Mutex
 	answer         chan struct{} // of the last Ask, closed by the machine's answer; nil before the first
+	askedAt        time.Time
 	answeredAt     time.Time
+	unanswered     atomic.Int64 // when the first stream was opened after the machine was last heard (heardConn.now)
 	dataAccess     chan acceptResult
 	dataTerminal   chan acceptResult
 	datagrams      *udpflow.Mux
@@ -524,6 +526,11 @@ func (s *Server) openRaw(ctx context.Context) (StreamLink, error) {
 		s.releasePermit()
 		return nil, ctx.Err()
 	}
+	if link := s.heard(); link != nil {
+		if since := s.unanswered.Load(); since <= link.at.Load() {
+			s.unanswered.CompareAndSwap(since, link.now())
+		}
+	}
 	result := make(chan openResult, 1)
 	go func() {
 		raw, err := s.session.OpenStream(ctx)
@@ -631,7 +638,7 @@ func (s *Server) Ask() <-chan struct{} {
 			return s.answer
 		}
 	}
-	s.answer = make(chan struct{})
+	s.answer, s.askedAt = make(chan struct{}), time.Now()
 	go s.awaitAnswer(s.answer)
 	return s.answer
 }
@@ -655,6 +662,62 @@ func (s *Server) awaitAnswer(answer chan struct{}) {
 		case <-time.After(time.Second):
 		}
 	}
+}
+
+const (
+	// quietAfter is how long a connection is trusted after the machine was last heard on it.
+	quietAfter = 5 * time.Second
+	// AnswerWait is how long a machine has to answer before its visitors go elsewhere. A live one acknowledges every stream
+	// at once, so this is many round trips.
+	AnswerWait = time.Second
+)
+
+// Answers reports whether a visitor may be sent to the machine now. Only a visitor's question costs anything: one who finds
+// the connection quiet has the machine asked, and until it answers this is false.
+func (s *Server) Answers() bool {
+	if link := s.heard(); link != nil {
+		heard, since, now := link.at.Load(), s.unanswered.Load(), link.now()
+		if now-heard > int64(quietAfter) || since > heard && now-since > int64(AnswerWait) {
+			s.Ask()
+		}
+	}
+	return !s.Silent()
+}
+
+// heard is the link that knows when the machine was last heard, nil when the session has none.
+func (s *Server) heard() *heardConn {
+	if session, ok := s.session.(*yamuxSession); ok {
+		return session.heard
+	}
+	return nil
+}
+
+// Unresponsive gives a quiet machine AnswerWait to answer, or less when ctx ends, and reports that it has not answered for so long.
+func (s *Server) Unresponsive(ctx context.Context) bool {
+	if s == nil || s.Answers() {
+		return false
+	}
+	s.askMu.Lock()
+	answer, wait := s.answer, time.NewTimer(time.Until(s.askedAt.Add(AnswerWait)))
+	s.askMu.Unlock()
+	defer wait.Stop()
+	select {
+	case <-answer:
+	case <-wait.C:
+	case <-s.done:
+	case <-ctx.Done():
+	}
+	return s.Overdue()
+}
+
+// Overdue reports that the machine was asked AnswerWait ago or earlier and has not answered. It asks nothing.
+func (s *Server) Overdue() bool {
+	if s == nil || !s.Silent() {
+		return false
+	}
+	s.askMu.Lock()
+	defer s.askMu.Unlock()
+	return time.Since(s.askedAt) >= AnswerWait
 }
 
 // Silent reports that the machine was asked and has not answered yet.
@@ -848,25 +911,43 @@ func newYamuxSession(link io.ReadWriteCloser, config Config, client bool) (Sessi
 	yamuxConfig.MaxStreamWindowSize = max(config.StreamWindow, connectorprotocol.DataCarrierMaxStreamWindow)
 	yamuxConfig.InitialStreamWindowSize = config.StreamWindow
 	yamuxConfig.MaxIncomingStreams = uint32(config.MaximumStreams)
-	connection := asCarrierNetConn(link)
+	connection := &heardConn{Conn: asCarrierNetConn(link), start: time.Now()}
 	if client {
 		session, err := yamux.Client(connection, yamuxConfig, nil)
 		if err != nil {
 			return nil, err
 		}
-		return &yamuxSession{session: session, link: link}, nil
+		return &yamuxSession{session: session, link: link, heard: connection}, nil
 	}
 	session, err := yamux.Server(connection, yamuxConfig, nil)
 	if err != nil {
 		return nil, err
 	}
-	return &yamuxSession{session: session, link: link}, nil
+	return &yamuxSession{session: session, link: link, heard: connection}, nil
+}
+
+// heardConn notes when the peer was last heard, as the time since start.
+type heardConn struct {
+	net.Conn
+	start time.Time
+	at    atomic.Int64
+}
+
+func (c *heardConn) now() int64 { return int64(time.Since(c.start)) }
+
+func (c *heardConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.at.Store(c.now())
+	}
+	return n, err
 }
 
 type yamuxSession struct {
 	session *yamux.Session
 	// link is what the session runs over; one that knows how it ended says so (httpServerLink).
-	link io.ReadWriteCloser
+	link  io.ReadWriteCloser
+	heard *heardConn
 }
 
 // endCause says why the session ended by itself, "" when only End's own classes apply: what the link knows (an

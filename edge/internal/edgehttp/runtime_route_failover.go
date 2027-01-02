@@ -88,13 +88,42 @@ func (r *RuntimeRouteRegistry) promoteStandbyLocked(routeID string) {
 	r.byRoute[routeID] = next
 	r.byHost[next.host] = next
 	// The route stays attached here without a break, but requests wait for an answer: each of these may be dead.
-	for _, entry := range append([]*runtimeRouteEntry{next}, r.standby[routeID]...) {
-		r.askLocked(entry)
+	r.askAllLocked(next)
+}
+
+// askAllLocked asks the machine on every connection of serving's route that could take over.
+func (r *RuntimeRouteRegistry) askAllLocked(serving *runtimeRouteEntry) {
+	r.askLocked(serving)
+	for _, standby := range r.standby[serving.route.RouteID] {
+		if !standby.route.Server.DrainingNow() {
+			r.askLocked(standby)
+		}
 	}
+}
+
+// answersLocked reports whether the serving connection may take a request now; r.mu is held, for reading at least. While it is
+// silent the route's other connections are asked too.
+func (r *RuntimeRouteRegistry) answersLocked(serving *runtimeRouteEntry) bool {
+	if serving.route.Server.Answers() {
+		return true
+	}
+	r.askAllLocked(serving)
+	return false
+}
+
+// answers reports whether host's serving connection may take a request now.
+func (r *RuntimeRouteRegistry) answers(host string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	serving := r.byHost[normalizeRuntimeHost(host)]
+	return serving != nil && r.answersLocked(serving)
 }
 
 // askLocked lets entry take requests once its machine has answered.
 func (r *RuntimeRouteRegistry) askLocked(entry *runtimeRouteEntry) {
+	if !entry.asked.CompareAndSwap(false, true) {
+		return
+	}
 	answer := entry.route.Server.Ask()
 	go func() {
 		defer safego.Report()
@@ -111,6 +140,7 @@ func (r *RuntimeRouteRegistry) askLocked(entry *runtimeRouteEntry) {
 func (r *RuntimeRouteRegistry) takeOver(entry *runtimeRouteEntry) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	entry.asked.Store(false)
 	routeID := entry.route.RouteID
 	serving, i := r.byRoute[routeID], slices.Index(r.standby[routeID], entry)
 	if serving == nil || i < 0 || entry.route.Server.DrainingNow() {
@@ -163,7 +193,7 @@ func (r *RuntimeRouteRegistry) candidates(host string) []runtimeCandidate {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	serving := r.byHost[normalizeRuntimeHost(host)]
-	if serving == nil || serving.route.Server.Silent() {
+	if serving == nil || !r.answersLocked(serving) {
 		return nil
 	}
 	out := []runtimeCandidate{serving.candidate()}

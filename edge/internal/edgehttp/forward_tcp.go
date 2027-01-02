@@ -54,6 +54,9 @@ func (p *PublicTCPListeners) InjectTCP(conn net.Conn, port nodemesh.EntryPort) e
 		return err
 	}
 	decision, ok := localPublicTCPDecision(decisions, port)
+	if ok {
+		decision = p.visitorDecision(ctx, decision)
+	}
 	if !ok || !p.cfg.Routes.carrierFor(decision) {
 		return errNoPublicTCPTunnel
 	}
