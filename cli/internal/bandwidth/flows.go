@@ -571,14 +571,21 @@ func (r *Recorder) flowsExport() flowState {
 	return state
 }
 
-// flowsImport restores a persisted flow log when the recorder opens. The streams of every flow still open died with
+// flowsImport takes in the persisted flow log of a recorder that ended. The streams of every flow still open died with
 // the previous process: each ends at its last_seen as host_restarted. Imported flows are final (never merged again).
 func (r *Recorder) flowsImport(s flowState) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.revision++
 	r.addDroppedLocked(min(max(s.Dropped, 0), nativeflow.MaxDropped)) // a file's count is bounded like a batch's
+	known := make(map[string]bool, len(r.flows.entries))
+	for e := range r.flows.entries {
+		known[e.flow.ID] = true
+	}
 	for _, f := range s.Flows {
+		if f.ID != "" && known[f.ID] {
+			continue // taken over before, when its file could not be removed
+		}
 		// A row's count is bounded like the file's, so the sum can never wrap negative: the server refuses a batch
 		// with a negative or oversized dropped count and the upload would retry it forever.
 		f.Count = int(min(max(int64(f.Count), 1), nativeflow.MaxDropped))

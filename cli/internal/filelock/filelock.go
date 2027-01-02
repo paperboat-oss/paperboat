@@ -4,6 +4,9 @@ package filelock
 
 import (
 	"context"
+	"errors"
+	"os"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -23,6 +26,31 @@ func Briefly(path string) func() {
 		return func() {}
 	}
 	return func() { _ = release() }
+}
+
+// ErrHeld is Try's answer for a lock that another holds.
+var ErrHeld = errors.New("the file lock is held")
+
+// Try is Lock without a wait.
+func Try(path string) (func() error, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	release, err := Lock(ctx, path)
+	if errors.Is(err, context.Canceled) {
+		return nil, ErrHeld
+	}
+	return release, err
+}
+
+// Remove gives a lock from Lock or Try back and removes its file.
+func Remove(path string, release func() error) {
+	if runtime.GOOS == "windows" { // removes no open file, and so none that another holds by now
+		_ = release()
+		_ = os.Remove(path)
+		return
+	}
+	_ = os.Remove(path) // while it is held: a waiter then opens the next one
+	_ = release()
 }
 
 // Lock takes the exclusive lock on path (creating it 0600) and returns the release function. It waits until ctx

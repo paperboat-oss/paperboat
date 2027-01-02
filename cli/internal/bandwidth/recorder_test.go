@@ -468,3 +468,44 @@ func TestTwoRecordersShareTheStateFile(t *testing.T) {
 		t.Fatalf("delivered %v, want the old worker's 150 and 30 and the new one's 10", got)
 	}
 }
+
+// A new worker that carries nothing still delivers what the old one could not report when it ended.
+func TestIdleRecorderTakesOverWhatAnotherLeft(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.json")
+	oldSink, sink := &testSink{}, &testSink{}
+	old, err := Open(path, oldSink, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := Open(path, sink, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = next.Close(context.Background()) })
+	if err := next.Flush(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	oldSink.mu.Lock()
+	oldSink.fail = true
+	oldSink.mu.Unlock()
+	old.add(Binding{AccessSessionID: "old", StreamID: "session", Consumer: "terminal"}, Path{Mode: "direct"}, 40, true, time.Now().UTC())
+	if err := old.Close(t.Context()); err == nil {
+		t.Fatal("the unreachable server took the last report")
+	}
+	now := time.Now()
+	next.tick(t.Context(), now.Add(leftInterval/2))
+	if len(sink.reports) != 0 {
+		t.Fatal("an idle recorder reported before it looked")
+	}
+	for range 2 {
+		now = now.Add(leftInterval + time.Second)
+		next.tick(t.Context(), now)
+	}
+	var got int64
+	for _, report := range sink.reports {
+		got += report.UploadBytes
+	}
+	if len(sink.reports) != 1 || got != 40 {
+		t.Fatalf("delivered %d bytes in %d counters, want the old worker's 40", got, len(sink.reports))
+	}
+}

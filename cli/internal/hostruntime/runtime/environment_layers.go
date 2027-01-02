@@ -219,6 +219,7 @@ type layerAnswer struct {
 	moves  int64  // when the lookup was sent: an answer from before a move is not used (current)
 	// restored: from before this process started, so it may be old; a launch gives Paperboat its whole budget first.
 	restored bool
+	asked    time.Time // zero when restored
 }
 
 // current: the machine has not changed workspace since. One from before a restart counts until this process hears where
@@ -237,6 +238,7 @@ type layerLookup struct {
 	err    error
 	order  uint64       // of sending
 	moves  int64        // at sending
+	asked  time.Time    // when it was sent, to order it with those of another worker
 	next   *layerLookup // guarded by lookupMu
 }
 
@@ -333,7 +335,7 @@ func (s *layerEnvironmentService) sendLayerLookup(launch context.Context, bindin
 	}
 	s.lookups[binding] = lookup
 	s.lookupOrder++
-	lookup.order, lookup.moves = s.lookupOrder, s.moves()
+	lookup.order, lookup.moves, lookup.asked = s.lookupOrder, s.moves(), time.Now()
 	close(lookup.sent)
 	go s.runLayerLookup(launch, environmentBudget(s.transport), binding, lookup)
 }
@@ -363,6 +365,7 @@ func (s *layerEnvironmentService) runLayerLookup(launch context.Context, budget 
 	defer slow.Stop()
 	lookup.err = s.registerLayerRecipient(ctx)
 	if lookup.err == nil {
+		lookup.asked = time.Now()
 		lookup.bundle, lookup.err = s.fetchLayerContext(ctx, binding)
 	}
 	s.lookupMu.Lock()
@@ -371,15 +374,16 @@ func (s *layerEnvironmentService) runLayerLookup(launch context.Context, budget 
 	// A slow lookup's answer never replaces that of one sent after it.
 	_, ended := environmentAccessEnded(lookup.err)
 	answered := lookup.err == nil || ended || envinject.LaunchNoticeFor(lookup.err) == envinject.LaunchNoticePending && !environmentUnanswered(lookup.err)
-	if answered && lookup.order > s.lastLayers[binding].order {
+	newest := answered && lookup.order > s.lastLayers[binding].order
+	if newest {
 		if s.lastLayers == nil {
 			s.lastLayers = map[envinject.LaunchContext]layerAnswer{}
 		}
-		s.lastLayers[binding] = layerAnswer{bundle: lookup.bundle, err: lookup.err, order: lookup.order, moves: lookup.moves}
+		s.lastLayers[binding] = layerAnswer{bundle: lookup.bundle, err: lookup.err, order: lookup.order, moves: lookup.moves, asked: lookup.asked}
 	}
 	s.lookupMu.Unlock()
-	if answered {
-		s.keepAnswer(binding, lookup.err != nil)
+	if newest {
+		s.keepAnswer(binding, lookup.asked, lookup.err != nil)
 	}
 	s.lookupMu.Lock()
 	defer s.lookupMu.Unlock()
