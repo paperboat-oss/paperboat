@@ -159,3 +159,38 @@ VALUES('control_plane_signed',$1,$2,$3,$4,$1,'https://machine.invalid',$1,ARRAY[
 		})
 	}
 }
+
+// A suspension that is over by now ends the terminals of those who were let in by the suspended team. An owner who has the machine
+// without that team, as their own or through another team, only shared the terminal with it and keeps it.
+func TestASuspensionEndsOnlyTerminalsReachedThroughTheTeamPostgres(t *testing.T) {
+	f := newWorkspaceMachineFixture(t)
+	mate := addTeammate(t, f)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := f.store.SQL().ExecContext(f.ctx, query, args...); err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+	}
+	own, theirs, lent := "su_own_"+f.suffix, "su_mate_"+f.suffix, "su_lent_"+f.suffix
+	exec(`INSERT INTO user_machine_terminal_sessions(id,user_machine_id,owner_account,owner_team_id,name,desired_state,runtime_state) VALUES
+($1,$4,$5,NULL,'own','open','running'),($2,$4,$6,$7,'theirs','open','running'),($3,$4,$6,$7,'lent','open','running')`, own, theirs, lent, f.machine, f.account, mate, f.teamOne)
+	exec(`UPDATE terminal_browser_access_policies SET audience='team',team_id=CASE WHEN terminal_session_id=$3 THEN $5 ELSE $4 END WHERE terminal_session_id IN ($1,$2,$3)`, own, theirs, lent, f.teamOne, f.teamTwo)
+	for _, team := range []string{f.teamOne, f.teamTwo} {
+		exec(`UPDATE teams SET suspended=true,suspended_at=now(),suspended_by=owner_account,generation=generation+1 WHERE team_id=$1`, team)
+		exec(`UPDATE teams SET suspended=false,suspended_at=NULL,suspended_by=NULL,generation=generation+1 WHERE team_id=$1`, team)
+	}
+	for _, c := range []struct {
+		name, account, terminal string
+		ends                    bool
+	}{
+		{"the owner's on their own machine", f.account, own, false},
+		{"somebody the team lets watch it", mate, own, true},
+		{"a member's on a machine that the team gives them", mate, theirs, true},
+		{"a member's shared with another team, which was suspended", mate, lent, false},
+	} {
+		decision, err := f.service.ResolveTerminalBrowserRole(f.ctx, c.account, c.terminal)
+		if err != nil || decision.SuspendedGeneration > 0 != c.ends {
+			t.Errorf("%s: %+v, %v", c.name, decision, err)
+		}
+	}
+}

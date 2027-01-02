@@ -128,7 +128,7 @@ type TerminalBrowserDecision struct {
 	PolicyGeneration     uint64              `json:"policy_generation"`
 	TeamID               string              `json:"team_id,omitempty"`
 	TeamGeneration       uint64              `json:"team_generation,omitempty"`
-	SuspendedGeneration  uint64              `json:"-"` // the team's number when it was last suspended
+	SuspendedGeneration  uint64              `json:"-"` // the team's number when it was last suspended; 0 for an owner who has the machine without that team
 	MembershipGeneration uint64              `json:"membership_generation,omitempty"`
 	BindingGeneration    uint64              `json:"binding_generation,omitempty"`
 }
@@ -276,7 +276,9 @@ SELECT s.id,s.owner_account,m.user_id,coalesce(s.owner_team_id,'personal'),m.id,
        actor.primary_email,actor.email_verified,
        p.audience,coalesce(p.team_id,''),p.allowed_emails,p.interactive_emails,p.generation,
        (s.owner_account=actor.id),
-       coalesce(tm.active,false),coalesce(team_paid_entitled(p.team_id),false),coalesce(team_member_sso_ok(p.team_id,actor.id),false),coalesce(t.generation,0),coalesce(t.suspended_generation,0),coalesce(tm.membership_generation,0),coalesce(b.generation,0),coalesce(owner_member.active,false),
+       coalesce(tm.active,false),coalesce(team_paid_entitled(p.team_id),false),coalesce(team_member_sso_ok(p.team_id,actor.id),false),coalesce(t.generation,0),
+       CASE WHEN s.owner_account<>actor.id OR NOT (m.user_id=actor.id AND m.owner_team_id IS NULL) AND team_machine_capability_allowed(actor.id,p.team_id,m.id,'terminal')
+        THEN coalesce(t.suspended_generation,0) ELSE 0 END,coalesce(tm.membership_generation,0),coalesce(b.generation,0),coalesce(owner_member.active,false),
        CASE WHEN s.owner_account=actor.id THEN '' ELSE coalesce(terminal_policy_role(actor.id,s.id,CASE WHEN p.audience='team' THEN p.team_id END),'') END
 FROM user_machine_terminal_sessions s
 JOIN user_machines m ON m.id=s.user_machine_id AND m.deleted_at IS NULL AND m.revoked_at IS NULL

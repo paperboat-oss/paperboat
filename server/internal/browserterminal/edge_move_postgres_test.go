@@ -40,7 +40,7 @@ func (hostSnapshotAuthorizer) SnapshotProcess(context.Context, Decision) (int64,
 // activation and browser terminal decision: the route's applied edge moves while the terminal is attached on the
 // first edge; the terminal stays through two rechecks; revoking the machine still ends it within one.
 func TestHeldBrowserTerminalSurvivesItsRouteMovingEdgesPostgres(t *testing.T) {
-	testHeldBrowserTerminal(t, nil, func(exec func(string, ...any), account, machine string) {
+	testHeldBrowserTerminal(t, nil, func(exec func(string, ...any), account, machine string, _ func(string)) {
 		exec(`UPDATE user_machines SET revoked_at=now() WHERE id=$1`, machine)
 	})
 }
@@ -48,29 +48,44 @@ func TestHeldBrowserTerminalSurvivesItsRouteMovingEdgesPostgres(t *testing.T) {
 // A member's shell on a team machine stayed open and operating after they were removed from the team: the 2 s recheck
 // asked only whether the terminal was theirs.
 func TestHeldBrowserTerminalEndsWhenItsOwnerLeavesTheTeamPostgres(t *testing.T) {
-	testHeldBrowserTerminal(t, onATeamMachine(t), func(exec func(string, ...any), account, machine string) {
+	testHeldBrowserTerminal(t, sharedWithATeam(t, true), func(exec func(string, ...any), account, machine string, _ func(string)) {
 		exec(`UPDATE team_members SET active=false,membership_generation=membership_generation+1 WHERE account_id=$1`, account)
 	})
 }
 
 // Suspended and back between two rechecks: no recheck saw the team suspended, and the terminal ends all the same.
 func TestHeldBrowserTerminalEndsWhenItsTeamWasSuspendedMeanwhilePostgres(t *testing.T) {
-	testHeldBrowserTerminal(t, onATeamMachine(t), func(exec func(string, ...any), account, machine string) {
+	testHeldBrowserTerminal(t, sharedWithATeam(t, true), func(exec func(string, ...any), account, machine string, _ func(string)) {
 		exec(`UPDATE teams SET suspended=true,suspended_at=now(),suspended_by=owner_account,generation=generation+1 WHERE owner_account=$1`, account)
 		exec(`UPDATE teams SET suspended=false,suspended_at=NULL,suspended_by=NULL,generation=generation+1 WHERE owner_account=$1`, account)
 	})
 }
 
-// onATeamMachine makes the held terminal's machine one of a paid team, and opens the terminal to that team.
-func onATeamMachine(t *testing.T) func(*db.DB, func(string, ...any), string, string) {
+// The owner's terminal on their own machine stays while the team it is shared with is suspended, and when that is lifted.
+func TestHeldBrowserTerminalOnItsOwnersMachineStaysWhenItsTeamIsSuspendedPostgres(t *testing.T) {
+	testHeldBrowserTerminal(t, sharedWithATeam(t, false), func(exec func(string, ...any), account, machine string, heartbeat func(string)) {
+		exec(`UPDATE teams SET suspended=true,suspended_at=now(),suspended_by=owner_account,generation=generation+1 WHERE owner_account=$1`, account)
+		heartbeat("the team was suspended (1st recheck)")
+		heartbeat("the team was suspended (2nd recheck)")
+		exec(`UPDATE teams SET suspended=false,suspended_at=NULL,suspended_by=NULL,generation=generation+1 WHERE owner_account=$1`, account)
+		heartbeat("the suspension was lifted (1st recheck)")
+		heartbeat("the suspension was lifted (2nd recheck)")
+		exec(`UPDATE user_machines SET revoked_at=now() WHERE id=$1`, machine)
+	})
+}
+
+// sharedWithATeam opens the held terminal to a paid team; the machine is the team's too, or stays its owner's.
+func sharedWithATeam(t *testing.T, teamMachine bool) func(*db.DB, func(string, ...any), string, string) {
 	return func(database *db.DB, exec func(string, ...any), account, machine string) {
 		team := account + "-team"
 		exec(`INSERT INTO teams(team_id,owner_account,generation) VALUES($1,$2,1)`, team, account)
 		exec(`INSERT INTO team_members(team_id,account_id,membership_generation,role,active) VALUES($1,$2,1,'member',true)`, team, account)
 		exec(`INSERT INTO billing_workspaces(id,team_id,state,product_code,quantity,period_start,period_end) VALUES($1,$1,'active','team-pro',2,now()-interval '1 hour',now()+interval '1 hour')`, team)
-		exec(`UPDATE user_machines SET owner_team_id=$2 WHERE id=$1`, machine, team)
-		exec(`INSERT INTO team_resource_bindings(team_id,resource_kind,resource_id,owner_account,active,generation) VALUES($1,'machine',$2,$3,true,1)`, team, machine, account)
-		teamstest.SetMachineAccess(t, database, team, machine, "", "terminal")
+		if teamMachine {
+			exec(`UPDATE user_machines SET owner_team_id=$2 WHERE id=$1`, machine, team)
+			exec(`INSERT INTO team_resource_bindings(team_id,resource_kind,resource_id,owner_account,active,generation) VALUES($1,'machine',$2,$3,true,1)`, team, machine, account)
+			teamstest.SetMachineAccess(t, database, team, machine, "", "terminal")
+		}
 		exec(`UPDATE terminal_browser_access_policies SET audience='team',team_id=$1 WHERE terminal_session_id IN (SELECT id FROM user_machine_terminal_sessions WHERE user_machine_id=$2)`, team, machine)
 		t.Cleanup(func() {
 			for _, query := range []string{`UPDATE user_machines SET owner_team_id=NULL WHERE owner_team_id=$1`, `DELETE FROM team_resource_bindings WHERE team_id=$1`, `DELETE FROM billing_workspaces WHERE team_id=$1`, `DELETE FROM team_members WHERE team_id=$1`, `DELETE FROM teams WHERE team_id=$1`} {
@@ -82,7 +97,7 @@ func onATeamMachine(t *testing.T) func(*db.DB, func(string, ...any), string, str
 
 // testHeldBrowserTerminal holds a browser terminal over a move of its route; setup prepares the machine before it is
 // attached, and end must close it within one recheck.
-func testHeldBrowserTerminal(t *testing.T, setup func(*db.DB, func(string, ...any), string, string), end func(func(string, ...any), string, string)) {
+func testHeldBrowserTerminal(t *testing.T, setup func(*db.DB, func(string, ...any), string, string), end func(func(string, ...any), string, string, func(string))) {
 	dsn := os.Getenv("PAPERBOAT_TEST_DATABASE_DSN")
 	if dsn == "" {
 		t.Skip("requires isolated PostgreSQL")
@@ -258,7 +273,7 @@ VALUES($1,'default','1.0',$2,'ready',true,now(),$3,$3,ARRAY['edge']::text[],ARRA
 	heartbeat("the route moved to another edge (2nd recheck)")
 
 	// Losing the access still wins: the next recheck ends the terminal.
-	end(exec, account, machine)
+	end(exec, account, machine, heartbeat)
 	readCtx, done := context.WithTimeout(ctx, 3*time.Second)
 	defer done()
 	for {
