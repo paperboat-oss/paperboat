@@ -46,7 +46,7 @@ func writeTask(dir string, report installation.TaskReport) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(taskFile(dir)), 0o700); err != nil {
+	if err := makeUpdateDir(filepath.Dir(taskFile(dir))); err != nil {
 		return err
 	}
 	return containers.WritePrivateFile(taskFile(dir), data)
@@ -339,7 +339,10 @@ func updateTask(ctx context.Context, o updateTaskOptions, out io.Writer) error {
 	// The server never tries a version again that failed. Without a last word it still wants the task, and the service starts it again.
 	later := func(err error) error {
 		if errors.As(err, new(machineBusy)) {
-			return errors.Join(err, os.Remove(taskFile(dir)))
+			if gone := os.Remove(taskFile(dir)); !errors.Is(gone, os.ErrNotExist) {
+				err = errors.Join(err, gone)
+			}
+			return err
 		}
 		return fail(err)
 	}

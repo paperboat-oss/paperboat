@@ -83,10 +83,18 @@ var errUpdateRuns = commandError("another update of this machine runs; wait for 
 // updateLockPath is replaced by tests.
 var updateLockPath = func(dir string) string { return filepath.Join(dir, "update", "lock") }
 
+// makeUpdateDir makes <state>/update, but never the state folder: without that one, pbh was uninstalled meanwhile.
+func makeUpdateDir(path string) error {
+	if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return nil
+}
+
 // lockUpdate lets one update at a time change this machine. The system releases it when the process dies.
 func lockUpdate(dir string) (unlock func(), err error) {
 	path := updateLockPath(dir)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := makeUpdateDir(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
 	lock, err := tryLock(path, updateCommandName)
