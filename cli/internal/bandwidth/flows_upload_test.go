@@ -56,7 +56,7 @@ func openFlowRecorder(t *testing.T, dir string, sink Sink) *Recorder {
 func TestFlowStatePersistsInItsOwnFile(t *testing.T) {
 	advance := setFlowClock(t, minuteStart)
 	dir := t.TempDir()
-	r := openFlowRecorder(t, dir, &flowSink{})
+	r := openFlowRecorder(t, dir, &flowSink{fail: true})
 	r.Denied("acct", "ep", "terminal", "", "scope", directly)
 	if err := r.Close(context.Background()); err != nil {
 		t.Fatal(err)
@@ -266,5 +266,72 @@ func TestUploadsWaitOutRetryAfter(t *testing.T) {
 			t.Fatalf("Retry-After %v: flow upload not held for exactly %v", tc.retryAfter, tc.held)
 		}
 		_ = r.Close(context.Background())
+	}
+}
+
+func sentFlows(sinks ...*flowSink) map[string]int {
+	sent := map[string]int{}
+	for _, sink := range sinks {
+		sink.mu.Lock()
+		for _, batch := range sink.batches {
+			for _, flow := range batch.Flows {
+				sent[flow.PeerEndpointID+" "+flow.CloseReason]++
+			}
+		}
+		sink.mu.Unlock()
+	}
+	return sent
+}
+
+// During an update the old and the new worker each log their own connections. The old one sends its last rows when it
+// closes; what it could not send the new one takes over, and no row is sent twice or ended while its stream is open.
+func TestTwoRecordersKeepTheirFlows(t *testing.T) {
+	for _, offline := range []bool{false, true} {
+		advance := setFlowClock(t, minuteStart)
+		dir := t.TempDir()
+		oldSink, sink := &flowSink{fail: offline}, &flowSink{}
+		old := openFlowRecorder(t, dir, oldSink)
+		stream := old.Wrap(echoConn{}, Binding{AccessSessionID: "a", StreamID: "s", Consumer: "terminal", PeerEndpointID: "long"}, relay)
+		_, _ = stream.Read(make([]byte, 9))
+		if err := old.persistFlows(); err != nil {
+			t.Fatal(err)
+		}
+		next := openFlowRecorder(t, dir, sink)
+		next.Denied("acct", "new", "terminal", "", "scope", directly)
+		if err := next.persistFlows(); err != nil {
+			t.Fatal(err)
+		}
+		advance(10 * time.Minute)
+		next.takeLeft()
+		if flows, _, _ := pending(t, next); len(flows) != 1 {
+			t.Fatalf("the new worker took rows of a living one: %+v", flows)
+		}
+		old.Denied("acct", "short", "terminal", "", "scope", directly)
+		_ = stream.Close()
+		if err := old.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got := sentFlows(oldSink); !offline && (len(got) != 2 || got["long closed"] != 1 || got["short closed"] != 1) {
+			t.Fatalf("the old worker sent %v at its end", got)
+		}
+		now := time.Now().Add(leftInterval)
+		next.tick(t.Context(), now)
+		next.tick(t.Context(), now.Add(leftInterval))
+		if err := next.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		after := openFlowRecorder(t, dir, sink)
+		if flows, dropped, _ := pending(t, after); len(flows) != 0 || dropped != 0 {
+			t.Fatalf("left after everything was sent: %+v, %d dropped", flows, dropped)
+		}
+		if err := after.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got := sentFlows(oldSink, sink); len(got) != 3 || got["long closed"] != 1 || got["short closed"] != 1 || got["new closed"] != 1 {
+			t.Fatalf("offline=%v: sent %v, want each row once", offline, got)
+		}
+		if left, _ := filepath.Glob(filepath.Join(dir, "usage-flows-*")); len(left) != 0 {
+			t.Fatalf("left behind: %v", left)
+		}
 	}
 }

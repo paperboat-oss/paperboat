@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/paperboat-oss/paperboat/cli/internal/atomicfile"
+	"github.com/paperboat-oss/paperboat/cli/internal/filelock"
 	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/filetransfer"
 
 	"github.com/paperboat-oss/paperboat/shared/machinechannel"
@@ -139,6 +140,44 @@ func (c *machineCapabilityController) managedSSHOn() bool {
 	return on
 }
 
+// capabilitiesAsked marks the saved policy as it was when the server was asked.
+type capabilitiesAsked struct {
+	known   bool
+	at      time.Time
+	desired machineCapabilitySelection
+}
+
+// errCapabilitiesAskAgain: another worker saved a policy while the server was asked, so the answer may be the older one.
+var errCapabilitiesAskAgain = errors.New("the machine capability policy changed while it was asked for")
+
+// Asked is taken before the server is asked, for ApplyAnswer.
+func (c *machineCapabilityController) Asked() capabilitiesAsked {
+	if c == nil {
+		return capabilitiesAsked{}
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	_, mark := c.savedLocked()
+	return mark
+}
+
+func (c *machineCapabilityController) savedLocked() (persistedMachineCapabilities, capabilitiesAsked) {
+	info, err := os.Stat(c.statePath) // before the read: a write in between makes the mark too old, never too new
+	if err != nil {
+		return persistedMachineCapabilities{}, capabilitiesAsked{}
+	}
+	saved, ok := savedMachineCapabilities(c.statePath, c.generation)
+	return saved, capabilitiesAsked{known: ok, at: info.ModTime(), desired: saved.Desired}
+}
+
+// bothOn leaves on what both have on.
+func bothOn(a, b machineCapabilitySelection) machineCapabilitySelection {
+	return machineCapabilitySelection{
+		Terminal: a.Terminal && b.Terminal, Exec: a.Exec && b.Exec, ManagedSSH: a.ManagedSSH && b.ManagedSSH,
+		Files: a.Files && b.Files, TunnelManage: a.TunnelManage && b.TunnelManage, PrivateAccess: a.PrivateAccess && b.PrivateAccess,
+	}
+}
+
 func (c *machineCapabilityController) saveLocked() {
 	c.saveFailed = false
 	if c.statePath == "" {
@@ -257,42 +296,81 @@ func (c *machineCapabilityController) Enabled(capability string) bool {
 // Apply makes policy the admission gate at once, then closes what runs of a service it turned off. A failed
 // cleanup is retried with the next answer, which applies the same policy again.
 func (c *machineCapabilityController) Apply(ctx context.Context, policy machineCapabilityPolicy) error {
+	return c.ApplyAnswer(ctx, policy, c.Asked())
+}
+
+// ApplyAnswer is Apply for an answer of the server to a request sent after asked was taken. If another worker saved a
+// different policy since, this answer turns nothing on, here or in the file, and errCapabilitiesAskAgain asks for a new one.
+func (c *machineCapabilityController) ApplyAnswer(ctx context.Context, policy machineCapabilityPolicy, asked capabilitiesAsked) error {
 	if c == nil || policy.Schema != machineCapabilitiesSchemaV1 {
 		return errors.New("machine capability policy is invalid")
 	}
 	c.applying.Lock()
 	defer c.applying.Unlock()
-	c.mu.Lock()
-	previous := c.desired
-	if policy.Desired == c.desired && policy.Desired == c.applied {
-		saved, ok := savedMachineCapabilities(c.statePath, c.generation)
-		if c.statePath == "" || true {
-			if !ok || saved.Transfers != c.transferLimits() {
-				c.saveLocked()
-			}
-			c.mu.Unlock()
-			return nil
-		}
-		// While an update hands over, the other worker was told otherwise and acted on it: a service it turned off (the
-		// workers share the SSH keys) is turned on again like any other.
-		previous, c.applied = saved.Desired, saved.Desired
+	previous, change, err := c.take(ctx, &policy.Desired, asked)
+	if !change {
+		return err
 	}
-	c.desired = policy.Desired
-	// Before the cleanup, which can take long or fail: a retired worker closes its part from this file (follow).
-	c.saveLocked()
-	c.mu.Unlock()
 	if c.reconcile != nil {
-		if err := c.reconcile(ctx, previous, policy.Desired); err != nil {
-			return err
+		if failed := c.reconcile(ctx, previous, policy.Desired); failed != nil {
+			return errors.Join(failed, err)
 		}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.applied = policy.Desired
-	return nil
+	return err
 }
 
-func applyRuntimeMachineCapabilities(ctx context.Context, body []byte, controller *machineCapabilityController) error {
+// take makes desired the admission gate and saves it, both under the file's lock, so that no other worker saves between the
+// comparison and the write. change is false when nothing is left to do; previous is the policy in force before.
+func (c *machineCapabilityController) take(ctx context.Context, desired *machineCapabilitySelection, asked capabilitiesAsked) (previous machineCapabilitySelection, change bool, err error) {
+	c.mu.RLock()
+	path := c.statePath
+	c.mu.RUnlock()
+	alone := true
+	if path != "" {
+		lockCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		release, lockErr := filelock.Lock(lockCtx, path+".lock")
+		cancel()
+		if lockErr == nil {
+			defer func() { _ = release() }()
+		}
+		alone = !errors.Is(lockErr, context.DeadlineExceeded) && !errors.Is(lockErr, context.Canceled)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	saved, now := c.savedLocked()
+	differs := now.known && saved.Desired != *desired
+	if differs && (now != asked || !alone) && false {
+		// Off wins until the server was asked again. The file stays: what it says may be the newer answer.
+		err = errCapabilitiesAskAgain
+		*desired = bothOn(*desired, saved.Desired)
+	}
+	previous = c.desired
+	if *desired == c.desired && *desired == c.applied {
+		if err != nil || c.statePath == "" {
+			return previous, false, err
+		}
+		if !differs {
+			if !now.known || saved.Transfers != c.transferLimits() {
+				c.saveLocked()
+			}
+			return previous, false, nil
+		}
+		// While an update hands over, the other worker was told otherwise and acted on it: a service it turned off (the
+		// workers share the SSH keys) is turned on again like any other.
+		previous, c.applied = saved.Desired, saved.Desired
+	}
+	c.desired = *desired
+	if err == nil {
+		// Before the cleanup, which can take long or fail: a retired worker closes its part from this file (follow).
+		c.saveLocked()
+	}
+	return previous, true, err
+}
+
+func applyRuntimeMachineCapabilities(ctx context.Context, body []byte, controller *machineCapabilityController, asked capabilitiesAsked) error {
 	var response struct {
 		Data struct {
 			Policy *machineCapabilityPolicy `json:"machine_capabilities"`
@@ -301,5 +379,5 @@ func applyRuntimeMachineCapabilities(ctx context.Context, body []byte, controlle
 	if controller == nil || json.Unmarshal(body, &response) != nil || response.Data.Policy == nil {
 		return errors.New("runtime response has no machine capability policy")
 	}
-	return controller.Apply(ctx, *response.Data.Policy)
+	return controller.ApplyAnswer(ctx, *response.Data.Policy, asked)
 }

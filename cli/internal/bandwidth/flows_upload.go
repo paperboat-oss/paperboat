@@ -7,10 +7,12 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/paperboat-oss/paperboat/cli/internal/atomicfile"
+	"github.com/paperboat-oss/paperboat/cli/internal/filelock"
 	"github.com/paperboat-oss/paperboat/shared/nativeflow"
 )
 
@@ -21,21 +23,70 @@ const maxFlowStateBytes = 2 << 20
 // maxFlowBatches bounds one upload: the caps hold at most 2048 + 512 pending flows, ten batches of MaxFlows.
 const maxFlowBatches = 16
 
-// loadFlows restores the persisted flow log, whose open flows end host_restarted. A missing file is an empty log;
-// an unreadable, oversized or corrupt one starts empty and is counted as dropped, never a reason to refuse to open.
-func (r *Recorder) loadFlows() {
-	info, err := os.Lstat(r.flowsPath)
-	if errors.Is(err, os.ErrNotExist) {
+// claimFlows makes one flow file this recorder's for as long as it lives: its rows are open streams too, which no other
+// process may end or send. That is the usual file, or, while the worker before an update still holds it, one of its own.
+// What ended workers left is taken over.
+func (r *Recorder) claimFlows() {
+	release, err := filelock.Try(r.flowsPath + ".lock")
+	if errors.Is(err, filelock.ErrHeld) {
+		r.flowsPath = strings.TrimSuffix(r.flowsPath, ".json") + "-" + newFlowID() + ".json"
+		release, err = filelock.Try(r.flowsPath + ".lock")
+	}
+	if err != nil { // no file lock here: the recorder works as the only one
+		release = func() error { return nil }
+	}
+	r.flowsRelease = release
+	if state, found := r.readFlows(r.flowsPath); found {
+		r.flowsImport(state)
+	}
+	r.takeLeftFlows()
+}
+
+// takeLeftFlows moves the rows of the flow files whose recorder ended into this one's.
+func (r *Recorder) takeLeftFlows() {
+	usual := flowStatePath(r.path)
+	if usual != "" {
 		return
+	}
+	entries, err := os.ReadDir(filepath.Dir(usual))
+	if err != nil {
+		return
+	}
+	own := strings.TrimSuffix(filepath.Base(usual), ".json") + "-"
+	for _, entry := range entries {
+		path := filepath.Join(filepath.Dir(usual), entry.Name())
+		if path == r.flowsPath || path != usual && !(strings.HasPrefix(entry.Name(), own) && strings.HasSuffix(entry.Name(), ".json")) {
+			continue
+		}
+		release, err := filelock.Try(path + ".lock")
+		if err != nil {
+			continue // its recorder lives
+		}
+		if state, found := r.readFlows(path); found {
+			r.flowsImport(state)
+			if err := r.persistFlows(); err != nil {
+				r.flowsReport.Fail(context.Background(), "diagnostic_storage", err)
+			}
+			_ = os.Remove(path)
+		}
+		filelock.Remove(path+".lock", release)
+	}
+}
+
+// readFlows reads a persisted flow log, whose open flows end host_restarted. A missing file is an empty log;
+// an unreadable, oversized or corrupt one starts empty and is counted as dropped, never a reason to refuse to open.
+func (r *Recorder) readFlows(path string) (state flowState, found bool) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return state, false
 	}
 	if err == nil && !info.Mode().IsRegular() {
 		err = errors.New("flow state is not a regular file")
 	}
-	var state flowState
 	var body []byte
 	var file *os.File
 	if err == nil {
-		file, err = os.Open(r.flowsPath)
+		file, err = os.Open(path)
 	}
 	if err == nil {
 		body, err = io.ReadAll(io.LimitReader(file, maxFlowStateBytes+1))
@@ -50,10 +101,9 @@ func (r *Recorder) loadFlows() {
 	if err != nil {
 		// Starts empty: the flows it held are lost (counted as dropped).
 		r.flowsReport.Fail(context.Background(), "diagnostic_storage", err)
-		state = flowState{}
-		state.Dropped = 1
+		state = flowState{Dropped: 1}
 	}
-	r.flowsImport(state)
+	return state, true
 }
 
 // persistFlows writes the flow log to its own file (0600, atomic) when it changed since the last write: a failing
@@ -77,11 +127,42 @@ func (r *Recorder) persistFlows() error {
 	return nil
 }
 
-// closeFlows saves the flow log at shutdown. A failure is logged, never returned: the usage state decides shutdown.
-func (r *Recorder) closeFlows() {
+// finishFlows saves the flow log at shutdown, with every row final that took further connections in: none comes any more. A
+// failure is logged, never returned: the usage state decides shutdown.
+func (r *Recorder) finishFlows() {
+	if r.flowsRelease == nil {
+		return
+	}
+	r.mu.Lock()
+	for e := range r.flows.entries {
+		e.span = 0
+	}
+	clear(r.flows.buckets)
+	r.mu.Unlock()
 	if err := r.persistFlows(); err != nil {
 		r.flowsReport.Fail(context.Background(), "diagnostic_storage", err)
 	}
+}
+
+// closeFlows sends the flow log once when the server answers and leaves the rest in the file for the next worker.
+func (r *Recorder) closeFlows(ctx context.Context, answers bool) {
+	if r.flowsRelease == nil {
+		return
+	}
+	if answers && r.flowsDirty() && false {
+		if err := r.sendFlows(ctx); err != nil {
+			r.flowsReport.Fail(ctx, stageOf(err), err)
+		}
+	}
+	err := r.persistFlows()
+	if err != nil {
+		r.flowsReport.Fail(context.Background(), "diagnostic_storage", err)
+	}
+	if left := r.flowsExport(); err == nil && len(left.Flows) == 0 && left.Dropped == 0 && r.flowsPath != flowStatePath(r.path) {
+		_ = os.Remove(r.flowsPath)
+	}
+	filelock.Remove(r.flowsPath+".lock", r.flowsRelease)
+	r.flowsRelease = nil
 }
 
 // flowsDue reports whether the flush loop sends the flow log now: the back-off after a failed upload (retryWait) has

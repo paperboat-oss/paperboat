@@ -52,7 +52,7 @@ func TestDispatchDenialReason(t *testing.T) {
 // The production owner's refusal hook reaches the usage recorder's flow log: without it every host refusal is lost.
 func TestNativeOwnerRefusalsReachTheFlowLog(t *testing.T) {
 	dir := t.TempDir()
-	recorder, err := bandwidth.Open(filepath.Join(dir, "usage.json"), &hostUsageSink{}, nil)
+	recorder, err := bandwidth.Open(filepath.Join(dir, "usage.json"), refusingUsageSink{errors.New("offline")}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,9 +61,7 @@ func TestNativeOwnerRefusalsReachTheFlowLog(t *testing.T) {
 		t.Fatal("the owner config lacks the usage hooks")
 	}
 	config.DenyIncoming(native.DeniedStream{PeerAccountID: "account", PeerEndpointID: "endpoint", Consumer: "ssh", Target: "deploy", Reason: native.DenyLoginNotAllowed, Carriage: (&tailnet.Authority{}).PeerCarriage("endpoint")})
-	if err := recorder.Close(context.Background()); err != nil {
-		t.Fatal(err)
-	}
+	_ = recorder.Close(context.Background()) // the sink refuses the report, so the flow log stays in its file
 	saved, err := os.ReadFile(filepath.Join(dir, "usage-flows.json"))
 	if err != nil || !strings.Contains(string(saved), `"login_not_allowed"`) || !strings.Contains(string(saved), `"endpoint"`) {
 		t.Fatalf("flow log %s, %v", saved, err)
