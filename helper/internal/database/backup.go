@@ -20,12 +20,14 @@ import (
 )
 
 const (
-	stateDir  = "/var/lib/paperboat/backup"
 	cronFile  = "/etc/cron.d/paperboat-backup"
 	pgbrConf  = pgbackrestDir + "/pgbackrest.conf"
 	asyncLog  = "/var/log/pgbackrest/paperboat-archive-push-async.log"
 	logWindow = 256 << 10
 )
+
+// stateDir is replaced by tests.
+var stateDir = "/var/lib/paperboat/backup"
 
 // applied is what SetBackups last put in place completely; it holds the places' credentials and is owner-only.
 type applied struct {

@@ -21,7 +21,7 @@ import (
 
 // machineKeysPath holds MachineKeys. No container sees this folder: a server that could read the origin key could forge the files
 // a later restore writes as root.
-const machineKeysPath = stateDir + "/keys.json"
+var machineKeysPath = stateDir + "/keys.json"
 
 var ErrNoBackups = errors.New("there are no backups at this place")
 
