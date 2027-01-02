@@ -217,7 +217,8 @@ func TestOnlyASilentWebSocketIsEnded(t *testing.T) {
 				client.current = cc
 				cc.workers.Add(1)
 				go client.read(cc)
-				go c.relay(far)
+				var relay sync.WaitGroup
+				relay.Go(func() { c.relay(far) })
 				ended := 0
 				for n := 1; n <= 10 && ended == 0; n++ {
 					ping, stop := context.WithTimeout(t.Context(), c.ping)
@@ -236,6 +237,7 @@ func TestOnlyASilentWebSocketIsEnded(t *testing.T) {
 				client.cancel()
 				_, _ = near.Close(), far.Close()
 				cc.workers.Wait()
+				relay.Wait() // the bubble's time stands still once this function returns
 			})
 		})
 	}
