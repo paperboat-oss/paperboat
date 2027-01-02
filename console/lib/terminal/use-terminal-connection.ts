@@ -5,7 +5,7 @@ import "@wterm/dom/css"
 import { WTerm, type SearchState } from "@wterm/dom"
 import type { GhosttyCore } from "@wterm/ghostty"
 import { useCallback, useEffect, useRef, useState } from "react"
-import { api, ApiError, type Data } from "@/lib/api"
+import { api, ApiError, idempotencyKey, type Data } from "@/lib/api"
 import { keepPage } from "@/lib/keep-page"
 import { reportShownError } from "@/lib/sentry-report"
 import { terminalFailure } from "@/lib/terminal/terminal-failure"
@@ -200,7 +200,7 @@ export function useTerminalConnection({
         : "This terminal is closing or failed.",
   )
   const [notice, setNotice] = useState("")
-  const [typing] = useState(() => crypto.randomUUID())
+  const [typing] = useState(idempotencyKey)
   const [role, setRole] = useState<TerminalRole>(session.role)
   const [mobileModifiers, setMobileModifiers] = useState<MobileModifiers>(noMobileModifiers)
   const [ready, setReady] = useState(false)
