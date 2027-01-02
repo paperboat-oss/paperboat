@@ -69,7 +69,6 @@ func (r *Recorder) takeLeftFlows() {
 			if err := r.persistFlows(); err != nil {
 				r.flowsReport.Fail(context.Background(), "diagnostic_storage", err)
 			}
-			r.dropTakenFlows()
 			continue
 		}
 		filelock.Remove(path+".lock", release)

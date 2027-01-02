@@ -510,7 +510,11 @@ func (r *Recorder) markReported(revision uint64) {
 
 func (r *Recorder) Close(ctx context.Context) error {
 	r.cancel()
-	<-r.done // at once: its requests end with it. Also past the deadline, or the flow file stayed locked
+	select {
+	case <-r.done:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	r.settle(true)
 	r.finishFlows() // on disk before the report, which can take all the time there is
 	err := r.flush(ctx, true)
