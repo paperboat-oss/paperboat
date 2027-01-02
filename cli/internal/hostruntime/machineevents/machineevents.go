@@ -195,10 +195,19 @@ func NewWithWaiter(wait WaitFunc, fallback time.Duration) (*Hub, error) {
 // Subscribe before Start, or at any time; a topic that is already known to have changed wakes the new
 // subscriber once, so it refreshes right away.
 func (h *Hub) Subscribe(topics ...Topic) *Subscription {
+	return h.subscribe(&Subscription{hub: h, wake: make(chan struct{}, 1)}, topics)
+}
+
+// SubscribeMoves is Subscribe for a consumer that drops what it holds when it wakes: only a topic that moved and a refused
+// wait wake it, not the refresh after a break, which may come when the server is away again.
+func (h *Hub) SubscribeMoves(topics ...Topic) *Subscription {
+	return h.subscribe(&Subscription{hub: h, wake: make(chan struct{}, 1), moves: true}, topics)
+}
+
+func (h *Hub) subscribe(sub *Subscription, topics []Topic) *Subscription {
 	if h == nil {
 		return nil
 	}
-	sub := &Subscription{hub: h, wake: make(chan struct{}, 1)}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, topic := range topics {
@@ -301,7 +310,7 @@ func (h *Hub) run(ctx context.Context) {
 			// and learns it, instead of on its next periodic check seconds later.
 			status := errorreport.ProjectFault(ctx, "paperboat-daemon", "machine_events", "delivery", "control_request_failed", err).HTTPStatus
 			if status == http.StatusUnauthorized {
-				h.wakeAll()
+				h.wakeAll(true)
 			}
 			first := !failing
 			if first {
@@ -345,11 +354,11 @@ func (h *Hub) run(ctx context.Context) {
 			}
 			spread = time.AfterFunc(time.Duration(jitterrand.Int64N(int64(recoverySpread))), func() {
 				if ctx.Err() == nil {
-					h.wakeAll()
+					h.wakeAll(false)
 				}
 			})
 		default:
-			h.wakeAll()
+			h.wakeAll(false)
 		}
 	}
 }
@@ -377,13 +386,16 @@ func (h *Hub) snapshot() (map[Topic]int64, <-chan struct{}) {
 	return topics, h.changed
 }
 
-func (h *Hub) wakeAll() {
+// wakeAll wakes every subscriber: this machine was refused, or the server is back after a break.
+func (h *Hub) wakeAll(refused bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.invalidations++
 	for _, subs := range h.subs {
 		for _, sub := range subs {
-			sub.notify()
+			if refused || !sub.moves {
+				sub.notify()
+			}
 		}
 	}
 }
@@ -504,8 +516,9 @@ func (w *signedWaiter) wait(ctx context.Context, topics map[Topic]int64) (map[To
 // Subscription is one consumer's view of a topic. A nil Subscription is valid and means the consumer
 // polls at its own interval.
 type Subscription struct {
-	hub  *Hub
-	wake chan struct{}
+	hub   *Hub
+	wake  chan struct{}
+	moves bool // SubscribeMoves
 }
 
 func (s *Subscription) notify() {
