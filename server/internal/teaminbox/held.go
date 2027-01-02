@@ -338,11 +338,9 @@ func (s *Service) HeldRequests(ctx context.Context, machine string, ids []string
 // ReportSignIn records the pb sign-in machine has now, "" for none, as it was at the time at. A report that arrives after a
 // newer one changes nothing and is not saved: the machine then reports what it has.
 func (s *Service) ReportSignIn(ctx context.Context, machine, session string, at time.Time) (saved bool, err error) {
-	result, err := s.db.SQL().ExecContext(ctx, `INSERT INTO paperboat.machine_sign_ins AS i(machine_id,session_id,reported_at) VALUES($1,(SELECT id FROM paperboat.cli_client_sessions WHERE id=$2),$3)
- ON CONFLICT(machine_id) DO UPDATE SET session_id=excluded.session_id,reported_at=excluded.reported_at WHERE i.reported_at<=excluded.reported_at`, machine, session, at)
-	if err != nil {
-		return false, err
+	if _, err := s.db.SQL().ExecContext(ctx, `DELETE FROM paperboat.machine_sign_ins WHERE machine_id=$1 AND session_id<>$2`, machine, session); err != nil || session == "" {
+		return err == nil, err
 	}
-	changed, err := result.RowsAffected()
-	return changed == 1, err
+	_, err = s.db.SQL().ExecContext(ctx, `INSERT INTO paperboat.machine_sign_ins(machine_id,session_id) SELECT $1,c.id FROM paperboat.cli_client_sessions c WHERE c.id=$2 ON CONFLICT(machine_id) DO UPDATE SET session_id=excluded.session_id`, machine, session)
+	return err == nil, err
 }
