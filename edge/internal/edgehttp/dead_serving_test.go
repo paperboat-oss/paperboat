@@ -474,6 +474,27 @@ func TestASlowAnswerDoesNotGiveTheVisitorToAnOlderConnection(t *testing.T) {
 	})
 }
 
+// The serving connection ends, and the next newest is dead: nothing vouches for that one, so the older one that answers gets
+// the request at once and does not wait until the dead one had its time.
+func TestRuntimeOlderConnectionServesAtOnceAfterTheServingOneEnded(t *testing.T) {
+	t.Parallel()
+	e := newRuntimeEdge(t)
+	older, _ := namedMachine(t, "older")
+	dead, _, link := mortalMachine(t, e.route.Identity)
+	link.dead.Store(true)
+	newest, _ := namedMachine(t, "newest")
+	for _, server := range []*datacarrier.Server{older, dead, newest} {
+		e.attach(t, server)
+	}
+	_ = newest.Close()
+	<-newest.Done()
+	began := time.Now()
+	got, err := e.get(t.Context())
+	if took := time.Since(began); err != nil || got != "older" || took >= datacarrier.AnswerWait {
+		t.Fatalf("the request got %q %v after %s", got, err, took)
+	}
+}
+
 // What sends new visitors to another edge: the machine was asked and answers on no connection here. A live one, however quiet,
 // and one that dials anew meanwhile do not; a question that may not wait is only asked.
 func TestNameIsSilentOnlyWhenItsMachineDoesNotAnswerHere(t *testing.T) {

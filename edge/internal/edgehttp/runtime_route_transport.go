@@ -94,6 +94,8 @@ type runtimeRouteEntry struct {
 	done  chan struct{}
 	once  sync.Once
 	asked atomic.Bool // takeOver waits for its answer
+	// promoted: it took the place of an ended connection and has not answered since; r.mu guards it.
+	promoted bool
 }
 
 func (e *runtimeRouteEntry) close() {

@@ -403,8 +403,10 @@ func TestRuntimeRouteSkipsTheDeadOneOfThreeConnections(t *testing.T) {
 func TestRuntimeServingConnectionEndsWhileOthersChange(t *testing.T) {
 	e := newRuntimeEdge(t)
 	var silent []*datacarrier.Server
-	for range 4 {
-		silent = append(silent, silentCarrier(t, e.route.Identity))
+	for range 4 { // they have to stay open throughout: a silentCarrier ends at its write limit, and an ended one is refused
+		server, _, link := mortalMachine(t, e.route.Identity)
+		link.dead.Store(true)
+		silent = append(silent, server)
 	}
 	steady, _ := namedMachine(t, "steady")
 	e.attach(t, steady)
