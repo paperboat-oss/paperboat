@@ -17,6 +17,13 @@ import (
 // every registration and refuses this user's temporary tunnels and exit node until hostd is back, within guardPACRefresh * 7/6.
 const guardPACRefresh = 10 * time.Second
 
+// After the guard went away (pb update restarts it) hostd tries again every guardPACRetry, guardPACRetries times: until the guard has the
+// PAC, it refuses the programs that go through its own proxy, Safari for example.
+const (
+	guardPACRetry   = 250 * time.Millisecond
+	guardPACRetries = 120
+)
+
 // ErrMachineGuardUnavailable is why private temporary tunnels are degraded when the root machine guard cannot be reached.
 // It names the repair; the host reports it as the tunnel_recovery component's reason and pb doctor shows it.
 var ErrMachineGuardUnavailable = errors.New("private temporary tunnels need the machine guard, which is not reachable; it runs inside the Paperboat service; restart it with: pb daemon restart")
@@ -28,7 +35,8 @@ type guardPAC struct {
 	set      func(ctx context.Context, body string) error
 	leave    func(context.Context) error // closes the connection without withdrawing
 	fetch    func(ctx context.Context, url string) (string, error)
-	interval time.Duration // zero means guardPACRefresh
+	watch    func(ctx context.Context) <-chan struct{} // closed once the guard is gone; nil: only the interval counts
+	interval time.Duration                             // zero means guardPACRefresh
 	state    *guardPACState
 }
 
@@ -80,20 +88,41 @@ func (g guardPAC) refreshLoop(ctx context.Context, done chan struct{}) {
 	if interval == 0 {
 		interval = guardPACRefresh
 	}
+	var gone <-chan struct{}
+	if g.watch != nil {
+		gone = g.watch(ctx)
+	}
+	retries := 0
 	for {
-		timer := time.NewTimer(interval + rand.N(interval/6+1))
+		wait := interval + rand.N(interval/6+1)
+		if retries > 0 {
+			wait = guardPACRetry
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		case <-gone:
+			timer.Stop()
+			gone, retries = nil, guardPACRetries
+			continue
 		case <-timer.C:
 		}
 		g.state.mu.Lock()
 		body := g.state.body
 		g.state.mu.Unlock()
 		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
-		_ = g.send(attempt, body) // a down guard is retried at the next tick; the start failure already reported it
+		err := g.send(attempt, body) // a down guard is retried at the next tick; the start failure already reported it
 		cancel()
+		switch {
+		case err != nil:
+			retries = max(retries-1, 0)
+		case retries > 0: // watched again from the next tick on: a guard that ends every connection is not asked all the time
+			retries = 0
+		case gone == nil && g.watch != nil:
+			gone = g.watch(ctx)
+		}
 	}
 }
 

@@ -259,6 +259,20 @@ func (c *Client) HandOverLeasePAC(ctx context.Context) error {
 	return err
 }
 
+// WaitClosed returns once the guard ends this connection, which is used for nothing else, or ctx ends. It closes the connection.
+func (c *Client) WaitClosed(ctx context.Context) {
+	c.mu.Lock()
+	conn := c.conn
+	c.conn = nil
+	c.mu.Unlock()
+	if conn == nil {
+		return
+	}
+	defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
+	defer conn.Close()
+	_, _ = conn.Read(make([]byte, 1)) // the guard only answers, and nothing is asked here
+}
+
 // SwitchReader ends what this user's program at the client end of a connection has open straight to the internet (EndDirect).
 // With self the program is hostd, which hands the PAC on to the guard: those that read it there are switched.
 func (c *Client) SwitchReader(ctx context.Context, client, server netip.AddrPort, keep []netip.Prefix, self bool) error {

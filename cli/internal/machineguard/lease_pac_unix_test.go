@@ -93,3 +93,29 @@ func TestAnUpdateDoesNotTurnBrowsersAway(t *testing.T) {
 		t.Fatal("no daemon came and open browsers keep the port")
 	}
 }
+
+// A daemon notices on a connection of its own that the guard ends.
+func TestWaitClosedEndsWithTheGuardOrTheCaller(t *testing.T) {
+	for _, name := range []string{"guard", "caller"} {
+		near, far := unixPair(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan struct{})
+		go func() { defer close(done); (&Client{conn: near}).WaitClosed(ctx) }()
+		select {
+		case <-done:
+			t.Fatalf("%s: returned while the guard is there", name)
+		case <-time.After(100 * time.Millisecond):
+		}
+		if name == "guard" {
+			_ = far.Close()
+		} else {
+			cancel()
+		}
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: still waiting", name)
+		}
+	}
+}

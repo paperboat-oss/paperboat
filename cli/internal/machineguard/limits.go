@@ -22,7 +22,7 @@ const (
 
 	// maxFrame bounds one request or response on the control connection.
 	maxFrame = 2 << 20
-	// maxUserConnections bounds the control connections of one OS user: on macOS three stay open (daemon, PAC, managed SSH);
+	// maxUserConnections bounds the control connections of one OS user: on macOS four stay open (daemon, PAC and its watch, managed SSH);
 	// port discovery, the managed SSH check and several pb commands at once (pb doctor alone uses two) come and go.
 	maxUserConnections = 16
 	// maxUserSSHSources and maxHostSSHSources bound the managed SSH connections the guard holds a source port for (macOS):

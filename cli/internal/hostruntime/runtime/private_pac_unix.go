@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/paperboat-oss/paperboat/cli/internal/machineguard"
+	"github.com/paperboat-oss/paperboat/shared/safego"
 )
 
 // machineGuardPAC registers hostd's PAC with the machine guard over one long-lived connection (the guard drops it when the
@@ -47,5 +48,21 @@ func machineGuardPAC() guardPAC {
 		client = nil
 		return err
 	}
-	return newGuardPAC(set, leave, 0)
+	pac := newGuardPAC(set, leave, 0)
+	pac.watch = func(ctx context.Context) <-chan struct{} {
+		dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		watcher, err := machineguard.Connect(dialCtx, "")
+		if err != nil {
+			return nil
+		}
+		gone := make(chan struct{})
+		go func() {
+			defer safego.Report()
+			defer close(gone)
+			watcher.WaitClosed(ctx)
+		}()
+		return gone
+	}
+	return pac
 }

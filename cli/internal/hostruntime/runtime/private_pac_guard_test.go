@@ -120,6 +120,41 @@ func TestRestartedGuardServesThePACAgainWithinTheRefreshBound(t *testing.T) {
 	}
 }
 
+// pb update restarts the guard, which is back a moment later: it gets the PAC then, not at the next tick.
+func TestARestartedGuardGetsThePACAtOnce(t *testing.T) {
+	const pac = "function FindProxyForURL(url, host) { return 'PROXY 127.0.0.1:1'; }\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(pac)) }))
+	defer server.Close()
+	guard := &fakeGuard{conn: -1, registered: make(chan struct{}, 16)}
+	gone := make(chan struct{})
+	g := newGuardPAC(guard.set, nil, time.Hour)
+	g.watch = func(context.Context) <-chan struct{} { return gone }
+	if err := g.Install(t.Context(), server.URL+"/proxy.pac"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(g.stopRefresh)
+	<-guard.registered
+	guard.mu.Lock()
+	guard.down = true
+	guard.mu.Unlock()
+	guard.restart()
+	close(gone)
+	time.Sleep(3 * guardPACRetry) // still down
+	guard.mu.Lock()
+	guard.down = false
+	guard.mu.Unlock()
+	select {
+	case <-guard.registered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the guard is back and has no PAC: it refuses Safari")
+	}
+	select {
+	case <-guard.registered:
+		t.Fatal("the PAC is sent all the time")
+	case <-time.After(3 * guardPACRetry):
+	}
+}
+
 // A missing guard is a named, reported failure of the tunnel_recovery component, never a silent skip: the
 // access service fails to start with the reason, which the host records as the component's degraded summary.
 func TestMissingGuardFailsPrivateAccessWithANamedReason(t *testing.T) {
