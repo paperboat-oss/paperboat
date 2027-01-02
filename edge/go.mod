@@ -24,4 +24,4 @@ require (
 
 replace github.com/paperboat-oss/paperboat/shared => ../shared
 
-replace github.com/quic-go/quic-go => github.com/paperboat-oss/quic-go v0.67.0-paperboat.1
+replace github.com/quic-go/quic-go => github.com/paperboat-oss/quic-go v0.67.0-paperboat.1.0.20270102115109-d606e1a920f0
