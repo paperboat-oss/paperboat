@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -325,6 +326,7 @@ func TestNativeMachineIsReachedOnTheRelayItWentToInAnOutage(t *testing.T) {
 			reach("in the outage", 0, 20*time.Second)
 			chosen("other-relay")
 			time.Sleep(8 * time.Second) // two sweeps that confirm the relay, the guess is older than an answer takes
+			fmt.Fprintf(os.Stderr, "RMR %s RENEW machine 1 gets the other relay\n", time.Now().UTC().Format("15:04:05.000"))
 			renew(both, both)
 			time.Sleep(3 * time.Second)
 			reach("after it changed its relay", 1, 5*time.Second)

@@ -8,7 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"time"
 
@@ -242,6 +245,7 @@ func (s *Server) SettleProvisionalRelays(peer key.NodePublic, id tailcfg.DERPReg
 		if k == peer {
 			route.region, route.at, route.unproven = id, time.Now(), false
 		} else if route.at.Before(before) {
+			rmTrace(b, "guess dropped", k, route.region, true)
 			b.dropReplyRouteLocked(k)
 		}
 		moved = b.syncClientRegionLocked(k) || moved
@@ -265,6 +269,7 @@ func (b *locoBackend) setReplyRoute(peer key.NodePublic, id tailcfg.DERPRegionID
 	if b.clients[peer] == nil {
 		return errors.New("mesh: peer is not admitted")
 	}
+	rmTrace(b, "route", peer, id, unproven)
 	b.dropReplyRouteLocked(peer)
 	route := &replyRoute{region: id, at: time.Now(), unproven: unproven}
 	route.timer = time.AfterFunc(b.routeTTLValue(), func() { b.expireReplyRoute(peer, route) })
@@ -353,4 +358,18 @@ func (s *Server) SendRelayControl(peer key.NodePublic, id tailcfg.DERPRegionID, 
 		return errors.New("mesh: peer is not admitted")
 	}
 	return s.lb.sys.MagicSock.Get().SendDERPPacketToRegion(peer, id, payload)
+}
+
+func rmTrace(b *locoBackend, what string, peer key.NodePublic, id tailcfg.DERPRegionID, unproven bool) {
+	var pcs [7]uintptr
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs[:])])
+	at := ""
+	for {
+		f, more := frames.Next()
+		at += fmt.Sprintf(" %s:%d", filepath.Base(f.File), f.Line)
+		if !more {
+			break
+		}
+	}
+	fmt.Fprintf(os.Stderr, "RMR %s engine=%s %s peer=%s region=%d guess=%v at%s\n", time.Now().UTC().Format("15:04:05.000"), b.pub.ShortString(), what, peer.ShortString(), id, unproven, at)
 }
