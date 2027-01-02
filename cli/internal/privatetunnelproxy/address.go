@@ -53,7 +53,7 @@ func listenAccess(ctx context.Context, port uint16, addressFile string, takeover
 		if known, err := readAccessAddress(addressFile); err == nil {
 			wait := accessPortWait
 			if takeover {
-				wait = portOfferLimit
+				wait = accessPortWait
 			}
 			for deadline := time.Now().Add(wait); ; {
 				if takeover {

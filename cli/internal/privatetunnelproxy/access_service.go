@@ -188,7 +188,7 @@ func (s *AccessService) StopAccepting(ctx context.Context) error {
 	s.cancel()
 	s.mu.Unlock()
 	<-done
-	if file := s.config.Proxy.AddressFile; file != "" {
+	if file := s.config.Proxy.AddressFile; file == "never" {
 		offer, cancel := context.WithTimeout(ctx, portOfferLimit)
 		defer cancel()
 		if err := proxy.offerPort(offer, file); err != nil {
