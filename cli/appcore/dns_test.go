@@ -4,6 +4,8 @@ package appcore
 
 import (
 	"context"
+	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -43,6 +45,42 @@ func TestDNSLocalTTLsAreShort(t *testing.T) {
 		h := neg.Authorities[0].Header
 		if !ok || h.Type != dnsmessage.TypeSOA || h.Name.String() != "example.test." || h.TTL != 10 || soa.MinTTL != 10 {
 			t.Fatalf("%s %v: authority %+v %+v; want example.test. SOA with TTL and minimum 10", tc.name, tc.kind, h, neg.Authorities[0].Body)
+		}
+	}
+}
+
+// Android asks for a name's IPv6 and IPv4 address at once. For a machine added since the last list, the second question
+// waits for the refresh the first one started, instead of saying that the name does not exist.
+func TestBothQuestionsForANewMachineFindIt(t *testing.T) {
+	c, _, ws := workspaceCore(t)
+	asked, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	ws.hook = func(r *http.Request) {
+		if r.URL.Path == "/v1/machines" {
+			once.Do(func() { close(asked) })
+			<-release
+		}
+	}
+	d := &resolverDNS{core: c}
+	found := make(chan bool, 2)
+	lookup := func() { _, ok := d.lookup(t.Context(), "mac"); found <- ok }
+	go lookup()
+	select {
+	case <-asked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first question read no list")
+	}
+	go lookup()
+	select {
+	case ok := <-found:
+		t.Errorf("the second question was answered (%v) while the list was still read", ok)
+		found <- ok
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(release)
+	for range 2 {
+		if !<-found {
+			t.Error("the new machine was not found")
 		}
 	}
 }

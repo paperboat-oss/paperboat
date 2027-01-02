@@ -24,8 +24,8 @@ type resolverDNS struct {
 	exitTakes func(name string) (takes, carried bool) // the exit node resolves this name (exit.go)
 	exitNames *exitNames
 
-	refreshMu   sync.Mutex
-	lastRefresh time.Time
+	refreshMu   sync.Mutex // held while a refresh runs
+	lastRefresh time.Time  // when the last one ended
 }
 
 // Short TTLs: answers are local and cheap, while a cached one keeps a renamed or switched-away machine's address alive
@@ -182,24 +182,27 @@ func (d *resolverDNS) named(alias string) (netip.Addr, bool) {
 	return vpnGateway, isApp || d.core.inventory.offlineName(name) != nil // the gateway says it is offline
 }
 
-func (d *resolverDNS) refreshDue() bool {
+// reread reads the lists once more, at most every few seconds, and says whether they were read since the call.
+func (d *resolverDNS) reread(ctx context.Context) bool {
+	return d.rereadBy(ctx, func(ctx context.Context) { _, _, _ = d.core.refreshInventory(ctx) })
+}
+
+// rereadBy is reread with read. Android asks for a name's IPv6 and IPv4 address at once: the second waits for the
+// first one's refresh, or it would answer that the name does not exist.
+func (d *resolverDNS) rereadBy(ctx context.Context, read func(context.Context)) bool {
+	missed := time.Now()
 	d.refreshMu.Lock()
 	defer d.refreshMu.Unlock()
+	if d.lastRefresh.After(missed) {
+		return true
+	}
 	if time.Since(d.lastRefresh) < inventoryRefresh {
 		return false
 	}
-	d.lastRefresh = time.Now()
-	return true
-}
-
-// reread reads the lists once more, at most every few seconds, and says whether it did.
-func (d *resolverDNS) reread(ctx context.Context) bool {
-	if !d.refreshDue() {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, listingWait)
 	defer cancel()
-	_, _, _ = d.core.refreshInventory(ctx)
+	read(ctx)
+	d.lastRefresh = time.Now()
 	return true
 }
 
