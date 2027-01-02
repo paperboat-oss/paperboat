@@ -9,11 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/paperboat-oss/paperboat/cli/internal/api"
+	"github.com/paperboat-oss/paperboat/cli/internal/atomicfile"
 	"github.com/paperboat-oss/paperboat/cli/internal/filelock"
 	"github.com/paperboat-oss/paperboat/cli/internal/hostruntime/envinject"
 )
@@ -85,8 +88,60 @@ func (s *layerEnvironmentService) keptLayers() []api.VaultLayerContext {
 	return kept
 }
 
-// Retire leaves the kept answers to the next worker: this one's may be older. Only a refusal it still gets takes the
-// answer before it away (withdrawAnswer).
+// answerMark is when the newest answer for a launch context was asked for, by any worker, and whether it was a refusal.
+// The order of lookups counts in one worker only.
+type answerMark struct {
+	Context envinject.LaunchContext `json:"context"`
+	Asked   time.Time               `json:"asked"`
+	Refused bool                    `json:"refused"`
+}
+
+func (s *layerEnvironmentService) marksFile() string {
+	return filepath.Join(s.stateRoot, "environment", "last-answers-asked.json")
+}
+
+// answerMarks reads the marks. Without them, or after the clock was set back, a refusal counts as the newest answer.
+func (s *layerEnvironmentService) answerMarks() map[envinject.LaunchContext]answerMark {
+	var saved []answerMark
+	if raw, err := os.ReadFile(s.marksFile()); err != nil || json.Unmarshal(raw, &saved) != nil {
+		return map[envinject.LaunchContext]answerMark{}
+	}
+	marks, now := make(map[envinject.LaunchContext]answerMark, len(saved)), time.Now()
+	for _, mark := range saved {
+		if !mark.Asked.After(now) {
+			marks[mark.Context] = mark
+		}
+	}
+	return marks
+}
+
+// markAnswer records an answer unless a later one is known, and says whether it did. The caller holds saveMu and the
+// file lock.
+func (s *layerEnvironmentService) markAnswer(mark answerMark) bool {
+	marks := s.answerMarks()
+	last := marks[mark.Context]
+	if last.Asked.After(mark.Asked) {
+		return false
+	}
+	if last.Refused && !mark.Refused {
+		s.savedLayers = nil // another worker may have taken the answer out
+	}
+	marks[mark.Context] = mark
+	saved := slices.SortedFunc(maps.Values(marks), func(a, b answerMark) int { return b.Asked.Compare(a.Asked) })
+	raw, err := json.Marshal(saved[:min(len(saved), 4*maximumKeptAnswers)])
+	if err == nil {
+		options := atomicfile.CurrentOwnerOptions(0o600)
+		options.Volatile = true // it orders the answers of workers that run now
+		err = atomicfile.Write(s.marksFile(), raw, options)
+	}
+	if err != nil {
+		slog.Warn("the time of an ENV answer could not be recorded", "error", err)
+	}
+	return true
+}
+
+// Retire leaves the kept answers to the next worker: this one's may be older. Only a refusal it still gets, and that is
+// the newest answer, takes the answer before it away (withdrawAnswer).
 func (s *layerEnvironmentService) Retire() {
 	if s == nil {
 		return
@@ -96,32 +151,36 @@ func (s *layerEnvironmentService) Retire() {
 	s.retired = true
 }
 
-// keepAnswer saves Paperboat's answer for binding.
-func (s *layerEnvironmentService) keepAnswer(binding envinject.LaunchContext, refused bool) {
+// keepAnswer saves Paperboat's answer for binding, asked for at asked.
+func (s *layerEnvironmentService) keepAnswer(binding envinject.LaunchContext, asked time.Time, refused bool) {
 	s.saveMu.Lock()
-	retired := s.retired
-	s.saveMu.Unlock()
-	if !retired {
-		s.saveAnswers()
-	} else if refused {
+	defer s.saveMu.Unlock()
+	if s.retired && !refused {
+		return
+	}
+	defer filelock.Briefly(s.answersFile() + ".lock")()
+	if !s.markAnswer(answerMark{Context: binding, Asked: asked, Refused: refused}) && refused {
+		return
+	}
+	if s.retired {
 		s.withdrawAnswer(binding)
+	} else {
+		s.saveAnswersLocked()
 	}
 }
 
-// withdrawAnswer takes the answer for binding out of the file and leaves the others.
+// withdrawAnswer takes the answer for binding out of the file and leaves the others. The caller holds saveMu and the
+// file lock.
 func (s *layerEnvironmentService) withdrawAnswer(binding envinject.LaunchContext) {
-	s.saveMu.Lock()
-	defer s.saveMu.Unlock()
-	defer filelock.Briefly(s.answersFile() + ".lock")()
-	keys, err := productionEnvironmentKeySourceForState(s.stateRoot, s.registration)
-	var answers []envinject.Answer
-	if err == nil {
-		answers, err = envinject.ReadAnswers(context.Background(), s.answersFile(), keys)
-	}
-	left := slices.DeleteFunc(slices.Clone(answers), func(answer envinject.Answer) bool { return answer.Context == binding })
-	if err == nil && len(left) == len(answers) {
+	if !envinject.MayHoldAnswer(s.answersFile(), binding) {
 		return
 	}
+	keys, err := productionEnvironmentKeySourceForState(s.stateRoot, s.registration)
+	var left []envinject.Answer
+	if err == nil {
+		left, err = envinject.ReadAnswers(context.Background(), s.answersFile(), keys)
+	}
+	left = slices.DeleteFunc(left, func(answer envinject.Answer) bool { return answer.Context == binding })
 	if err == nil && len(left) > 0 {
 		err = envinject.WriteAnswers(context.Background(), s.answersFile(), keys, left)
 	}
@@ -140,7 +199,18 @@ func (s *layerEnvironmentService) saveAnswers() {
 	if s.retired {
 		return
 	}
+	defer filelock.Briefly(s.answersFile() + ".lock")()
+	s.saveAnswersLocked()
+}
+
+// saveAnswersLocked is saveAnswers for a caller that holds saveMu and the file lock.
+func (s *layerEnvironmentService) saveAnswersLocked() {
+	marks := s.answerMarks()
 	s.lookupMu.Lock()
+	// What another worker was refused since is gone here too.
+	maps.DeleteFunc(s.lastLayers, func(binding envinject.LaunchContext, last layerAnswer) bool {
+		return last.err == nil && marks[binding].Refused && marks[binding].Asked.After(last.asked)
+	})
 	contexts := s.keptContexts()
 	slices.SortFunc(contexts, func(a, b envinject.LaunchContext) int { // the same answers are the same file
 		return cmp.Or(cmp.Compare(a.WorkspaceID, b.WorkspaceID), cmp.Compare(a.ActorAccountID, b.ActorAccountID))
@@ -151,10 +221,13 @@ func (s *layerEnvironmentService) saveAnswers() {
 	}
 	s.lookupMu.Unlock()
 	raw, err := json.Marshal(answers)
-	if err != nil || bytes.Equal(raw, s.savedLayers) {
+	if err != nil {
 		return
 	}
-	defer filelock.Briefly(s.answersFile() + ".lock")()
+	_, statErr := os.Lstat(s.answersFile())
+	if bytes.Equal(raw, s.savedLayers) && (statErr == nil || len(answers) == 0) {
+		return
+	}
 	if len(answers) == 0 {
 		if err := os.Remove(s.answersFile()); err != nil && !errors.Is(err, os.ErrNotExist) {
 			slog.Warn("the ENV answers kept for a restart could not be removed", "error", err)
