@@ -137,7 +137,11 @@ func TestRenewalWithAgedRelayObservationsIsResignedOnPostgres(t *testing.T) {
 	clock := time.Now().UTC().Truncate(time.Second)
 	service.now = func() time.Time { return clock }
 	relay := func(observed time.Time) { // the relay row the server reads now, last observed at observed
-		service.nodes.entries = map[string]relayNodeEntry{account + "\x00": {at: clock, rows: []relayNodeRow{{id: "relay_1", processEpoch: "epoch_1", region: "eu", failureDomain: "eu_a",
+		signal, err := meshSignal(ctx, store.SQL(), account)
+		if err != nil {
+			t.Fatal(err)
+		}
+		service.nodes.entries = map[string]relayNodeEntry{account + "\x00": {at: clock, signal: signal, rows: []relayNodeRow{{id: "relay_1", processEpoch: "epoch_1", region: "eu", failureDomain: "eu_a",
 			host: "relay.example.test", state: "ready", nodeGeneration: 1, roles: []byte(`["relay"]`), transports: []byte(`["derp_quic"]`), tcpPort: 443, quicPort: 443,
 			observed: observed, expires: observed.Add(time.Minute), capacityAt: observed, relay: true}}}}
 	}
@@ -182,6 +186,7 @@ func TestRenewalWithAgedRelayObservationsIsResignedOnPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	grants = nil
+	relay(clock)
 	if r := renew(3, held); r.Unchanged || len(r.RelayGrants) == 0 || len(grants) == 0 {
 		t.Fatalf("the renewal after a relay fence got unchanged %v, %d grants", r.Unchanged, len(r.RelayGrants))
 	}

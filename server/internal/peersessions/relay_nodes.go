@@ -151,7 +151,10 @@ type relayNodeEntry struct {
 	at   time.Time
 	seq  uint64   // policyCache.begin before the read: a notice for one of keys since then ends the entry
 	keys []string // the account and the teams whose relays are in rows
-	rows []relayNodeRow
+	// signal is the account's change signal (meshSignal) from before the read. The notice of a change can arrive here after the
+	// machine that was told of it: its request has the new signal (policyDoc.signals) and reads again.
+	signal int64
+	rows   []relayNodeRow
 }
 
 type relayNodeCache struct {
@@ -162,7 +165,7 @@ type relayNodeCache struct {
 // endpointRelays are the relayNodes of the endpoint doc is for: those of the workspace it is in, for a login also those of the teams its
 // account is in and for a personal machine those of the teams it is shared with, for these teams' connections alone (relayGrants).
 func (s *NetworkService) endpointRelays(ctx context.Context, conn dbConn, doc *policyDoc, now time.Time) ([]relayNodeRow, error) {
-	rows, err := s.relayNodes(ctx, conn, doc.self.AccountID, doc.team, now)
+	rows, err := s.relayNodes(ctx, conn, doc.self.AccountID, doc.team, doc.signals[0].signal, now)
 	if err != nil || doc.self.Role != peernetwork.RoleMachine {
 		return rows, err
 	}
@@ -177,12 +180,12 @@ func (s *NetworkService) endpointRelays(ctx context.Context, conn dbConn, doc *p
 // decided by the worker leader: at or above the load-out percent, back below the load-in percent, never the last of a
 // region) is left out of the list. At most maximumRelayNodeRows, the workspace's own first and of every region one before a second
 // (answerRelays cuts them for an answer); the cache TTL bounds how fast the list reacts.
-func (s *NetworkService) relayNodes(ctx context.Context, conn dbConn, account, team string, now time.Time) ([]relayNodeRow, error) {
+func (s *NetworkService) relayNodes(ctx context.Context, conn dbConn, account, team string, signal int64, now time.Time) ([]relayNodeRow, error) {
 	cached := account + "\x00" + team
 	s.nodes.mu.Lock()
 	e, ok := s.nodes.entries[cached]
 	s.nodes.mu.Unlock()
-	if ok && now.Sub(e.at) >= 0 && now.Sub(e.at) < relayNodeTTL && !slices.ContainsFunc(e.keys, func(key string) bool { return s.cache.noticed(e.seq, key) }) {
+	if ok && e.signal == signal && now.Sub(e.at) >= 0 && now.Sub(e.at) < relayNodeTTL && !slices.ContainsFunc(e.keys, func(key string) bool { return s.cache.noticed(e.seq, key) }) {
 		return e.rows, nil
 	}
 	seq, _ := s.cache.begin()
@@ -225,7 +228,7 @@ func (s *NetworkService) relayNodes(ctx context.Context, conn dbConn, account, t
 	if s.nodes.entries == nil || len(s.nodes.entries) >= maxRelayNodeAccounts {
 		s.nodes.entries = freshRelayNodes(s.nodes.entries, now)
 	}
-	s.nodes.entries[cached] = relayNodeEntry{at: now, seq: seq, keys: keys, rows: slices.Clip(out)}
+	s.nodes.entries[cached] = relayNodeEntry{at: now, seq: seq, keys: keys, signal: signal, rows: slices.Clip(out)}
 	s.nodes.mu.Unlock()
 	return out, nil
 }
