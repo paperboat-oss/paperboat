@@ -716,6 +716,9 @@ func (s *Server) shutdown(err error) {
 	})
 }
 
+// NewerThan reports whether s connected after other.
+func (s *Server) NewerThan(other *Server) bool { return s.started.After(other.started) }
+
 // End says how an ended carrier ended, for the log: a finite cause, the streams it cut and its age.
 // Only meaningful after Done.
 func (s *Server) End() (cause string, cutStreams int, age time.Duration) {

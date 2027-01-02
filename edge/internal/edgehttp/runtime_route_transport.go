@@ -164,6 +164,12 @@ func (r *RuntimeRouteRegistry) Attach(route RuntimeRoute) error {
 		r.mu.Unlock()
 		return ErrRuntimeRouteRegistryConflict
 	}
+	if old != nil && old.route.Server.NewerThan(validated.Server) && !serverDone(old.route.Server) && redialedRuntimeRoute(old.route, validated) {
+		r.retireLocked(entry, old.route) // the older connection of the session stands by, whichever attached last
+		r.mu.Unlock()
+		go r.watchEntry(entry)
+		return nil
+	}
 	if old != nil {
 		r.retireLocked(old, validated)
 		delete(r.byHost, old.host)
