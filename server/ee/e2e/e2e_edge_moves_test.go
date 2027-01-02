@@ -90,7 +90,20 @@ func TestE2EEdgeMoves(t *testing.T) {
 		})
 	}
 	relayed := func() error {
-		return waitFor(4*time.Minute, func() error { return e.pbWant("relay-ok", machine, "exec", other, "--", "echo", "relay-ok") })
+		began := time.Now()
+		err := waitFor(4*time.Minute, func() error {
+			tried := time.Now()
+			err := e.pbWant("relay-ok", machine, "exec", other, "--", "echo", "relay-ok")
+			if err != nil {
+				t.Logf("a command from %s took %s and failed: %v", tried.UTC().Format("15:04:05.000"), time.Since(tried).Round(time.Millisecond), err)
+			}
+			return err
+		})
+		if took := time.Since(began); err == nil && took > 3*time.Second {
+			t.Logf("slow: %s from %s", took.Round(time.Millisecond), began.UTC().Format("15:04:05.000"))
+			e.diagnose()
+		}
+		return err
 	}
 	// visit reads the machine's page through the tunnel, over a new connection.
 	visit := func() error {

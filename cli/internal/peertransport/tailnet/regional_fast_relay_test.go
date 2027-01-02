@@ -319,31 +319,45 @@ func TestAnUnprovenRouteIsSetBackToTheSelectedRelayOnce(t *testing.T) {
 	})
 }
 
-// Terminals to different machines return at once after an outage: a dial of the second peer falls into every sweep of the first and the
-// other way round. The relay is confirmed and every guess ended all the same.
+// Terminals to different machines return at once: a dial of the second peer falls into every sweep of the first and the other way round.
+// The relay that answers is confirmed and every guess ended all the same, whether it is the one from before, another one or the first.
 func TestDialsDuringASweepDoNotKeepTheGuessesOfAnOutage(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		r, e := startAnsweringRecovery(t, []string{"relay_silent", "relay_used"}, map[string]time.Duration{"relay_used": 10 * time.Millisecond})
-		time.Sleep(20 * time.Second)
-		e.set("relay_silent", true)
-		e.set("relay_used", false)
-		time.Sleep(time.Minute)
-		if got := r.statusNow(); got.NodeID != "" {
-			t.Fatalf("a relay is confirmed in the outage: %+v", got)
-		}
-		e.guess()
-		e.mu.Lock()
-		for peer := range e.peers {
-			e.dialed[peer] = "machine_second"
-			if peer == e.second {
-				e.dialed[peer] = "machine_test"
-			}
-		}
-		e.mu.Unlock()
-		e.set("relay_used", true)
-		time.Sleep(10 * time.Second)
-		if got := r.statusNow(); got.NodeID != "relay_used" || e.guesses() != 0 {
-			t.Fatalf("10 s after the relay is back the status is %+v and %d peers are still on their guess", got, e.guesses())
-		}
-	})
+	for name, c := range map[string]struct {
+		before  string // the relay selected before the outage
+		answers string // the one that answers after it
+	}{"the relay returns": {"relay_used", "relay_used"}, "another relay takes over": {"relay_used", "relay_other"}, "no relay was selected": {"", "relay_used"}} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				answers := map[string]time.Duration{}
+				if c.before != "" {
+					answers[c.before] = 10 * time.Millisecond
+				}
+				r, e := startAnsweringRecovery(t, []string{"relay_silent", "relay_used", "relay_other"}, answers)
+				time.Sleep(20 * time.Second)
+				if got := r.statusNow(); got.NodeID != c.before {
+					t.Fatalf("before the outage: %+v", got)
+				}
+				e.set("relay_silent", true)
+				e.set("relay_used", false)
+				time.Sleep(time.Minute)
+				if got := r.statusNow(); got.NodeID != "" {
+					t.Fatalf("a relay is confirmed in the outage: %+v", got)
+				}
+				e.guess()
+				e.mu.Lock()
+				for peer := range e.peers {
+					e.dialed[peer] = "machine_second"
+					if peer == e.second {
+						e.dialed[peer] = "machine_test"
+					}
+				}
+				e.mu.Unlock()
+				e.set(c.answers, true)
+				time.Sleep(20 * time.Second)
+				if got := r.statusNow(); got.NodeID != c.answers || e.guesses() != 0 {
+					t.Fatalf("20 s after a relay answers the status is %+v and %d peers are still on their guess", got, e.guesses())
+				}
+			})
+		})
+	}
 }

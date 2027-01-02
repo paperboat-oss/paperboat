@@ -138,12 +138,10 @@ func testCommandDuringRelayOutage(t *testing.T, machineRelays ...string) {
 	}
 }
 
-// Terminals to five machines return at once after an outage of their only relay. Their commands went to the other relay meanwhile; each
-// gets through within seconds all the same.
-func TestNativeTerminalsToFiveMachinesReturnAtOnceAfterARelayOutage(t *testing.T) {
-	if testing.Short() {
-		t.Skip("real DERP QUIC integration")
-	}
+// outageFleet is a computer with both relays and terminals to this many machines, all with home-relay as their home. renew tells
+// everyone the relays again, each machine its own ones; the grants last a minute.
+func outageFleet(t *testing.T, count int, first ...[]string) (client *tailnet.Authority, terminals []*updatedMachine, home *droppingPacketConn, renew func(relays ...[]string)) {
+	t.Helper()
 	t.Setenv("IN_TS_TEST", "true")
 	envknob.SetenvForTest(t, "TS_DEBUG_ALWAYS_USE_DERP", "true")
 	pub, signer, _ := ed25519.GenerateKey(nil)
@@ -170,30 +168,30 @@ func TestNativeTerminalsToFiveMachinesReturnAtOnceAfterARelayOutage(t *testing.T
 		}
 		return e
 	}
-	client := start("fleet-client", "cli", "fd7a:115c:a1e0::90")
+	computer := start("fleet-client", "cli", "fd7a:115c:a1e0::90")
 	var machines []endpoint
-	for i := range 5 {
+	for i := range count {
 		machines = append(machines, start(fmt.Sprintf("fleet-machine-%d", i), "machine", fmt.Sprintf("fd7a:115c:a1e0::a%d", i)))
 	}
 	generation := uint64(0)
-	renew := func() { // the grants last a minute
+	renew = func(relays ...[]string) {
 		t.Helper()
 		generation++
 		now := time.Now().UTC().Truncate(time.Second).Unix()
-		all := testConfiguration(now, generation, client.binding, machines[0].binding, "dial")
+		all := testConfiguration(now, generation, computer.binding, machines[0].binding, "dial")
 		all.Peers = nil
-		for _, m := range machines {
-			c := testConfiguration(now, generation, m.binding, client.binding, "accept")
+		for i, m := range machines {
+			c := testConfiguration(now, generation, m.binding, computer.binding, "accept")
 			applyTestConfiguration(t, m.authority, signer, c)
-			applyRegionalAuthority(t, m.authority, signer, c, m.tls, m.disco, nodes("home-relay"))
+			applyRegionalAuthority(t, m.authority, signer, c, m.tls, m.disco, nodes(relays[i]...))
 			peers := testPeers(m.binding, "dial", now+300)
 			peers[0].HomeRelay, peers[0].Endpoints = "home-relay", []string{"192.0.2.10:41641"} // an address that never answers
 			all.Peers = append(all.Peers, peers...)
 		}
-		applyTestConfiguration(t, client.authority, signer, all)
-		applyRegionalAuthority(t, client.authority, signer, all, client.tls, client.disco, nodes("other-relay", "home-relay"))
+		applyTestConfiguration(t, computer.authority, signer, all)
+		applyRegionalAuthority(t, computer.authority, signer, all, computer.tls, computer.disco, nodes("other-relay", "home-relay"))
 	}
-	renew()
+	renew(first...)
 	owner := func(e endpoint) (*native.Owner, *tailcfg.DERPRegion) {
 		t.Helper()
 		regions, err := e.authority.ConfigureRegionalRelays(regionalTLS(e.tls, roots))
@@ -207,13 +205,23 @@ func TestNativeTerminalsToFiveMachinesReturnAtOnceAfterARelayOutage(t *testing.T
 		t.Cleanup(func() { _ = owner.Close() })
 		return owner, regions[0]
 	}
-	clientOwner, _ := owner(client)
-	var terminals []*updatedMachine
+	clientOwner, _ := owner(computer)
 	for _, m := range machines {
 		machineOwner, region := owner(m)
 		startRelayEchoServer(t, machineOwner, m.authority, region)
-		terminals = append(terminals, &updatedMachine{t: t, machine: m.binding, clientAuthority: client.authority, clientOwner: clientOwner})
+		terminals = append(terminals, &updatedMachine{t: t, machine: m.binding, clientAuthority: computer.authority, clientOwner: clientOwner})
 	}
+	return computer.authority, terminals, sockets["home-relay"], renew
+}
+
+// Terminals to five machines return at once after an outage of their only relay. Their commands went to the other relay meanwhile; each
+// gets through within seconds all the same.
+func TestNativeTerminalsToFiveMachinesReturnAtOnceAfterARelayOutage(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real DERP QUIC integration")
+	}
+	home := []string{"home-relay"}
+	client, terminals, relay, renew := outageFleet(t, 5, home, home, home, home, home)
 	// returned is when a command reached each machine, tried again and again from now on.
 	returned := func(within time.Duration) chan error {
 		results := make(chan error, len(terminals))
@@ -241,8 +249,8 @@ func TestNativeTerminalsToFiveMachinesReturnAtOnceAfterARelayOutage(t *testing.T
 			t.Fatalf("before the outage: %v", err)
 		}
 	}
-	sockets["home-relay"].drop.Store(true)
-	for began := time.Now(); client.authority.RegionalStatus().NodeID != ""; time.Sleep(50 * time.Millisecond) {
+	relay.drop.Store(true)
+	for began := time.Now(); client.RegionalStatus().NodeID != ""; time.Sleep(50 * time.Millisecond) {
 		if time.Since(began) > 30*time.Second {
 			t.Fatal("the computer still counts on the relay that is away")
 		}
@@ -252,8 +260,8 @@ func TestNativeTerminalsToFiveMachinesReturnAtOnceAfterARelayOutage(t *testing.T
 	if len(results) != 0 {
 		t.Fatal("a command reached a machine without its relay")
 	}
-	renew()
-	sockets["home-relay"].drop.Store(false)
+	renew(home, home, home, home, home)
+	relay.drop.Store(false)
 	back := time.Now()
 	for i := range terminals {
 		err := <-results
@@ -262,5 +270,64 @@ func TestNativeTerminalsToFiveMachinesReturnAtOnceAfterARelayOutage(t *testing.T
 			t.Fatalf("machine %d of 5 was reached %s after its relay was back (%v), want within 10s", i+1, took, err)
 		}
 		t.Logf("machine %d of 5 was reached %s after its relay was back", i+1, took)
+	}
+}
+
+// The only relay of a machine dies, and the computer guesses it on the other one, which another machine confirms. Later the machine comes to
+// that relay. Nothing tells the computer, and the machine's signed home is still the dead one: the next command finds it all the same,
+// whether there was a guess or not.
+func TestNativeMachineIsReachedOnTheRelayItWentToInAnOutage(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real DERP QUIC integration")
+	}
+	for name, guessed := range map[string]bool{"guessed there": true, "expected at its home": false} {
+		t.Run(name, func(t *testing.T) {
+			both, home := []string{"other-relay", "home-relay"}, []string{"home-relay"}
+			client, terminals, relay, renew := outageFleet(t, 2, both, home)
+			command := func(i int, within time.Duration) error {
+				stream, err := terminals[i].open(within)
+				if err != nil {
+					return err
+				}
+				defer stream.Close()
+				return terminals[i].answers(stream, within)
+			}
+			reach := func(what string, i int, within time.Duration) {
+				t.Helper()
+				began := time.Now()
+				err := command(i, 5*time.Second)
+				for err != nil && time.Since(began) < within {
+					err = command(i, 5*time.Second)
+				}
+				if took := time.Since(began).Round(100 * time.Millisecond); err != nil || took > within {
+					t.Fatalf("%s: machine %d was reached after %s (%v), want within %s", what, i, took, err, within)
+				} else {
+					t.Logf("%s: machine %d was reached after %s", what, i, took)
+				}
+			}
+			chosen := func(want string) {
+				t.Helper()
+				for began := time.Now(); client.RegionalStatus().NodeID != want; time.Sleep(50 * time.Millisecond) {
+					if time.Since(began) > 30*time.Second {
+						t.Fatalf("the computer's relay is %q, want %q", client.RegionalStatus().NodeID, want)
+					}
+				}
+			}
+			reach("before the outage", 0, 20*time.Second)
+			reach("before the outage", 1, 20*time.Second)
+			chosen("home-relay")
+			renew(both, home)
+			relay.drop.Store(true)
+			chosen("")
+			if guessed && command(1, 5*time.Second) == nil {
+				t.Fatal("a command reached the machine without its relay")
+			}
+			reach("in the outage", 0, 20*time.Second)
+			chosen("other-relay")
+			time.Sleep(8 * time.Second) // two sweeps that confirm the relay, the guess is older than an answer takes
+			renew(both, both)
+			time.Sleep(3 * time.Second)
+			reach("after it changed its relay", 1, 5*time.Second)
+		})
 	}
 }
