@@ -207,7 +207,12 @@ func (s *Server) Serve(ctx context.Context, socket net.PacketConn, config *tls.C
 			return nil, nil
 		}
 	}
-	tr := &quic.Transport{Conn: socket, VerifySourceAddress: func(net.Addr) bool { return true }}
+	resetKey, err := statelessResetKey(config.Certificates[0].PrivateKey, s.verifier.NodeID)
+	if err != nil {
+		return err
+	}
+	// Connection IDs of 8 bytes: of 4 there are so few that somebody could ask the relay for the reset of every one.
+	tr := &quic.Transport{Conn: socket, ConnectionIDLength: 8, StatelessResetKey: resetKey, VerifySourceAddress: func(net.Addr) bool { return true }}
 	ln, err := tr.Listen(tlsConfig, quicConfig())
 	if err != nil {
 		return err

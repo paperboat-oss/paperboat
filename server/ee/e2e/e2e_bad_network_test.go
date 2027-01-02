@@ -294,7 +294,7 @@ func TestE2EBadNetwork(t *testing.T) {
 		`read -r _ _ _ old _ < <(ip -o -4 addr show dev eth0) && gateway=$(ip route show default | cut -d' ' -f3) &&
 		new=$(echo "$old" | sed -E 's/^([0-9]+\.[0-9]+)\.[0-9]+\./\1.200./') &&
 		ip addr del "$old" dev eth0 && ip addr add "$new" broadcast + dev eth0 && ip route replace default via "$gateway"`), 0, nil, 20*second)
-	run("the relay is killed", limits{goesOn: 60 * second}, func() error {
+	run("the relay is killed", limits{goesOn: 5 * second}, func() error { // it is the only one, and runs again after a second
 		_, err := e.run(time.Minute, "pkill", "-9", "-f", filepath.Join(e.work, "bin", "paperboat-relay"))
 		return err
 	}, 0, nil, 20*second)
