@@ -126,6 +126,7 @@ type peerConn struct {
 	// usedAt is when it was registered or last sent an authorized packet; goneProcess and goneAt are what tellGoneLocked said last (guarded
 	// by Server.mu).
 	usedAt, goneAt time.Time
+	since          time.Time // when it was registered (guarded by Server.mu)
 	goneProcess    Process
 	// outdatedAt is when its grant was last compared for tellOutdatedLocked (guarded by Server.mu).
 	outdatedAt time.Time

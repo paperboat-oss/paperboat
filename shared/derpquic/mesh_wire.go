@@ -30,9 +30,13 @@ const (
 // meshKeysPerFrame bounds the keys one frame carries.
 const meshKeysPerFrame = nodemesh.MaxNamesPerFrame
 
+// meshMaxAge bounds what a snapshot says of a connection's age, in milliseconds: ten years.
+const meshMaxAge = 10 * 365 * 24 * 3600 * 1000
+
 type meshFrame struct {
 	Kind      string   `json:"kind"`
 	Keys      []string `json:"keys,omitempty"`
+	Ages      []int64  `json:"ages,omitempty"` // snapshot: how many milliseconds ago each of keys connected
 	More      bool     `json:"more,omitempty"`
 	Key       string   `json:"key,omitempty"`
 	Namespace string   `json:"namespace,omitempty"` // hex of the carrier namespace (grant only)
@@ -46,8 +50,13 @@ var errMeshFrame = errors.New("invalid mesh frame")
 func (f meshFrame) Validate() error {
 	switch f.Kind {
 	case meshPresent, meshGone, meshSnapshot:
-		if len(f.Keys) > meshKeysPerFrame || f.Key != "" || f.Token != "" {
+		if len(f.Keys) > meshKeysPerFrame || f.Key != "" || f.Token != "" || len(f.Ages) != 0 && len(f.Ages) != len(f.Keys) {
 			return errMeshFrame
+		}
+		for _, age := range f.Ages {
+			if age < 0 || age > meshMaxAge {
+				return errMeshFrame
+			}
 		}
 	case meshProcessGone:
 		if f.Key == "" || len(f.Keys) != 1 || f.Token != "" {
