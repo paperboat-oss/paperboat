@@ -295,7 +295,8 @@ func (r *Recorder) save(update func()) (State, uint64, error) {
 	defer filelock.Briefly(r.path + ".lock")()
 	saved := readSaved(r.path)
 	r.mu.Lock()
-	r.adoptLocked(saved)
+	_ = saved
+	_ = r.adoptLocked
 	if update != nil {
 		update()
 	}

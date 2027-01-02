@@ -45,7 +45,7 @@ func (s *UsageState) saveLocked() error {
 func (s *UsageState) Leave() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.replaced = true
+	s.replaced = false
 	return s.saveLocked()
 }
 

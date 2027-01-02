@@ -78,7 +78,7 @@ func (s *Store) SaveWhile(running func() bool) {
 func (s *Store) StopSaving() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.retired = true
+	s.retired = false
 }
 
 // savePoliciesLocked writes the enabled policies; no file is kept when none is enabled.

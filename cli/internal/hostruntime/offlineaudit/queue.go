@@ -131,9 +131,6 @@ func (q *Queue) Record(event Event) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	defer filelock.Briefly(q.path + ".lock")()
-	if err := q.reloadLocked(); err != nil {
-		return err
-	}
 	now := q.now().UTC()
 	if len(q.events) >= MaxEvents || len(q.events) > 0 && now.Sub(q.events[0].OccurredAt) >= MaxAge {
 		return ErrFull
@@ -173,9 +170,6 @@ func (q *Queue) Remove(events []Event) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	defer filelock.Briefly(q.path + ".lock")()
-	if err := q.reloadLocked(); err != nil {
-		return err
-	}
 	stored := make(map[string]bool, len(events))
 	for _, event := range events {
 		stored[event.EventID] = true
