@@ -142,10 +142,15 @@ func TestAHolderThatStoodStillWritesNothing(t *testing.T) {
 	if credential, err := store.CredentialFor(issuer); err != nil || credential.RefreshToken != "refresh-3" || credential.AccessToken != "access-3" {
 		t.Fatalf("saved credential = %q %q, %v; want the newest", credential.AccessToken, credential.RefreshToken, err)
 	}
+	abandoned := store.under(slept).removeOrMoveAside(store.profilePath(issuer))
+	if _, err := store.Load(issuer); err != nil {
+		t.Errorf("the newer sign-in is gone: %v", err)
+	}
 	for name, err := range map[string]error{
-		"secret":  store.under(slept).Secrets.Set("ref", "value"),
-		"removal": store.under(slept).Secrets.Delete("ref"),
-		"file":    store.under(slept).writeFile(filepath.Join(store.Path, "file"), nil),
+		"sign-in removal": abandoned,
+		"secret":          store.under(slept).Secrets.Set("ref", "value"),
+		"removal":         store.under(slept).Secrets.Delete("ref"),
+		"file":            store.under(slept).writeFile(filepath.Join(store.Path, "file"), nil),
 	} {
 		if !errors.Is(err, ErrCredentialLockLost) {
 			t.Errorf("%s written without the lock: %v", name, err)

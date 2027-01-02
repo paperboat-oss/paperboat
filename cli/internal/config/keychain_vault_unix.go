@@ -38,7 +38,7 @@ func keychainVaultReference(ref string) bool {
 	_, err := hex.DecodeString(suffix)
 	return err == nil
 }
-func (s keychainVaultStore) lock(ref string) (string, func() error, error) {
+func (s keychainVaultStore) lock(ref string) (string, *sharedLock, error) {
 	if !keychainVaultReference(ref) || s.keys == nil || !filepath.IsAbs(s.directory) {
 		return "", nil, ErrCredentialStoreUnavailable
 	}
@@ -53,7 +53,7 @@ func (s keychainVaultStore) lock(ref string) (string, func() error, error) {
 	if err := lock.Lock(); err != nil {
 		return "", nil, err
 	}
-	return path, lock.Unlock, nil
+	return path, lock, nil
 }
 func keychainVaultAAD(ref string) []byte {
 	return []byte("paperboat.environment.local-vault/v1\x00" + ref)
@@ -96,11 +96,11 @@ func (s keychainVaultStore) Set(ref, value string) (resultErr error) {
 	if len(value) == 0 || len(value) > passwordVaultRecordBytes {
 		return ErrCredentialStoreUnavailable
 	}
-	path, unlock, err := s.lock(ref)
+	path, lock, err := s.lock(ref)
 	if err != nil {
 		return err
 	}
-	defer func() { resultErr = errors.Join(resultErr, unlock()) }()
+	defer func() { resultErr = errors.Join(resultErr, lock.Unlock()) }()
 	_, existingErr := readKeychainVaultFile(path)
 	if existingErr != nil && !credentialAbsenceOnly(existingErr) {
 		return safeConfigCause("environment vault file could not be inspected", existingErr)
@@ -122,18 +122,21 @@ func (s keychainVaultStore) Set(ref, value string) (resultErr error) {
 	defer clear(plain)
 	raw := append([]byte{1}, nonce...)
 	raw = aead.Seal(raw, nonce, plain, keychainVaultAAD(ref))
+	if err := lock.Held(); err != nil {
+		return err
+	}
 	if err := writeCredentialFile(path, raw); err != nil {
 		return credentialStoreFailure("environment vault could not be stored", err)
 	}
 	return nil
 }
 func (s keychainVaultStore) Get(ref string) (value string, resultErr error) {
-	path, unlock, err := s.lock(ref)
+	path, lock, err := s.lock(ref)
 	if err != nil {
 		return "", err
 	}
 	defer func() {
-		resultErr = errors.Join(resultErr, unlock())
+		resultErr = errors.Join(resultErr, lock.Unlock())
 		if resultErr != nil {
 			value = ""
 		}
@@ -169,13 +172,16 @@ func (s keychainVaultStore) Get(ref string) (value string, resultErr error) {
 	return string(plain), nil
 }
 func (s keychainVaultStore) Delete(ref string) (resultErr error) {
-	path, unlock, err := s.lock(ref)
+	path, lock, err := s.lock(ref)
 	if err != nil {
 		return err
 	}
-	defer func() { resultErr = errors.Join(resultErr, unlock()) }()
+	defer func() { resultErr = errors.Join(resultErr, lock.Unlock()) }()
 	if _, err := readKeychainVaultFile(path); err != nil && !credentialAbsenceOnly(err) {
 		return safeConfigCause("environment vault file could not be inspected", err)
+	}
+	if err := lock.Held(); err != nil {
+		return err
 	}
 	if err := os.Remove(path); err != nil && !credentialAbsenceOnly(err) {
 		return safeConfigCause("environment vault file could not be removed", err)
